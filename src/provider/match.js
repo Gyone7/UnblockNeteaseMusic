@@ -10,20 +10,21 @@ const provider = {
 	kuwo: require('./kuwo'),
 	migu: require('./migu'),
 	joox: require('./joox'),
-	youtube: require('./youtube')
+	youtube: require('./youtube'),
+	lx: require('./lx')
 }
 
-const match = (id, source) => {
+const match = (id, source, trace) => {
 	let meta = {}
-	const candidate = (source || global.source || ['qq', 'kuwo', 'migu']).filter(name => name in provider)
+	const candidate = (source || global.source || ['lx']).filter(name => name in provider)
 	return find(id)
 	.then(info => {
 		meta = info
-		return Promise.all(candidate.map(name => provider[name].check(info).catch(() => {})))
+		return Promise.all(candidate.map(name => provider[name].check(info, trace).catch(() => {})))
 	})
 	.then(urls => {
 		urls = urls.filter(url => url)
-		return Promise.all(urls.map(url => check(url)))
+		return Promise.all(urls.map(url => check(url, meta.duration, trace)))
 	})
 	.then(songs => {
 		songs = songs.filter(song => song.url)
@@ -33,24 +34,69 @@ const match = (id, source) => {
 	})
 }
 
-const check = url => {
+const check = (url, duration, trace) => {
 	const song = {size: 0, br: null, url: null, md5: null}
+	const wantedLevel = trace && trace.level
+	let responseType = ''
 	return Promise.race([request('GET', url, {'range': 'bytes=0-8191'}), new Promise((_, reject) => setTimeout(() => reject(504), 5 * 1000))])
 	.then(response => {
 		if (!response.statusCode.toString().startsWith('2')) return Promise.reject()
+		const type = String(response.headers['content-type'] || '')
+		responseType = type
+		if (/json|html|xml|text\/plain/i.test(type)) return Promise.reject()
+		// Keep the container known even when the ranged body cannot be decoded
+		// (some CDNs answer the HEAD but not a usable 8KB range). Without this,
+		// a FLAC served from a URL without a .flac suffix is mislabeled MP3 by
+		// the response patcher, and the client refuses the Hi-Res switch.
+		if (/flac/i.test(type)) song.codec = 'flac'
 		if (url.includes('qq.com'))
 			song.md5 = response.headers['server-md5']
 		else if (url.includes('xiami.net') || url.includes('qianqian.com'))
 			song.md5 = response.headers['etag'].replace(/"/g, '').toLowerCase()
 		song.size = parseInt((response.headers['content-range'] || '').split('/').pop() || response.headers['content-length']) || 0
 		song.url = response.url.href
-		return response.headers['content-length'] === '8192' ? response.body(true) : Promise.reject()
+		// 不能只看 content-length 字符串是否严格等于 '8192'：CDN 常用 chunked、
+		// 压缩或返回更长的 range，一旦不等于就整段 decode 被跳过，song.br /
+		// song.level 全部丢失，hook.js 会把它回退成 128000/standard，客户端
+		// 永远显示"标准音质"并拒绝切换到用户所选档位。这里统一取 body 后
+		// 由 decode 自己按魔数判断，取不到就用已知信息给出保守估计。
+		return response.body(true).catch(() => null)
 	})
 	.then(data => {
-		const bitrate = decode(data)
-		song.br = (bitrate && !isNaN(bitrate)) ? bitrate * 1000 : null
+		const decoded = data && decode(data)
+		if (decoded) {
+			song.codec = decoded.codec
+			song.sampleRate = decoded.sampleRate
+			song.bitsPerSample = decoded.bitsPerSample
+			song.br = decoded.bitrate || null
+			// FLAC 的码率不是常量；用完整文件大小和歌曲时长估算，
+			// 这样 24bit/192kHz 母带不会被一律标成 999kbps/lossless。
+			if (song.codec === 'flac' && song.size && duration > 0) {
+				const seconds = duration > 1000 ? duration / 1000 : duration
+				song.br = Math.round(song.size * 8 / seconds)
+			}
+			if (song.codec === 'flac') {
+				if (song.bitsPerSample >= 24 && song.sampleRate >= 176400) song.level = 'jymaster'
+				else if (song.bitsPerSample >= 24 && song.sampleRate >= 48000) song.level = 'hires'
+				else song.level = 'lossless'
+			}
+		}
+		if (!song.level && /flac/i.test(responseType)) {
+			// 响应声明是 FLAC 但 range 头不足以解析 STREAMINFO 时，至少按
+			// 无损标记，避免客户端拿到 standard/128k 的错误档位。
+			song.codec = song.codec || 'flac'
+			song.level = song.level || wantedLevel || 'lossless'
+			if (!song.br && song.size && duration > 0) {
+				const seconds = duration > 1000 ? duration / 1000 : duration
+				song.br = Math.round(song.size * 8 / seconds)
+			}
+		}
+		if (!song.level && wantedLevel) song.level = wantedLevel
 	})
-	.catch(() => {})
+	.catch(() => {
+		// 取链失败也把请求档位作为兜底 level 留下，避免 hook 回退成 standard
+		if (!song.level && wantedLevel) song.level = wantedLevel
+	})
 	.then(() => song)
 }
 
@@ -70,7 +116,16 @@ const decode = buffer => {
 	map[0] = map[2]
 
 	let pointer = 0
-	if (buffer.slice(0, 4).toString() === 'fLaC') return 999
+	if (buffer.slice(0, 4).toString() === 'fLaC') {
+		const sampleRate = buffer.length >= 42
+			? (buffer[18] << 12) | (buffer[19] << 4) | ((buffer[20] & 0xF0) >> 4)
+			: null
+		const channels = buffer.length >= 42 ? ((buffer[20] & 0x0E) >> 1) + 1 : null
+		const bitsPerSample = buffer.length >= 42
+			? (((buffer[20] & 0x01) << 4) | ((buffer[21] & 0xF0) >> 4)) + 1
+			: null
+		return {codec: 'flac', sampleRate, channels, bitsPerSample}
+	}
 	if (buffer.slice(0, 3).toString() === 'ID3') {
 		pointer = 6
 		const size = buffer.slice(pointer, pointer + 4).reduce((summation, value, index) => summation + (value & 0x7f) << (7 * (3 - index)), 0)
@@ -90,7 +145,10 @@ const decode = buffer => {
 		const version = (header[1] >> 3) & 0x3
 		const layer = (header[1] >> 1) & 0x3
 		const bitrate = header[2] >> 4
-		return map[version][layer][bitrate]
+		const value = map[version][layer][bitrate]
+		return value && value !== 'free' && value !== 'bad'
+			? {codec: 'mp3', bitrate: value * 1000}
+			: {codec: 'mp3'}
 	}
 }
 
