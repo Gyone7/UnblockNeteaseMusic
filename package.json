@@ -7,12 +7,18 @@
     "unblockneteasemusic": "app.js"
   },
   "scripts": {
-    "pkg": "pkg . --out-path=dist/"
+    "pkg": "pkg . --out-path=dist/",
+    "test": "node --test test/*.test.js",
+    "cert:check": "node scripts/check-certs.js",
+    "pack:check": "node scripts/check-package.js"
+  },
+  "engines": {
+    "node": ">=22"
   },
   "pkg": {
     "assets": [
-      "server.key",
-      "server.crt"
+      "certs/*.cnf",
+      "src/admin/public/**/*"
     ]
   },
   "repository": {

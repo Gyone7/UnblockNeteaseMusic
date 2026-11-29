@@ -8,7 +8,12 @@ const { probe, probeLog, probeFlacDetails } = require('./probe')
 // 给单个音源调用（搜索/取链）加硬超时，防止某个音源的慢接口把整首歌的
 // 总预算耗光，导致后续降级档位没机会尝试。
 const withTimeout = (promise, ms, label) => {
-	if (!ms || ms <= 0) return promise
+	if (!Number.isFinite(ms)) return promise
+	if (ms <= 0) {
+		const err = new Error(`${label || '操作'}超时`)
+		err.code = 'LX_REQUEST_TIMEOUT'
+		return Promise.reject(err)
+	}
 	let timer
 	const timeout = new Promise((_, reject) => {
 		timer = setTimeout(() => {
@@ -20,21 +25,34 @@ const withTimeout = (promise, ms, label) => {
 	return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
 }
 
+const remainingMs = deadline => Number.isFinite(deadline) ? Math.max(0, deadline - Date.now()) : Infinity
+const operationTimeout = (deadline, configured) => Math.min(remainingMs(deadline), configured)
+
 const sourceContext = (file, capabilities) => ({
 	file, name: path.basename(file), instance: null, ready: null,
 	attempts: 0, succeeded: false, platformTries: new Map(),
 	firstAttemptAt: 0, lastError: null, allowed: null, capabilities: capabilities || null,
 })
 
-const ensureReady = async context => {
+const ensureReady = async (context, options) => {
+	const deadline = options && options.deadline
+	const readyTimeout = operationTimeout(deadline, config.switch.readyTimeoutMs)
+	if (readyTimeout <= 0) throw Object.assign(new Error('音源初始化超时'), { code: 'LX_REQUEST_TIMEOUT' })
 	if (!context.ready) {
-		context.ready = (async () => {
+		try {
 			context.instance = getRuntime(context.file)
-			await waitReady(context.instance, config.switch.readyTimeoutMs)
-			return context.instance
-		})()
+			const ready = waitReady(context.instance, readyTimeout)
+			context.ready = ready
+			ready.catch(() => {
+				if (context.ready === ready) context.ready = null
+			})
+		}
+		catch (error) {
+			context.ready = null
+			throw error
+		}
 	}
-	return context.ready
+	return withTimeout(context.ready, remainingMs(deadline), '音源初始化')
 }
 
 const musicInfoKey = item => String((item && (item.songmid || item.songId || item.id || item.hash || item.name)) || '')
@@ -45,7 +63,7 @@ const musicInfoKey = item => String((item && (item.songmid || item.songId || ite
 const attempt = async (context, platform, quality, info, getItems, tried, deadline, options) => {
 	const allowFallback = Boolean(options && options.allowFallback)
 	const minQuality = options && options.minQuality
-	const instance = await ensureReady(context)
+	const instance = await ensureReady(context, { deadline })
 	const declared = (instance.sources[platform] && instance.sources[platform].qualitys) || []
 	if (!declared.length) return { skip: true, reason: '平台未声明可用音质' }
 
@@ -72,7 +90,7 @@ const attempt = async (context, platform, quality, info, getItems, tried, deadli
 	const requestTimeout = config.switch.requestTimeoutMs
 	let items
 	try {
-		items = await withTimeout(getItems(), requestTimeout, '音源搜索')
+		items = await withTimeout(getItems(), operationTimeout(deadline, requestTimeout), '音源搜索')
 	}
 	catch (error) {
 		return { error: (error && error.message) || '音源搜索超时', platform, quality: actual }
@@ -83,6 +101,7 @@ const attempt = async (context, platform, quality, info, getItems, tried, deadli
 	let triedAny = false
 	for (const item of items) {
 		if (!item) continue
+		if (remainingMs(deadline) <= 0) break
 		// A probe can take up to ~6s. Never start one without room for it, and
 		// only reach for a fallback version when there is time left for another
 		// full probe; otherwise the next platform is more useful.
@@ -95,14 +114,14 @@ const attempt = async (context, platform, quality, info, getItems, tried, deadli
 		try {
 			const url = await withTimeout(
 				instance.getMusicUrl(platform, musicInfoFor(platform, item, actual), actual),
-				requestTimeout,
+				operationTimeout(deadline, requestTimeout),
 				'音源取链',
 			)
 			if (!url || typeof url !== 'string') {
 				lastError = { error: '音源未返回链接', platform, quality: actual, track: trackOf(item) }
 				continue
 			}
-			const probeResult = await probe(url)
+			const probeResult = await probe(url, { deadline })
 			if (!probeResult.ok) {
 				lastError = {
 					error: probeResult.error || `HTTP ${probeResult.status}${probeResult.type ? ' ' + probeResult.type : ''}`,
@@ -123,7 +142,7 @@ const attempt = async (context, platform, quality, info, getItems, tried, deadli
 			// lossless response for a Hi-Res request and the switch fails.
 			if (['hires', 'flac24bit'].includes(toStandardQuality(actual))
 				&& (/flac/i.test(probeResult.type || '') || /\.flac(?:[?#]|$)/i.test(url) || /[?&](?:q|quality|format)=flac(?:[&#]|$)/i.test(url))) {
-				const flacInfo = await probeFlacDetails(url)
+				const flacInfo = await probeFlacDetails(url, deadline)
 				const resolutionError = flacResolutionError(flacInfo, actual)
 				if (resolutionError) {
 					lastError = {

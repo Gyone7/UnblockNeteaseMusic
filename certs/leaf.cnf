@@ -1,0 +1,26 @@
+[req]
+distinguished_name=dn
+prompt=no
+[dn]
+C=CN
+O=NetEase (Hangzhou) Network Co., Ltd
+OU=IT Dept.
+CN=interfacepc.music.163.com
+[v3_leaf]
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=@alt
+[alt]
+DNS.1=music.163.com
+DNS.2=*.music.163.com
+DNS.3=interface.music.163.com
+DNS.4=interface3.music.163.com
+DNS.5=interfacepc.music.163.com
+DNS.6=apm.music.163.com
+DNS.7=apm3.music.163.com
+DNS.8=music.126.net
+DNS.9=*.music.126.net
+DNS.10=iplay.163.com
+DNS.11=look.163.com
+DNS.12=y.163.com

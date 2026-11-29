@@ -44,7 +44,13 @@ const search = info => {
 	const url = `http://www.kuwo.cn/api/www/search/searchMusicBykeyWord?key=${keyword}&pn=1&rn=30`
 
 	return request('GET', `http://kuwo.cn/search/list?key=${keyword}`)
-	.then(response => response.headers['set-cookie'].find(line => line.includes('kw_token')).replace(/;.*/, '').split('=').pop())
+	.then(response => {
+		const cookie = (response.headers['set-cookie'] || []).find(line => line.includes('kw_token'))
+		// 这里只取 cookie，不读 body；显式 drain 释放连接，不能留下暂停的响应流。
+		response.resume()
+		if (!cookie) return Promise.reject(new Error('kuwo token missing'))
+		return cookie.replace(/;.*/, '').split('=').pop()
+	})
 	.then(token => request('GET', url, {referer: `http://www.kuwo.cn/search/list?key=${keyword}`, csrf: token, cookie: `kw_token=${token}`}))
 	.then(response => response.json())
 	.then(jsonBody => {
@@ -74,4 +80,4 @@ const track = id => {
 
 const check = info => cache(search, info).then(track)
 
-module.exports = {check, track}
+module.exports = {check, search, track}

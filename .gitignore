@@ -1,6 +1,8 @@
 # IDE
 .vscode
 .idea
+.qoder/
+.agents/
 
 # Logs
 logs
@@ -58,8 +60,10 @@ typings/
 # Yarn Integrity file
 .yarn-integrity
 
-# dotenv environment variables file
+# Local environment/secrets (only the documented template is public)
 .env
+.env.*
+!.env.example
 
 # next.js build output
 .next
@@ -70,3 +74,41 @@ dist/
 # es6 transformation
 src/browser/provider
 src/browser/cache.js
+
+# LX source script (contains paid API key)
+source/*.js
+# Uploaded LX source scripts (may contain keys)
+sources/
+
+# Local backups (contain paid keys and MITM private keys)
+_backup/
+backup/
+backups/
+.deploy-backups/
+.design-backups/
+
+# MITM certificate material (private keys must never be committed)
+certs/*
+!certs/*.cnf
+server.key
+server.crt
+ca.key
+ca.crt
+*.key
+*.crt
+*.pem
+*.pfx
+*.p12
+*.csr
+*.srl
+
+# Local diagnostics and screenshots
+debug-*.js
+diag-*.js
+*-out.txt
+*-err.txt
+docs/
+
+# Release packages (build artifacts)
+release/
+*.zip

@@ -119,6 +119,39 @@ test('mapLimit rejects on a worker failure without leaking unhandled rejections'
 	}
 })
 
+test('probeUrl aborts stalled sockets when its timeout expires', async () => {
+	const http = require('node:http')
+	const sockets = new Set()
+	const server = http.createServer(() => {})
+	server.on('connection', socket => {
+		sockets.add(socket)
+		socket.on('close', () => sockets.delete(socket))
+	})
+	await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+	try {
+		const url = `http://127.0.0.1:${server.address().port}/stall`
+		const result = await tester.probeUrl(url, { headTimeout: 30, getTimeout: 30, sniffTimeout: 30 })
+		assert.equal(result.ok, false)
+		await new Promise(resolve => setTimeout(resolve, 80))
+		assert.equal(sockets.size, 0, 'timed-out probe sockets must be destroyed')
+	}
+	finally {
+		for (const socket of sockets) socket.destroy()
+		await new Promise(resolve => server.close(resolve))
+	}
+})
+
+test('failed runtime initialization can be evicted for a later retry', () => {
+	const sourceRuntime = require('../src/provider/lx/source-runtime')
+	const file = '/nonexistent/source.js'
+	sourceRuntime.runtimeCache.set(`${file}:1`, {})
+	sourceRuntime.runtimeCache.set(`${file}:2`, {})
+	assert.equal(sourceRuntime.forgetRuntime(file), true)
+	assert.equal(sourceRuntime.runtimeCache.has(`${file}:1`), false)
+	assert.equal(sourceRuntime.runtimeCache.has(`${file}:2`), false)
+	assert.equal(sourceRuntime.forgetRuntime(file), false)
+})
+
 test('qualitiesFor expands all declared qualities or maps a requested one', () => {
 	const runtime = {
 		sources: {
@@ -146,7 +179,7 @@ test('qualitiesFor expands all declared qualities or maps a requested one', () =
 	})
 })
 
-test('callSource serializes calls per source with a minimum gap', async () => {
+test('callSource serializes calls per source without delaying healthy requests', async () => {
 	const calls = []
 	const context = { queue: Promise.resolve(), lastCall: 0 }
 	const runtime = { getMusicUrl: async () => { calls.push(Date.now()); return 'https://x/a.mp3' } }
@@ -155,5 +188,13 @@ test('callSource serializes calls per source with a minimum gap', async () => {
 		t.callSource(context, runtime, 'kg', {}, '320k', 1000),
 	])
 	assert.equal(calls.length, 2)
-	assert.ok(calls[1] - calls[0] >= 300, `gap ${calls[1] - calls[0]}ms was below the 350ms target`)
+	assert.ok(calls[1] >= calls[0])
+})
+
+test('callSource applies backoff only after a real rate limit', async () => {
+	const context = { queue: Promise.resolve(), nextCallAt: Date.now() + 30, lastCall: 0 }
+	const runtime = { getMusicUrl: async () => 'https://x/a.mp3' }
+	const started = Date.now()
+	await t.callSource(context, runtime, 'kg', {}, '320k', 1000)
+	assert.ok(Date.now() - started >= 20)
 })

@@ -16,15 +16,20 @@ const { queryVariants, pickForKeyword } = require('./query')
 const { qualityLadder, resolveQuality, bestQuality, toStandardQuality, musicInfoFor, qualitySatisfies } = require('./quality')
 const { resolveSourceFile, resolveSourceFiles, runtimeCache } = require('./source-runtime')
 const { probe } = require('./probe')
-const { sourceContext, attempt, ensureReady } = require('./attempt')
+const { sourceContext, attempt, ensureReady, withTimeout } = require('./attempt')
 
 // Resolve a playable url for a Netease song via the configured LX source.
 // The switch order decides which dimension changes first when something fails:
 // first item in the list is tried most eagerly, last item is the fallback.
 const check = async (info, trace) => {
 	const startedAt = Date.now()
+	const totalBudget = appConfig.switch.timeoutMs
+	const deadline = startedAt + totalBudget
 	const traceInfo = trace || {}
 	const attemptsLog = []
+	// 网络抖动时 probe 失败的缓存 URL 仍然可能是有效的。若整条取链都失败，
+	// 用它兜底，避免用户看到「歌曲变灰」。仅在缓存档位满足请求时才记录。
+	let cachedFallback = null
 	const baseLog = {
 		kind: 'request',
 		id: info && info.id,
@@ -50,7 +55,7 @@ const check = async (info, trace) => {
 	// Reuse a URL that this source already returned recently. Re-probing the CDN
 	// is cheap and never calls the source, so a repeat play does not consume any
 	// per-source listening quota.
-	const cached = urlCache.get(info, quality)
+	const cached = urlCache.get(info, quality, { minQuality: routing.value('quality.floor', null) })
 	if (cached) {
 		// 缓存的键是"请求档位"，但值里记的是上次实际交付的档位。用户请求
 		// jyeffect/hires 时若上次降级拿到了 flac，直接复用会让请求永远停在
@@ -58,13 +63,14 @@ const check = async (info, trace) => {
 		const cachedQualitySatisfies = !quality || !cached.quality || quality === 'all'
 			|| qualitySatisfies(cached.quality, quality)
 		if (cachedQualitySatisfies) {
-			const probeResult = await probe(cached.url)
+			const probeResult = await probe(cached.url, { deadline })
 			if (probeResult.ok) {
 				emitMatch(Object.assign(summaryLog(), {
 					source: cached.source,
 					platform: cached.platform,
 					platformName: PLATFORM_NAMES[cached.platform] || cached.platform,
 					quality: cached.quality,
+					requestedQuality: quality || null,
 					matched: cached.track || null,
 					ok: true,
 					cached: true,
@@ -73,8 +79,23 @@ const check = async (info, trace) => {
 				}))
 				return cached.url
 			}
+			// 极端网络下 probe 失败可能是网络抖动（超时 / DNS 失败），并不代表
+			// URL 真失效。此时保留缓存并继续走源搜索；若源搜索也失败，旧 URL
+			// 还能作为兜底，避免用户看到「歌曲变灰」。只有明确的 HTTP 失败
+			// （4xx/5xx）或加密容器才说明链接本身不可用，可以安全移除。
+			const networkFlaky = !probeResult.status || probeResult.status >= 500
+			if (networkFlaky) {
+				cachedFallback = cached
+				attemptsLog.push({
+					source: cached.source, platform: cached.platform,
+					quality: cached.quality, ok: false,
+					error: 'cached-url-probe-flaky: ' + (probeResult.error || probeResult.status),
+					cached: true,
+				})
+			}
+			else urlCache.remove(info, quality)
 		}
-		urlCache.remove(info, quality)
+		else urlCache.remove(info, quality)
 	}
 
 	const files = resolveSourceFiles()
@@ -94,17 +115,18 @@ const check = async (info, trace) => {
 	// 否则只支持 320k 的源会在 hires 阶段提前成功，真正的 Hi-Res 源就没机会了。
 	const terminalQuality = qualityList[qualityList.length - 1]
 
-	// Platform order is learned from real playback results. A platform whose
-	// urls keep failing (expired hashes, regional blocks) moves to the back for
-	// the next songs instead of costing every request the same failed calls.
-	// When every platform is cooling down we ignore the cooldown and still try,
-	// otherwise a temporary outage would turn into "no source at all".
+	// Platform order is only a soft preference. Health is evaluated per source
+	// below, so one broken implementation cannot blacklist a platform globally.
 	const platformRank = platformHealth.rank(platforms)
-	const usablePlatforms = platformRank.filter(item => item.available)
-	const platformOrder = (usablePlatforms.length ? usablePlatforms : platformRank).map(item => item.platform)
+	const platformOrder = platformRank.map(item => item.platform)
 	if (appConfig.switch.debug) {
-		console.log(`[switch] platform order: ${platformRank.map(item => `${item.platform}(${item.score.toFixed(2)}${item.available ? '' : ',cooling'})`).join(' > ')}`)
+		console.log(`[switch] platform preference: ${platformRank.map(item => `${item.platform}(${item.score.toFixed(2)}${item.available ? '' : ',cooling'})`).join(' > ')}`)
 	}
+	const activeName = sources.getActiveName()
+	const runtimeRank = new Map(runtimeHealth.rank(sourceList.map(context => context.name), {
+		active: activeName,
+		health: sources.readHealth(),
+	}).map(item => [item.name, item]))
 
 	// Route order is quality-first, then capability, then runtime health:
 	// - quality stages: requested quality -> lower fallbacks;
@@ -137,7 +159,9 @@ const check = async (info, trace) => {
 	const actualQualityOf = (context, platform, targetQuality) => {
 		const declared = declaredQualitysOf(context, platform)
 		if (!declared) return targetQuality
-		return resolveQuality(declared, targetQuality) || targetQuality
+		return resolveQuality(declared, targetQuality)
+			|| (targetQuality === terminalQuality ? bestQuality(declared, targetQuality) : null)
+			|| targetQuality
 	}
 	const candidates = planRoutes({
 		qualityList,
@@ -145,7 +169,7 @@ const check = async (info, trace) => {
 		platforms,
 		platformOrder,
 		supportOf: supportTierOf,
-		activeName: null,
+		activeName,
 		sourcePolicy: name => routing.sourcePolicy(name),
 		isBlocked: (name, platform) => routing.blockedCell(name, platform),
 	})
@@ -154,27 +178,41 @@ const check = async (info, trace) => {
 		console.log(`[route] quality=${quality} route=${summary}`)
 	}
 
-	// 同档位内按“音源×平台×音质”的真实结果软排序：
-	// 已验证可用(0) > 未测试(0.5) > 有失败但未冷却(1.5) > 冷却中(3)。
-	// capabilityTier 仍然优先，避免把声明支持该音质的好源排到不会该音质的源后面。
+	// 同档位内保留用户 prefer/avoid/weight，再按运行时成功率、平台健康与
+	// 格子结果软排序。所有分数都带有先验/时间衰减，新源不会永久占优。
 	if (appConfig.switch.cellRouting) {
 		const qualityIndex = new Map(qualityList.map((item, i) => [item, i]))
+		const platformRanks = new Map(sourceList.map(context => [context.name,
+			new Map(platformHealth.rank(platforms, { source: context.name }).map(item => [item.platform, item])),
+		]))
+		const modeRank = policy => policy && policy.mode === 'prefer' ? 0 : (policy && policy.mode === 'avoid' ? 2 : 1)
+		const routeScore = candidate => {
+			const context = candidate.source
+			const actual = actualQualityOf(context, candidate.platform, candidate.quality)
+			const support = supportOf(context, candidate.platform, candidate.quality)
+			const cellPenalty = cellHealth.rankPenalty(context.name, candidate.platform, actual, {
+				tested: support === true,
+				unsupported: support === false,
+			})
+			const platform = platformRanks.get(context.name).get(candidate.platform)
+			const runtime = runtimeRank.get(context.name)
+			return (runtime ? runtime.score : 0.5) + (platform ? platform.score * 0.15 : 0.075) - cellPenalty * 0.1
+		}
 		candidates.sort((a, b) => {
 			const qa = qualityIndex.has(a.quality) ? qualityIndex.get(a.quality) : 0
 			const qb = qualityIndex.has(b.quality) ? qualityIndex.get(b.quality) : 0
 			if (qa !== qb) return qa - qb
 			if (a.capabilityTier !== b.capabilityTier) return a.capabilityTier - b.capabilityTier
-			const supportA = supportOf(a.source, a.platform, a.quality)
-			const supportB = supportOf(b.source, b.platform, b.quality)
-			const pa = cellHealth.rankPenalty(a.source.name, a.platform, actualQualityOf(a.source, a.platform, a.quality), {
-				tested: supportA === true,
-				unsupported: supportA === false,
-			})
-			const pb = cellHealth.rankPenalty(b.source.name, b.platform, actualQualityOf(b.source, b.platform, b.quality), {
-				tested: supportB === true,
-				unsupported: supportB === false,
-			})
-			return pa - pb
+			const policyA = routing.sourcePolicy(a.source.name)
+			const policyB = routing.sourcePolicy(b.source.name)
+			const modeA = modeRank(policyA)
+			const modeB = modeRank(policyB)
+			if (modeA !== modeB) return modeA - modeB
+			const weightA = Number(policyA.weight) || 1
+			const weightB = Number(policyB.weight) || 1
+			if (weightA !== weightB) return weightB - weightA
+			const scoreDelta = routeScore(b) - routeScore(a)
+			return scoreDelta || (runtimeRank.get(a.source.name).lastSuccessAt - runtimeRank.get(b.source.name).lastSuccessAt)
 		})
 	}
 
@@ -202,8 +240,10 @@ const check = async (info, trace) => {
 			const searcher = searchers[platform]
 			if (!searcher) return []
 			for (const keyword of queryVariants(info)) {
+				if (Date.now() >= deadline) break
 				try {
-					const list = await searcher(keyword, 1, 60)
+					const timeout = Math.min(appConfig.switch.requestTimeoutMs, Math.max(0, deadline - Date.now()))
+					const list = await withTimeout(Promise.resolve(searcher(keyword, 1, 60)), timeout, '音源搜索')
 					const picked = pickCandidates(list, info, maxCandidates)
 					if (picked.length) {
 						if (appConfig.switch.debug) {
@@ -228,10 +268,7 @@ const check = async (info, trace) => {
 	const maxAttempts = appConfig.switch.maxAttempts
 	const maxPerPlatform = appConfig.switch.qualityTries
 	const maxPerSource = appConfig.switch.sourceTries
-	const totalBudget = appConfig.switch.timeoutMs
-	const deadline = Date.now() + totalBudget
 	const missNotes = new Map()
-	const platformState = new Map()
 	let attempts = 0
 	// 每个音质阶梯（master/hires/flac24bit/atmos/…）独立预留时间片。
 	// 否则 atmos 这类源里无法真正提供的档位会用慢请求耗尽总预算，
@@ -242,27 +279,48 @@ const check = async (info, trace) => {
 	const rungFailureLimit = appConfig.switch.rungFailures
 	const atmosTries = appConfig.switch.atmosTries
 
-	// One candidate attempt with all bookkeeping. Returns:
-	//   {url, source, platform, quality, track, ms} on success
-	//   {failed: true} after a real (non-skip) failure
-	//   {skipped: true} when the candidate is not eligible
-	const attemptOne = async (candidate, aborted) => {
+	// One candidate attempt with all bookkeeping. Permits and rate slots are
+	// acquired synchronously before the first await, so parallel launches cannot
+	// oversubscribe maxAttempts/source limits/cellRateMax.
+	const attemptOne = async (candidate, aborted, reservation) => {
 		const context = candidate.source
 		const platform = candidate.platform
 		const canceled = () => Boolean(aborted && aborted())
 		if (canceled()) return { skipped: true, canceled: true }
-		if ((context.platformTries.get(platform) || 0) >= maxPerPlatform) return { skipped: true }
-		if (context.attempts >= maxPerSource) return { skipped: true }
-		if (!context.allowed) {
-			context.allowed = runtimeHealth.canAttempt(context.name)
-			if (!context.allowed.ok) {
-				if (appConfig.switch.debug) {
-					console.log(`[switch] ${context.name} skipped: ${context.allowed.reason} ${context.allowed.remainingMs || 0}ms`)
-				}
-				return { skipped: true }
+		const permit = runtimeHealth.canAttempt(context.name)
+		if (!permit.ok) {
+			if (appConfig.switch.debug) {
+				console.log(`[switch] ${context.name} skipped: ${permit.reason} ${permit.remainingMs || 0}ms`)
 			}
+			return { skipped: true, reason: permit.reason }
 		}
+		reservation.runtimePermit = permit
+		const actual = actualQualityOf(context, platform, candidate.quality)
+		const cellPermit = appConfig.switch.cellRouting
+			? cellHealth.reserve(context.name, platform, actual, { allowCooling: Boolean(candidate.allowCellCooling) })
+			: { ok: true, token: null }
+		if (!cellPermit.ok) {
+			if (permit.halfOpen) runtimeHealth.releaseHalfOpen(context.name, permit.token)
+			return { skipped: true, reason: cellPermit.reason }
+		}
+		reservation.cellPermit = cellPermit
+		attempts += 1
+		context.attempts += 1
+		context.platformTries.set(platform, (context.platformTries.get(platform) || 0) + 1)
 		const attemptStartedAt = Date.now()
+		if (!context.firstAttemptAt) context.firstAttemptAt = attemptStartedAt
+		const releaseSkipped = () => {
+			if (cellPermit.token) cellHealth.release(context.name, platform, actual, cellPermit.token)
+			if (permit.halfOpen) runtimeHealth.releaseHalfOpen(context.name, permit.token)
+		}
+		const recordFailure = (error, ms, probeResult, quality) => {
+			const detail = { error, ms, token: permit.token }
+			runtimeHealth.recordFailure(context.name, detail)
+			recordCell(context.name, platform, quality || actual, Object.assign({}, detail, {
+				status: probeResult && probeResult.status,
+			}))
+			platformHealth.recordAttempt(platform, { source: context.name, ok: false, error, ms })
+		}
 		try {
 			if (appConfig.switch.debug) {
 				console.log(`[switch] ${context.name} | ${platform} | ${candidate.quality}`)
@@ -277,37 +335,35 @@ const check = async (info, trace) => {
 				deadline,
 				{ allowFallback: candidate.quality === terminalQuality, minQuality: routing.value('quality.floor', null) },
 			)
-			if (canceled()) return { skipped: true, canceled: true }
+			if (canceled()) {
+				releaseSkipped()
+				return { skipped: true, canceled: true }
+			}
 			const attemptMs = Date.now() - attemptStartedAt
 			if (appConfig.switch.debug) {
 				console.log(`   -> ${result.skip ? (result.miss ? 'no-candidate' : 'skip') : (result.url ? 'ok' : (result.error || 'fail'))}`)
 			}
 			if (result.skip) {
-				if (result.miss) missNotes.set(platform, '未找到匹配歌曲')
-				if (context.allowed && context.allowed.halfOpen) {
-					runtimeHealth.releaseHalfOpen(context.name)
-					context.allowed = null
+				if (result.miss) {
+					missNotes.set(platform, '未找到匹配歌曲')
+					platformHealth.recordAttempt(platform, { source: context.name, miss: true })
 				}
+				else {
+					attempts = Math.max(0, attempts - 1)
+					context.attempts = Math.max(0, context.attempts - 1)
+					const remainingTries = (context.platformTries.get(platform) || 1) - 1
+					if (remainingTries > 0) context.platformTries.set(platform, remainingTries)
+					else context.platformTries.delete(platform)
+				}
+				releaseSkipped()
 				return { skipped: true }
 			}
-			attempts += 1
-			context.attempts += 1
-			// A half-open circuit is allowed only one real attempt. Clearing the
-			// permit makes the next candidate call canAttempt() again, which will
-			// refuse because halfOpenAttempts is already 1.
-			context.allowed = null
-			if (!context.firstAttemptAt) context.firstAttemptAt = attemptStartedAt
-			context.platformTries.set(platform, (context.platformTries.get(platform) || 0) + 1)
 			const usedPlatform = result.platform || platform
-			const state = platformState.get(usedPlatform) || { attempts: 0, ok: false, ms: 0, error: null }
-			state.attempts += 1
-			state.ms += attemptMs
-			if (!result.url) state.error = result.error || '取链失败'
-			platformState.set(usedPlatform, state)
+			const deliveredQuality = result.quality || candidate.quality
 			attemptsLog.push({
 				source: context.name,
 				platform: usedPlatform,
-				quality: result.quality || candidate.quality,
+				quality: deliveredQuality,
 				ok: Boolean(result.url),
 				error: result.url ? null : (result.error || '取链失败'),
 				ms: attemptMs,
@@ -316,19 +372,15 @@ const check = async (info, trace) => {
 			})
 			if (result.url) {
 				context.succeeded = true
-				state.ok = true
-				recordCell(context.name, usedPlatform, result.quality || candidate.quality, {
-					ok: true, ms: attemptMs,
-				})
-				runtimeHealth.recordSuccess(context.name, {
-					ms: Date.now() - context.firstAttemptAt,
-				})
-				platformHealth.recordAttempt(usedPlatform, { ok: true, ms: attemptMs })
+				recordCell(context.name, usedPlatform, deliveredQuality, { ok: true, ms: attemptMs, token: cellPermit.token })
+				runtimeHealth.recordSuccess(context.name, { ms: attemptMs, token: permit.token })
+				platformHealth.recordAttempt(usedPlatform, { source: context.name, ok: true, ms: attemptMs })
 				urlCache.set(info, quality, {
 					url: result.url,
 					source: context.name,
+					sourceFile: context.file,
 					platform: usedPlatform,
-					quality: result.quality || candidate.quality,
+					quality: deliveredQuality,
 					track: result.track || null,
 					probe: result.probe || null,
 				})
@@ -336,50 +388,35 @@ const check = async (info, trace) => {
 					url: result.url,
 					source: context.name,
 					platform: usedPlatform,
-					quality: result.quality || candidate.quality,
+					quality: deliveredQuality,
 					track: result.track || null,
 					ms: Date.now() - startedAt,
 				}
 			}
 			context.lastError = result.error || '取链失败'
-			recordCell(context.name, result.platform || platform, result.quality || candidate.quality, {
-				ok: false,
-				error: context.lastError,
-				ms: attemptMs,
-				status: result.probe && result.probe.status,
-			})
+			recordFailure(context.lastError, attemptMs, result.probe, result.quality)
 			return { failed: true }
 		}
 		catch (error) {
-			if (canceled()) return { skipped: true, canceled: true }
+			if (canceled()) {
+				releaseSkipped()
+				return { skipped: true, canceled: true }
+			}
 			const attemptMs = Date.now() - attemptStartedAt
-			context.attempts += 1
-			context.allowed = null
-			if (!context.firstAttemptAt) context.firstAttemptAt = attemptStartedAt
-			context.platformTries.set(platform, (context.platformTries.get(platform) || 0) + 1)
-			const message = (error && (error.message || error)) || '取链异常'
-			context.lastError = String(message)
-			recordCell(context.name, platform, candidate.quality, {
-				ok: false, error: String(message), ms: attemptMs,
-			})
-			const state = platformState.get(platform) || { attempts: 0, ok: false, ms: 0, error: null }
-			state.attempts += 1
-			state.ms += attemptMs
-			state.error = String(message)
-			platformState.set(platform, state)
+			const message = String((error && (error.message || error)) || '取链异常')
+			context.lastError = message
 			attemptsLog.push({
 				source: context.name,
 				platform,
 				quality: candidate.quality,
 				ok: false,
-				error: String(message),
+				error: message,
 				ms: attemptMs,
 				probe: null,
 				url: null,
 			})
-			if (appConfig.switch.debug) {
-				console.log('   -> throw', error && (error.message || error))
-			}
+			recordFailure(message, attemptMs)
+			if (appConfig.switch.debug) console.log('   -> throw', message)
 			if (!context.instance || context.instance.loaded === false) {
 				const key = `${context.file}:`
 				for (const cacheKey of Array.from(runtimeCache.keys())) {
@@ -390,15 +427,16 @@ const check = async (info, trace) => {
 		}
 	}
 
-	// 连续调度池：任意候选结束（成功/失败/超时）立刻补位，慢候选不再堵住整批。
-	// 每个候选有独立预算，到点释放全局槽位并逻辑取消，避免它事后继续写健康分/缓存。
+	// Continuous scheduling across quality stages. Lower stages may run in
+	// parallel, but their winners stay behind the quality barrier until every
+	// earlier stage is decided. Candidate/rung/global timers release slow work.
 	const slots = Math.max(1, appConfig.switch.slots)
 	const candidateBudget = appConfig.switch.candidateBudgetMs
 	const perSourceInflight = Math.max(1, appConfig.switch.sourceInflight)
 	const sourceInflight = new Map()
 	const perCellInflight = Math.max(1, appConfig.switch.cellInflight)
 	const cellInflight = new Map()
-	const cellKeyOf = candidate => `${candidate.source.name}|${candidate.platform}`
+	const cellKeyOf = candidate => `${candidate.source.name}|${candidate.platform}|${actualQualityOf(candidate.source, candidate.platform, candidate.quality)}`
 	const recordCell = (source, platform, quality, detail) => {
 		if (!appConfig.switch.cellRouting) return
 		try {
@@ -406,16 +444,26 @@ const check = async (info, trace) => {
 		}
 		catch (error) {}
 	}
-	const pending = []
+	const stages = Array.from(new Set(qualityList)).map((quality, order) => ({
+		quality,
+		order,
+		candidates: candidates.filter(candidate => candidate.quality === quality),
+		cursor: 0,
+		pending: [],
+		failures: 0,
+		inflight: 0,
+		deadline: Math.min(deadline, Date.now() + rungBudget),
+		limit: quality === 'atmos' || quality === 'atmos_plus' ? atmosTries : rungFailureLimit,
+		closed: false,
+		settled: false,
+	}))
 	const outcomes = []
 	const settleWaiters = []
+	const active = new Map()
 	let inflight = 0
-	let index = 0
-	let currentRung = null
-	let stageFailures = 0
-	let rungDeadline = Date.now()
 	let globallyDone = false
 	let winner = null
+	let deferredWinner = null
 
 	const wakeAll = () => {
 		while (settleWaiters.length) {
@@ -424,14 +472,118 @@ const check = async (info, trace) => {
 		}
 	}
 	const waitSettle = () => new Promise(resolve => { settleWaiters.push(resolve) })
+	const firstUnsettled = () => stages.find(stage => !stage.settled) || null
 
-	const launch = candidate => {
+	const settleStages = () => {
+		for (const stage of stages) {
+			if (stage.settled) continue
+			if (stage.cursor >= stage.candidates.length && !stage.pending.length && !stage.inflight) {
+				stage.settled = true
+			}
+		}
+	}
+
+	const closeStage = stage => {
+		stage.closed = true
+		stage.cursor = stage.candidates.length
+		stage.pending.length = 0
+	}
+
+	const takeNext = stage => {
+		const eligible = candidate => {
+			const context = candidate.source
+			return (context.platformTries.get(candidate.platform) || 0) < maxPerPlatform
+				&& context.attempts < maxPerSource
+				&& (sourceInflight.get(context.file) || 0) < perSourceInflight
+				&& (cellInflight.get(cellKeyOf(candidate)) || 0) < perCellInflight
+		}
+		const coolingOf = candidate => {
+			const platform = platformHealth.snapshotOne(candidate.platform, { source: candidate.source.name })
+			const cell = appConfig.switch.cellRouting && cellHealth.cooling(
+				candidate.source.name,
+				candidate.platform,
+				actualQualityOf(candidate.source, candidate.platform, candidate.quality),
+			)
+			return !platform.available || cell
+		}
+		// Healthy pending candidates first.
+		for (let i = 0; i < stage.pending.length; i += 1) {
+			const candidate = stage.pending[i]
+			if (!eligible(candidate)) {
+				stage.pending.splice(i, 1)
+				i -= 1
+				continue
+			}
+			if (coolingOf(candidate)) continue
+			stage.pending.splice(i, 1)
+			candidate.allowCellCooling = false
+			return candidate
+		}
+		// Scan the stage without letting a busy/cooling cell block healthier cells.
+		while (stage.cursor < stage.candidates.length) {
+			const candidate = stage.candidates[stage.cursor]
+			stage.cursor += 1
+			if (!eligible(candidate)) continue
+			if (!coolingOf(candidate)) {
+				candidate.allowCellCooling = false
+				return candidate
+			}
+			stage.pending.push(candidate)
+		}
+		// No healthy candidate remains: one controlled half-open probe per
+		// source×platform. Cell rate/block limits still apply atomically.
+		for (let i = 0; i < stage.pending.length; i += 1) {
+			const candidate = stage.pending[i]
+			if (!eligible(candidate)) {
+				stage.pending.splice(i, 1)
+				i -= 1
+				continue
+			}
+			stage.pending.splice(i, 1)
+			candidate.allowCellCooling = true
+			return candidate
+		}
+		return null
+	}
+
+	const recordTimeout = (candidate, reservation, ms) => {
+		const actual = actualQualityOf(candidate.source, candidate.platform, candidate.quality)
+		const error = '候选超时'
+		if (reservation.runtimePermit) {
+			runtimeHealth.recordFailure(candidate.source.name, { ms, error, token: reservation.runtimePermit.token })
+		}
+		if (reservation.cellPermit && reservation.cellPermit.token) {
+			recordCell(candidate.source.name, candidate.platform, actual, { ok: false, error, ms, token: reservation.cellPermit.token })
+		}
+		platformHealth.recordAttempt(candidate.platform, { source: candidate.source.name, ok: false, error, ms })
+		attemptsLog.push({
+			source: candidate.source.name,
+			platform: candidate.platform,
+			quality: actual,
+			ok: false,
+			error,
+			ms,
+			probe: null,
+			url: null,
+		})
+	}
+
+	const launch = (candidate, stage) => {
 		const context = candidate.source
+		const platform = platformHealth.snapshotOne(candidate.platform, { source: context.name })
+		const reservation = { runtimePermit: null, cellPermit: null, platformClaim: null, timeout: null }
+		if (!platform.available) {
+			const claim = platformHealth.claim(context.name, candidate.platform)
+			if (!claim.ok) return false
+			reservation.platformClaim = claim
+		}
 		const key = context.file
 		let released = false
 		let physicalDone = false
 		let timer = null
 		inflight += 1
+		stage.inflight += 1
+		active.set(reservation, { candidate, stage })
 		sourceInflight.set(key, (sourceInflight.get(key) || 0) + 1)
 		const cellKey = cellKeyOf(candidate)
 		cellInflight.set(cellKey, (cellInflight.get(cellKey) || 0) + 1)
@@ -450,205 +602,112 @@ const check = async (info, trace) => {
 			if (released) return
 			released = true
 			clearTimeout(timer)
+			active.delete(reservation)
+			if (reservation.platformClaim) {
+				platformHealth.releaseClaim(context.name, candidate.platform, reservation.platformClaim.token)
+			}
 			inflight -= 1
-			outcomes.push(outcome)
+			stage.inflight -= 1
+			outcomes.push(Object.assign({ candidate, stage, reservation }, outcome))
 			wakeAll()
 		}
-		timer = setTimeout(() => release({ kind: 'timeout', candidate }), candidateBudget)
-		attemptOne(candidate, () => globallyDone || released)
+		const timeout = () => {
+			if (released) return
+			const ms = Math.max(0, Date.now() - (reservation.startedAt || Date.now()))
+			recordTimeout(candidate, reservation, ms)
+			release({ kind: 'timeout' })
+		}
+		reservation.startedAt = Date.now()
+		reservation.timeout = timeout
+		reservation.cancel = () => release({ kind: 'canceled' })
+		const timeoutMs = Math.max(0, Math.min(candidateBudget, deadline - Date.now(), stage.deadline - Date.now()))
+		timer = setTimeout(timeout, timeoutMs)
+		attemptOne(candidate, () => globallyDone || released, reservation)
 			.then(result => {
 				finishPhysical()
-				if (result && result.url) {
-					globallyDone = true
-					return release({ kind: 'winner', result })
-				}
-				if (result && result.failed) return release({ kind: 'failed', result, candidate })
-				release({ kind: 'skipped', result, candidate })
+				if (result && result.url) return release({ kind: 'winner', result })
+				if (result && result.failed) return release({ kind: 'failed', result })
+				if (result && result.skipped && result.reason === 'half-open-used') stage.pending.push(candidate)
+				release({ kind: 'skipped', result })
 			})
 			.catch(() => {
 				finishPhysical()
-				release({ kind: 'failed', result: null, candidate })
+				release({ kind: 'failed', result: null })
 			})
+		return true
 	}
 
-	const skipRung = quality => {
-		while (index < candidates.length && candidates[index].quality === quality) index += 1
-		for (let i = pending.length - 1; i >= 0; i -= 1) {
-			if (pending[i].quality === quality) pending.splice(i, 1)
-		}
-		currentRung = null
-	}
-
-	const ensureRung = () => {
-		while (true) {
-			// 候选可能因为“同源并发已满”被暂存到 pending，此时 index 已走完，
-			// 仍要按 pending 里最早的档位继续调度，否则会提前判定无源可用。
-			const nextQuality = index < candidates.length
-				? candidates[index].quality
-				: (pending.length ? pending[0].quality : null)
-			if (!nextQuality) return false
-			if (nextQuality !== currentRung) {
-				currentRung = nextQuality
-				stageFailures = 0
-				rungDeadline = Math.min(deadline, Date.now() + rungBudget)
-			}
-			const limit = nextQuality === 'atmos' || nextQuality === 'atmos_plus' ? atmosTries : rungFailureLimit
-			if (Date.now() > rungDeadline || stageFailures >= limit) {
-				if (appConfig.switch.debug) {
-					console.log(`[switch] rung ${nextQuality} closed: failures=${stageFailures} elapsed=${Date.now() - (rungDeadline - rungBudget)}ms`)
-				}
-				skipRung(nextQuality)
-				continue
-			}
-			return true
-		}
-	}
-
-	const takeNext = () => {
-		// 第一优先：pending 里未被冷却、且同源/同格子并发未满的候选。
-		for (let i = 0; i < pending.length; i += 1) {
-			const candidate = pending[i]
-			if (candidate.quality !== currentRung) continue
-			const context = candidate.source
-			if ((context.platformTries.get(candidate.platform) || 0) >= maxPerPlatform
-				|| context.attempts >= maxPerSource) {
-				pending.splice(i, 1)
-				i -= 1
-				continue
-			}
-			const sourceLeft = (sourceInflight.get(candidate.source.file) || 0)
-			const cellLeft = (cellInflight.get(cellKeyOf(candidate)) || 0)
-			if (sourceLeft >= perSourceInflight || cellLeft >= perCellInflight) continue
-			if (appConfig.switch.cellRouting && cellHealth.cooling(candidate.source.name, candidate.platform, actualQualityOf(candidate.source, candidate.platform, candidate.quality))) continue
-			pending.splice(i, 1)
-			return candidate
-		}
-		// 再扫 index。同格子并发已满或处于冷却的候选先移入 pending，
-		// 继续找同档位里更健康的候选，而不是被它堵住整个队列。
-		while (index < candidates.length && candidates[index].quality === currentRung) {
-			const candidate = candidates[index]
-			index += 1
-			const context = candidate.source
-			if ((context.platformTries.get(candidate.platform) || 0) >= maxPerPlatform) continue
-			if (context.attempts >= maxPerSource) continue
-			if ((sourceInflight.get(context.file) || 0) >= perSourceInflight
-				|| (cellInflight.get(cellKeyOf(candidate)) || 0) >= perCellInflight) {
-				pending.push(candidate)
-				continue
-			}
-			if (appConfig.switch.cellRouting && cellHealth.cooling(candidate.source.name, candidate.platform, actualQualityOf(candidate.source, candidate.platform, candidate.quality))) {
-				pending.push(candidate)
-				continue
-			}
-			return candidate
-		}
-		// 没有任何健康候选时，才允许把冷却中的格子作为兜底试探一次。
-		for (let i = 0; i < pending.length; i += 1) {
-			const candidate = pending[i]
-			if (candidate.quality !== currentRung) continue
-			const context = candidate.source
-			if ((context.platformTries.get(candidate.platform) || 0) >= maxPerPlatform
-				|| context.attempts >= maxPerSource) {
-				pending.splice(i, 1)
-				i -= 1
-				continue
-			}
-			const sourceLeft = (sourceInflight.get(candidate.source.file) || 0)
-			const cellLeft = (cellInflight.get(cellKeyOf(candidate)) || 0)
-			if (sourceLeft >= perSourceInflight || cellLeft >= perCellInflight) continue
-			pending.splice(i, 1)
-			return candidate
-		}
-		return null
-	}
-
-	const recordTimeout = candidate => {
-		runtimeHealth.recordFailure(candidate.source.name, { ms: candidateBudget, error: '候选超时' })
-		platformHealth.recordAttempt(candidate.platform, { ok: false, error: '候选超时', ms: candidateBudget })
-		recordCell(candidate.source.name, candidate.platform, actualQualityOf(candidate.source, candidate.platform, candidate.quality), {
-			ok: false, error: '候选超时', ms: candidateBudget,
-		})
-	}
-
-	// 把本次请求里失败但未成功的平台统一记一次失败，供下一首调整平台顺序。
-	// 成功平台已在 attemptOne 内即时记账，不重复累计。
-	const recordPlatformFailures = () => {
-		for (const [platform, state] of platformState) {
-			if (state.ok) continue
-			platformHealth.recordAttempt(platform, {
-				ok: false,
-				error: state.error,
-				ms: state.attempts ? Math.round(state.ms / state.attempts) : 0,
-			})
-		}
-	}
-
-	// 有音源赢下这单时，其他音源的真实失败也要计入熔断；否则只要有别的好源
-	// 兜底，坏源永远进不了冷却，会被每一首反复排到前面。
-	const recordRuntimeFailures = () => {
-		for (const context of sourceList) {
-			if (context.attempts > 0 && !context.succeeded) {
-				runtimeHealth.recordFailure(context.name, {
-					ms: context.firstAttemptAt ? Date.now() - context.firstAttemptAt : Date.now() - startedAt,
-					error: context.lastError || '取链失败',
-				})
-			}
-		}
+	const acceptWinner = result => {
+		winner = result
+		globallyDone = true
+		deferredWinner = null
+		// Cancel logical timers without recording failures for requests that lost
+		// the race. Their late physical completions cannot write health/cache.
+		for (const reservation of Array.from(active.keys())) reservation.cancel()
+		wakeAll()
 	}
 
 	const drain = () => {
+		let eligibleWinner = null
 		while (outcomes.length) {
 			const outcome = outcomes.shift()
-			if (outcome.kind === 'winner' && !winner) {
-				winner = outcome.result
-				globallyDone = true
+			if (outcome.kind === 'failed' || outcome.kind === 'timeout') {
+				outcome.stage.failures += 1
 				continue
 			}
-			if (outcome.kind === 'failed') {
-				if (outcome.candidate && outcome.candidate.quality === currentRung) stageFailures += 1
+			if (outcome.kind !== 'winner' || winner) continue
+			const barrier = firstUnsettled()
+			if (barrier && barrier.order < outcome.stage.order && Date.now() < deadline) {
+				if (!deferredWinner || outcome.stage.order < deferredWinner.stage.order) deferredWinner = outcome
 				continue
 			}
-			if (outcome.kind === 'timeout') {
-				if (outcome.candidate.quality === currentRung) stageFailures += 1
-				recordTimeout(outcome.candidate)
-			}
+			if (!eligibleWinner || outcome.stage.order < eligibleWinner.stage.order) eligibleWinner = outcome
 		}
+		settleStages()
+		const barrier = firstUnsettled()
+		if (!winner && eligibleWinner) acceptWinner(eligibleWinner.result)
+		else if (!winner && deferredWinner && !barrier) acceptWinner(deferredWinner.result)
 	}
 
-	// 预热候选搜索与音源实例：减少第一首冷启动的串行等待。
+	// Warm searches and source instances within the same absolute deadline.
 	if (appConfig.switch.searchWarm) {
 		for (const platform of platformOrder) candidatesOf(platform).catch(() => {})
 	}
-	for (const context of sourceList.slice(0, Math.min(4, sourceList.length))) ensureReady(context).catch(() => {})
+	for (const context of sourceList.slice(0, Math.min(4, sourceList.length))) ensureReady(context, { deadline }).catch(() => {})
 
 	while (!winner) {
 		drain()
 		if (winner) break
-		if (Date.now() >= deadline || attempts >= maxAttempts) {
+		if (Date.now() >= deadline) {
 			globallyDone = true
+			for (const reservation of Array.from(active.keys())) reservation.timeout()
+			drain()
+			for (const stage of stages) stage.settled = true
+			if (deferredWinner) acceptWinner(deferredWinner.result)
 			break
 		}
-		if (!ensureRung() && !inflight) break
-		while (inflight < slots) {
-			if (Date.now() >= deadline || attempts >= maxAttempts || !ensureRung()) break
-			const candidate = takeNext()
-			if (!candidate) break
-			launch(candidate)
+		if (attempts >= maxAttempts) {
+			for (const stage of stages) closeStage(stage)
+		}
+		for (const stage of stages) {
+			if (stage.settled || stage.closed || Date.now() >= stage.deadline || stage.failures >= stage.limit) {
+				if (!stage.settled) closeStage(stage)
+				continue
+			}
+			while (inflight < slots && stage.inflight < appConfig.switch.hedge && attempts < maxAttempts && Date.now() < deadline && Date.now() < stage.deadline) {
+				const candidate = takeNext(stage)
+				if (!candidate) break
+				if (!launch(candidate, stage)) break
+			}
 		}
 		drain()
 		if (winner) break
-		if (!inflight) {
-			if (index >= candidates.length && !pending.length) break
-			// 还有候选被“物理未结束”的慢源挡住：等它真正结束，不要空转。
-			await Promise.race([waitSettle(), new Promise(resolve => setTimeout(resolve, 200))])
-			continue
-		}
-		await Promise.race([waitSettle(), new Promise(resolve => setTimeout(resolve, 200))])
+		settleStages()
+		if (stages.every(stage => stage.settled)) break
+		await Promise.race([waitSettle(), new Promise(resolve => setTimeout(resolve, 100))])
 	}
 
 	if (winner) {
-		recordRuntimeFailures()
-		recordPlatformFailures()
 		// 标记"实际交付档位是否满足请求档位"：跨档降级（jyeffect 请求拿到
 		// flac、hires 请求拿到普通 flac）不再伪装成完全成功，日志与 UI
 		// 能据此提示用户，而不是让客户端静默停在错误档位。
@@ -669,11 +728,27 @@ const check = async (info, trace) => {
 		return winner.url
 	}
 
-	globallyDone = true
+	// 所有音源都失败，但之前缓存的 URL 只是被网络抖动误判：作为兜底返回，
+	// 避免客户端把这首歌画成灰色。标记 degraded 以便日志能区分来源。
+	if (cachedFallback) {
+		emitMatch(Object.assign(summaryLog(), {
+			source: cachedFallback.source,
+			platform: cachedFallback.platform,
+			platformName: PLATFORM_NAMES[cachedFallback.platform] || cachedFallback.platform,
+			quality: cachedFallback.quality,
+			requestedQuality: quality || null,
+			degraded: true,
+			matched: cachedFallback.track || null,
+			ok: true,
+			cached: true,
+			fallback: 'cached-url-probe-flaky',
+			error: null,
+			ms: Date.now() - startedAt,
+		}))
+		return cachedFallback.url
+	}
 
-	recordRuntimeFailures()
-	recordPlatformFailures()
-	for (const platform of missNotes.keys()) platformHealth.recordAttempt(platform, { miss: true })
+	globallyDone = true
 
 	const missText = missNotes.size
 		? '；' + Array.from(missNotes.entries()).map(([platform, reason]) => `${platform} ${reason}`).join('，')

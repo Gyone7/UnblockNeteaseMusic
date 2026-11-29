@@ -1,10 +1,11 @@
-const { createRuntime } = require('../provider/lx/runtime')
+const sourceRuntime = require('../provider/lx/source-runtime')
+const runtimeHealth = require('../provider/lx/runtime-health')
+const platformHealth = require('../provider/lx/platform-health')
+const cellHealth = require('../provider/lx/cell-health')
 const declarations = require('../provider/lx/declarations')
 const { searchers, pickForKeyword, musicInfoFor, resolveQuality, toStandardQuality } = require('../provider/lx/index')
 const request = require('../request')
 const sources = require('./sources')
-
-const silent = { log() {}, info() {}, warn() {}, error() {}, debug() {}, trace() {} }
 
 const PLATFORM_NAMES = {
 	kg: '酷狗音乐',
@@ -118,38 +119,42 @@ const probeOnce = (method, url, headers, timeoutMs) => {
 	const started = Date.now()
 	return new Promise(resolve => {
 		let settled = false
+		let pending = null
 		const finish = result => {
 			if (settled) return
 			settled = true
 			clearTimeout(timer)
 			resolve(Object.assign({ ms: Date.now() - started }, result))
 		}
-		const timer = setTimeout(() => finish({ ok: false, status: 0, size: 0, type: '', error: '探测超时' }), timeoutMs)
-		request(method, url, headers || {})
-			.then(response => {
-				const status = response.statusCode
-				const responseHeaders = response.headers || {}
-				let size = 0
-				const range = String(responseHeaders['content-range'] || '')
-				const match = range.match(/\/(\d+)$/)
-				if (match) size = parseInt(match[1], 10) || 0
-				if (!size) size = parseInt(responseHeaders['content-length'], 10) || 0
-				const type = String(responseHeaders['content-type'] || '')
-				const audio = isAudioType(type)
-				// A 200 with an empty/zero-length body is not a playable track. Treat
-				// it as a failed probe even when the Content-Type looks like audio.
-				const ok = status >= 200 && status < 400 && audio && size > 0
-				let error = null
-				if (!ok) {
-					if (status >= 300 && status < 400) error = `上游返回无效重定向（HTTP ${status}，无 Location）`
-					else if (!size) error = '上游未返回有效文件大小（可能为空响应）'
-					else if (!audio && type) error = `上游返回 ${type.split(';')[0]}（HTTP ${status}）`
-					else error = `上游返回 HTTP ${status}`
-				}
-				if (typeof response.resume === 'function') response.resume()
-				finish({ ok, status, size, type, error, method })
-			})
-			.catch(error => finish({ ok: false, status: 0, size: 0, type: '', error: (error && error.message) || '请求失败', method }))
+		const timer = setTimeout(() => {
+			finish({ ok: false, status: 0, size: 0, type: '', error: '探测超时' })
+			if (pending && typeof pending.cancel === 'function') pending.cancel(new Error('探测超时'))
+		}, timeoutMs)
+		pending = request(method, url, headers || {})
+		pending.then(response => {
+			const status = response.statusCode
+			const responseHeaders = response.headers || {}
+			let size = 0
+			const range = String(responseHeaders['content-range'] || '')
+			const match = range.match(/\/(\d+)$/)
+			if (match) size = parseInt(match[1], 10) || 0
+			if (!size) size = parseInt(responseHeaders['content-length'], 10) || 0
+			const type = String(responseHeaders['content-type'] || '')
+			const audio = isAudioType(type)
+			// A 200 with an empty/zero-length body is not a playable track. Treat
+			// it as a failed probe even when the Content-Type looks like audio.
+			const ok = status >= 200 && status < 400 && audio && size > 0
+			let error = null
+			if (!ok) {
+				if (status >= 300 && status < 400) error = `上游返回无效重定向（HTTP ${status}，无 Location）`
+				else if (!size) error = '上游未返回有效文件大小（可能为空响应）'
+				else if (!audio && type) error = `上游返回 ${type.split(';')[0]}（HTTP ${status}）`
+				else error = `上游返回 HTTP ${status}`
+			}
+			finish({ ok, status, size, type, error, method })
+			if (typeof response.destroy === 'function') response.destroy()
+		})
+		.catch(error => finish({ ok: false, status: 0, size: 0, type: '', error: (error && error.message) || '请求失败', method }))
 	})
 }
 
@@ -173,36 +178,41 @@ const sniffContainer = (url, timeoutMs = 5000) => new Promise(resolve => {
 	const started = Date.now()
 	let settled = false
 	let timer = null
+	let pending = null
 	const finish = value => {
 		if (settled) return
 		settled = true
 		clearTimeout(timer)
 		resolve(Object.assign({ container: null, status: 0, error: null }, value, { ms: Date.now() - started }))
 	}
-	timer = setTimeout(() => finish({ error: '嗅探超时' }), timeoutMs)
-	request('GET', url, { range: 'bytes=0-2047' })
-		.then(response => {
-			const status = response.statusCode
-			const chunks = []
-			let length = 0
-			let done = false
-			const settle = () => {
-				if (done) return
-				done = true
-				finish({ status, container: containerOf(Buffer.concat(chunks, length)) })
+	timer = setTimeout(() => {
+		finish({ error: '嗅探超时' })
+		if (pending && typeof pending.cancel === 'function') pending.cancel(new Error('探测超时'))
+	}, timeoutMs)
+	pending = request('GET', url, { range: 'bytes=0-2047' })
+	pending.then(response => {
+		const status = response.statusCode
+		const chunks = []
+		let length = 0
+		let done = false
+		const settle = () => {
+			if (done) return
+			done = true
+			finish({ status, container: containerOf(Buffer.concat(chunks, length)) })
+		}
+		response.on('data', chunk => {
+			chunks.push(chunk)
+			length += chunk.length
+			if (length >= 16) {
+				if (typeof response.destroy === 'function') response.destroy()
+				settle()
 			}
-			response.on('data', chunk => {
-				chunks.push(chunk)
-				length += chunk.length
-				if (length >= 16) {
-					if (typeof response.destroy === 'function') response.destroy()
-					settle()
-				}
-			})
-			response.on('end', settle)
-			response.on('error', () => finish({ status, error: '读取响应失败' }))
 		})
-		.catch(error => finish({ error: (error && error.message) || '嗅探失败' }))
+		response.on('end', settle)
+		response.on('aborted', () => finish({ status, error: '音频响应被中断' }))
+		response.on('error', () => finish({ status, error: '读取响应失败' }))
+	})
+	.catch(error => finish({ error: (error && error.message) || '嗅探失败' }))
 })
 
 // Verify a playable URL end to end: HEAD for status/size, a tiny ranged GET to
@@ -214,6 +224,11 @@ const isEncryptedMediaUrl = url => {
 }
 
 const probeUrl = async (url, options = {}) => {
+	const deadline = Number(options.deadline) || 0
+	const timeoutFor = fallback => {
+		const remaining = deadline - Date.now()
+		return remaining > 0 ? Math.max(1, Math.min(Number(fallback) || 5000, remaining)) : 1
+	}
 	if (isEncryptedMediaUrl(url)) {
 		return {
 			ok: false, status: 0, size: 0, type: '', method: 'SKIP', container: null,
@@ -221,12 +236,12 @@ const probeUrl = async (url, options = {}) => {
 		}
 	}
 	const [sniff, head] = await Promise.all([
-		sniffContainer(url, Number(options.sniffTimeout) || 5000),
-		probeOnce('HEAD', url, {}, Number(options.headTimeout) || 5000),
+		sniffContainer(url, timeoutFor(options.sniffTimeout)),
+		probeOnce('HEAD', url, {}, timeoutFor(options.headTimeout)),
 	])
 	let base = head
-	if (!head.ok) {
-		const get = await probeOnce('GET', url, { range: 'bytes=0-1023' }, Number(options.getTimeout) || 8000)
+	if (!head.ok && deadline > Date.now()) {
+		const get = await probeOnce('GET', url, { range: 'bytes=0-1023' }, timeoutFor(options.getTimeout))
 		base = get.ok
 			? Object.assign({}, get, { fallback: head.error || 'HEAD 不可用' })
 			: Object.assign({}, get, { error: get.error || head.error || '无法访问' })
@@ -306,35 +321,54 @@ const withTimeout = (promise, ms, message) => {
 	]).finally(() => clearTimeout(timer))
 }
 
-// 聚合音源普遍对自己限速（星澜是 3 次/1 秒）。测试器一次会跑 5 个平台 × 多档音质，
-// 并发打进去必然撞到音源自己的限流，表现为“请求过于频繁，请稍后重试”的失败。
-// 这里按音源串行排队并留 350ms 间隔（约 2.8 次/秒），把限流控制在音源阈值以下。
-const MIN_SOURCE_CALL_GAP = 350
+// Healthy calls are not artificially slowed down. Only an actual rate-limit
+// response pushes the next call out, so fast sources finish quickly while
+// throttled sources still back off instead of hammering their API.
 const RATE_LIMIT_PATTERN = /请求过于频繁|请求频繁|操作频繁|rate limit|too many requests|429/i
 const isRateLimited = message => RATE_LIMIT_PATTERN.test(String(message || ''))
 
-const callSource = (context, runtime, platform, info, quality, timeoutMs) => {
-	const invoke = () => withTimeout(
-		Promise.resolve().then(() => runtime.getMusicUrl(platform, info, quality)),
-		timeoutMs,
-		`音源取链超时（${Math.round(timeoutMs / 1000)}s）`,
-	)
+const callSource = (context, runtime, platform, info, quality, timeoutMs, deadline = 0) => {
+	const invoke = () => {
+		const remaining = deadline - Date.now()
+		if (deadline && remaining <= 0) return Promise.reject(new Error('测试总预算已用尽'))
+		return withTimeout(
+			Promise.resolve().then(() => runtime.getMusicUrl(platform, info, quality)),
+			deadline ? Math.max(1, Math.min(timeoutMs, remaining)) : timeoutMs,
+			`音源取链超时（${Math.round(timeoutMs / 1000)}s）`,
+		)
+	}
 	if (!context || !context.queue) return invoke()
 	const task = context.queue.then(async () => {
-		const gap = Math.max(0, MIN_SOURCE_CALL_GAP - (Date.now() - context.lastCall))
-		if (gap) await new Promise(resolve => setTimeout(resolve, gap))
+		const wait = Math.max(0, Number(context.nextCallAt || 0) - Date.now())
+		if (wait) await new Promise(resolve => setTimeout(resolve, wait))
 		context.lastCall = Date.now()
 		return invoke()
 	})
 	context.queue = task.then(() => {}, () => {})
-	return task
+	return deadline ? withTimeout(task, Math.max(1, deadline - Date.now()), '测试总预算已用尽') : task
 }
 
-const searchMusicInfo = async (platform, keyword) => {
+const SEARCH_CACHE_TTL_MS = 5 * 60 * 1000
+const searchCache = new Map()
+const searchMusicInfo = async (platform, keyword, deadline = 0) => {
 	const searcher = searchers[platform]
 	if (!searcher) return null
-	const list = await withTimeout(Promise.resolve().then(() => searcher(keyword)), 8000, '搜索超时（8s）')
-	return pickForKeyword(list, keyword)
+	const key = `${platform}\u0000${keyword}`
+	const cached = searchCache.get(key)
+	if (cached && cached.expiresAt > Date.now()) {
+		searchCache.delete(key)
+		searchCache.set(key, cached)
+		return cached.value
+	}
+	const remaining = deadline ? deadline - Date.now() : 8000
+	if (remaining <= 0) throw new Error('测试总预算已用尽')
+	const list = await withTimeout(Promise.resolve().then(() => searcher(keyword)), Math.min(8000, remaining), '搜索超时（8s）')
+	const value = pickForKeyword(list, keyword)
+	if (value) {
+		searchCache.set(key, { value, expiresAt: Date.now() + SEARCH_CACHE_TTL_MS })
+		while (searchCache.size > 100) searchCache.delete(searchCache.keys().next().value)
+	}
+	return value
 }
 
 const resolveTargets = scope => {
@@ -355,17 +389,21 @@ const resolveTargets = scope => {
 
 const combo = async (context, runtime, platform, musicInfo, quality, duration, probeOptions = {}) => {
 	const started = Date.now()
+	const deadline = Number(probeOptions.deadline) || 0
+	if (deadline && deadline <= started) throw new Error('测试总预算已用尽')
 	const info = musicInfoFor(platform, musicInfo, quality)
 	const sourceTimeout = Number(probeOptions.sourceTimeout) || 12000
 	let url = null
 	let sourceError = null
 	for (let attempt = 0; attempt < 3; attempt += 1) {
 		try {
-			url = await callSource(context, runtime, platform, info, quality, sourceTimeout)
+			url = await callSource(context, runtime, platform, info, quality, sourceTimeout, deadline)
 		}
 		catch (error) {
 			sourceError = error
 			if (!isRateLimited(error && error.message) || attempt === 2) break
+			if (context) context.nextCallAt = Date.now() + 1000
+			if (deadline && Date.now() + 1000 >= deadline) break
 			await new Promise(resolve => setTimeout(resolve, 1000))
 		}
 	}
@@ -409,22 +447,20 @@ const rememberCapabilities = context => {
 	return sources.recordCapabilities(context.entry.name, declarations.snapshot(context.runtime))
 }
 
-const ensureReady = async (context, timeoutMs = 21000) => {
+const ensureReady = async (context, timeoutMs = 21000, deadline = 0) => {
 	if (context.ready) return context.ready
+	const budget = deadline ? Math.max(1, Math.min(timeoutMs, deadline - Date.now())) : timeoutMs
 	context.ready = (async () => {
-		context.runtime = createRuntime(context.entry.path, { logger: silent, env: 'desktop', version: '2.7.0' })
-		// Reuse withTimeout so the timer is always cleared once the runtime is
-		// ready. The old bare Promise.race left a live timer for every loaded
-		// (and every inspected) source, keeping timers — and by extension the
-		// runtime — reachable long after the test finished.
+		context.runtime = sourceRuntime.getRuntime(context.entry.path)
 		await withTimeout(
-			context.runtime.ready,
-			timeoutMs,
-			`音源初始化超时（${Math.round(timeoutMs / 1000)}s 内未就绪）`,
+			sourceRuntime.waitReady(context.runtime, budget),
+			budget,
+			`音源初始化超时（${Math.round(budget / 1000)}s 内未就绪）`,
 		)
 		return context.runtime
 	})().catch(error => {
 		context.error = error
+		sourceRuntime.forgetRuntime(context.entry.path)
 		throw error
 	})
 	return context.ready
@@ -443,6 +479,27 @@ const qualitiesFor = (runtime, platform, requested) => {
 	return { declared, qualities: mapped ? [mapped] : [], supported: true }
 }
 
+const coolingSkip = (sourceName, platform, quality) => {
+	const source = runtimeHealth.snapshotOne(sourceName)
+	if (source.circuit === 'open') {
+		return { skipped: true, skipReason: 'circuit', error: `音源熔断冷却中（约 ${Math.ceil(source.remainingMs / 1000)}s），已跳过`, remainingMs: source.remainingMs }
+	}
+	if (source.circuit === 'half-open') {
+		return { skipped: true, skipReason: 'half-open', error: '音源正在半开探测，已跳过主动测试', remainingMs: 0 }
+	}
+	const state = platformHealth.snapshotOne(platform)
+	if (state.remainingMs > 0) {
+		return { skipped: true, skipReason: 'platform', error: `平台冷却中（约 ${Math.ceil(state.remainingMs / 1000)}s），已跳过`, remainingMs: state.remainingMs }
+	}
+	if (quality) {
+		const cell = cellHealth.snapshotOne(sourceName, platform, quality)
+		if (cell.cooling) {
+			return { skipped: true, skipReason: 'cell', error: `该音源/平台/音质格子冷却中（约 ${Math.ceil(cell.remainingMs / 1000)}s），已跳过`, remainingMs: cell.remainingMs }
+		}
+	}
+	return null
+}
+
 // Runs a scoped test and streams progress through `emit(event, payload)`.
 const run = async (options, emit, control = {}) => {
 	const { scope, platform, quality } = options
@@ -451,6 +508,7 @@ const run = async (options, emit, control = {}) => {
 	const targets = resolve(scope)
 	const platforms = platform === 'all' ? PLATFORMS : [platform]
 	const concurrency = Math.max(1, Math.min(16, Number(options.concurrency) || DEFAULT_CONCURRENCY))
+	const skipCooling = options.skipCooling !== false && options.force !== true
 	const startedAt = Date.now()
 	// Allow 0 explicitly (tests / immediate abort), falling back only for
 	// missing or invalid values.
@@ -464,34 +522,42 @@ const run = async (options, emit, control = {}) => {
 	}
 	const expired = () => Boolean((control && control.aborted) || Date.now() > deadline)
 
-	notify('plan', { sources: targets.map(item => item.name), platforms, quality, concurrency })
+	notify('plan', { sources: targets.map(item => item.name), platforms, quality, concurrency, skipCooling })
 
-	// Search once per platform, in parallel; results are independent of the source script.
+	// Search lazily: a cooling source must not waste the shared search budget.
 	const musicInfoByPlatform = {}
-	await Promise.all(platforms.map(async code => {
-		const searchKeyword = keywordFor(code, options)
-		try {
-			const info = await (options.__searchMusicInfo || searchMusicInfo)(code, searchKeyword)
-			musicInfoByPlatform[code] = info
-			notify('search', {
-				platform: code,
-				platformName: PLATFORM_NAMES[code] || code,
-				keyword: searchKeyword,
-				found: Boolean(info),
-				item: info && { name: info.name, singer: info.singer },
-			})
+	const musicInfoPromises = new Map()
+	const getMusicInfo = code => {
+		if (!musicInfoPromises.has(code)) {
+			musicInfoPromises.set(code, (async () => {
+				const searchKeyword = keywordFor(code, options)
+				try {
+					const info = await (options.__searchMusicInfo || searchMusicInfo)(code, searchKeyword, deadline)
+					musicInfoByPlatform[code] = info
+					notify('search', {
+						platform: code,
+						platformName: PLATFORM_NAMES[code] || code,
+						keyword: searchKeyword,
+						found: Boolean(info),
+						item: info && { name: info.name, singer: info.singer },
+					})
+					return info
+				}
+				catch (error) {
+					musicInfoByPlatform[code] = null
+					notify('search', {
+						platform: code,
+						platformName: PLATFORM_NAMES[code] || code,
+						keyword: searchKeyword,
+						found: false,
+						error: error && error.message,
+					})
+					return null
+				}
+			})())
 		}
-		catch (error) {
-			musicInfoByPlatform[code] = null
-			notify('search', {
-				platform: code,
-				platformName: PLATFORM_NAMES[code] || code,
-				keyword: searchKeyword,
-				found: false,
-				error: error && error.message,
-			})
-		}
-	}))
+		return musicInfoPromises.get(code)
+	}
 
 	const summary = { total: 0, passed: 0, degraded: 0, failed: 0, skipped: 0 }
 	const contexts = targets.map(createContext)
@@ -528,9 +594,17 @@ const run = async (options, emit, control = {}) => {
 		const sourceName = context.entry.name
 		const platformName = PLATFORM_NAMES[code] || code
 		if (expired()) return
+		const emitSkip = skip => {
+			notify('result', Object.assign({ source: sourceName, platform: code, platformName }, skip))
+			bump(sourceName, { skipped: true })
+		}
+		if (skipCooling) {
+			const skip = coolingSkip(sourceName, code)
+			if (skip) return emitSkip(skip)
+		}
 		let runtime
 		try {
-			runtime = await ensureReady(context)
+			runtime = await ensureReady(context, 21000, deadline)
 		}
 		catch (error) {
 			notify('result', {
@@ -565,16 +639,6 @@ const run = async (options, emit, control = {}) => {
 			return
 		}
 
-		const musicInfo = musicInfoByPlatform[code]
-		if (!musicInfo) {
-			notify('result', {
-				source: sourceName, platform: code, platformName, quality: null, ok: false,
-				skipped: true, error: '搜索无匹配结果，已跳过',
-			})
-			bump(sourceName, { skipped: true })
-			return
-		}
-
 		const { declared, qualities, supported } = qualitiesFor(runtime, code, quality)
 		if (!supported || !qualities.length) {
 			notify('result', {
@@ -590,15 +654,39 @@ const run = async (options, emit, control = {}) => {
 			return
 		}
 
+		const coolingQualities = new Set()
+		if (skipCooling) {
+			let skippedQualities = 0
+			for (const q of qualities) {
+				const skip = coolingSkip(sourceName, code, q)
+				if (!skip) continue
+				skippedQualities += 1
+				coolingQualities.add(q)
+				emitSkip(Object.assign({ quality: q }, skip))
+			}
+			if (skippedQualities === qualities.length) return
+		}
+
+		const musicInfo = await getMusicInfo(code)
+		if (!musicInfo) {
+			notify('result', {
+				source: sourceName, platform: code, platformName, quality: null, ok: false,
+				skipped: true, error: '搜索无匹配结果，已跳过',
+			})
+			bump(sourceName, { skipped: true })
+			return
+		}
+
 		const duration = (musicInfo.interval || 0) > 0 ? musicInfo.interval : 0
 		const probeOptions = {
 			headTimeout: Number(options.headTimeout) || 5000,
 			getTimeout: Number(options.getTimeout) || 8000,
 			sniffTimeout: Number(options.sniffTimeout) || 5000,
 			sourceTimeout: Number(options.sourceTimeout) || 12000,
+			deadline,
 		}
 		await mapLimit(qualities, Math.min(concurrency, 4), async q => {
-			if (expired()) return
+			if (expired() || coolingQualities.has(q)) return
 			const result = await combo(context, runtime, code, musicInfo, q, duration, probeOptions)
 			if (expired()) return
 			bump(sourceName, result)
@@ -625,7 +713,10 @@ const run = async (options, emit, control = {}) => {
 	// Persist health so the runtime can rank fallback sources.
 	const report = []
 	for (const [name, stat] of statBySource) {
-		if (!stat.total) continue
+		if (!stat.total) {
+			report.push({ name, passed: 0, degraded: 0, total: 0, skipped: stat.skipped, rate: null })
+			continue
+		}
 		const health = sources.recordHealth(name, Object.assign({ keyword }, stat))
 		report.push({ name, passed: stat.passed, degraded: stat.degraded, total: stat.total, skipped: stat.skipped, rate: health && health.rate })
 	}
@@ -647,16 +738,19 @@ const quickTest = async (name, options = {}) => {
 	const wyKeyword = options.keywordWy || DEFAULT_WY_KEYWORD
 	const requested = options.quality || '320k'
 	const startedAt = Date.now()
-
-	const infos = {}
-	await Promise.all(platforms.map(async code => {
-		try { infos[code] = await searchMusicInfo(code, code === 'wy' ? wyKeyword : keyword) }
-		catch (error) { infos[code] = null }
-	}))
+	const timeoutValue = Number(options.totalTimeout)
+	const deadline = startedAt + (Number.isFinite(timeoutValue) ? Math.max(0, timeoutValue) : 15000)
+	const skipCooling = options.skipCooling !== false && options.force !== true
+	if (skipCooling) {
+		const skip = coolingSkip(name, platforms[0])
+		if (skip && skip.skipReason !== 'platform') {
+			return { source: name, ok: false, skipped: true, passed: 0, degraded: 0, total: 0, error: skip.error, results: [skip], ms: Date.now() - startedAt }
+		}
+	}
 
 	let runtime
 	try {
-		runtime = await ensureReady(context, Number(options.loadTimeout) || 7000)
+		runtime = await ensureReady(context, Number(options.loadTimeout) || 7000, deadline)
 	}
 	catch (error) {
 		const result = { source: context.entry.name, ok: false, passed: 0, degraded: 0, total: 0, error: '音源加载失败: ' + (error && error.message), results: [], ms: Date.now() - startedAt }
@@ -667,7 +761,24 @@ const quickTest = async (name, options = {}) => {
 	rememberCapabilities(context)
 
 	const jobs = []
+	const searchable = []
 	for (const code of platforms) {
+		if (Date.now() >= deadline) break
+		if (skipCooling) {
+			const skip = coolingSkip(name, code)
+			if (skip) {
+				jobs.push({ code, skip })
+				continue
+			}
+		}
+		searchable.push(code)
+	}
+	const infos = {}
+	await Promise.all(searchable.map(async code => {
+		try { infos[code] = await searchMusicInfo(code, code === 'wy' ? wyKeyword : keyword, deadline) }
+		catch (error) { infos[code] = null }
+	}))
+	for (const code of searchable) {
 		const musicInfo = infos[code]
 		if (!musicInfo) continue
 		const { declared, qualities: declaredQualities, supported } = qualitiesFor(runtime, code, requested)
@@ -682,20 +793,27 @@ const quickTest = async (name, options = {}) => {
 	}
 
 	const results = await mapLimit(jobs, Math.min(platforms.length || 3, 5), async job => {
+		if (job.skip) return Object.assign({ platform: job.code, platformName: PLATFORM_NAMES[job.code] || job.code, quality: null, ok: false }, job.skip)
+		if (skipCooling) {
+			const skip = coolingSkip(name, job.code, job.quality)
+			if (skip) return Object.assign({ platform: job.code, platformName: PLATFORM_NAMES[job.code] || job.code, quality: job.quality, ok: false }, skip)
+		}
 		const duration = (job.musicInfo.interval || 0) > 0 ? job.musicInfo.interval : 0
 		const result = await combo(context, runtime, job.code, job.musicInfo, job.quality, duration, {
 			headTimeout: 2000,
 			getTimeout: 3000,
 			sniffTimeout: 3000,
 			sourceTimeout: Number(options.sourceTimeout) || 9000,
+			deadline,
 		})
 		return Object.assign({ platform: job.code, platformName: PLATFORM_NAMES[job.code] || job.code, quality: job.quality }, result)
 	})
 
-	const passed = results.filter(item => item.ok).length
-	const degraded = results.filter(item => item.degraded).length
-	const total = results.length
-	const report = { source: context.entry.name, ok: passed + degraded > 0, passed, degraded, total, results, ms: Date.now() - startedAt }
+	const tested = results.filter(item => !item.skipped)
+	const passed = tested.filter(item => item.ok).length
+	const degraded = tested.filter(item => item.degraded).length
+	const total = tested.length
+	const report = { source: context.entry.name, ok: passed + degraded > 0, passed, degraded, total, skipped: results.length - total, results, ms: Date.now() - startedAt }
 	if (total) sources.recordHealth(name, { passed, degraded, total, keyword })
 	return report
 }
@@ -734,7 +852,7 @@ const inspectSource = async (name, options = {}) => {
 const __testing = {
 	mapLimit, withTimeout, isRateLimited, callSource, qualitiesFor,
 	containerOf, formatOf, kbpsOf, isAudioType, isEncryptedMediaUrl,
-	keywordFor, rangeOf, combo, resolveTargets,
+	keywordFor, rangeOf, combo, resolveTargets, coolingSkip, ensureReady,
 }
 
 module.exports = {

@@ -1,191 +1,278 @@
-<img src="https://user-images.githubusercontent.com/26399680/47980314-0e3f1700-e102-11e8-8857-e3436ecc8beb.png" alt="logo" width="140" height="140" align="right">
+# UnblockNeteaseMusic（LX 音源改造版）
 
-# UnblockNeteaseMusic
+一个自建网易云音乐代理服务：保留原项目的 HTTP/HTTPS 代理与响应改写逻辑，把播放取链改为加载 **LX Music 自定义音源脚本**，并提供一个用于导入、测试和管理音源的本地管理台。
 
-解锁网易云音乐客户端变灰歌曲
+本项目基于 [nondanee/UnblockNeteaseMusic](https://github.com/nondanee/UnblockNeteaseMusic) 改造。**仓库不附带音源脚本、付费 Key 或可用证书私钥，也不提供在线代理服务。**
 
-## 特性
+## 功能
 
-- 使用 QQ / 虾米 / 百度 / 酷狗 / 酷我 / 咪咕 / JOOX 音源替换变灰歌曲链接 (默认仅启用一、五、六)
-- 为请求增加 `X-Real-IP` 参数解锁海外限制，支持指定网易云服务器 IP，支持设置上游 HTTP / HTTPS 代理
-- 完整的流量代理功能 (HTTP / HTTPS)，可直接作为系统代理 (同时支持 PAC)
+- 代理网易云音乐客户端的 HTTP/HTTPS 请求，改写歌曲播放地址。
+- 加载符合 LX Music `globalThis.lx` 协议的自定义音源脚本。
+- 支持酷狗、酷我、QQ 音乐、咪咕和网易云平台的搜索与取链。
+- 多音源、多平台、多候选与多音质故障转移。
+- 运行时健康度、熔断、平台冷却和音源×平台×音质单元格健康路由。
+- 成功直链缓存，减少重复请求第三方音源。
+- 本地管理台：导入、链接导入、在线仓库检索、测试、更新、重命名、停用、删除和路由策略配置。
+- 请求日志、运行时指标和 `/metrics`。
+- 可选本地会员伪装，用于解锁客户端的音质选项；不会获得真实会员权益。
 
-## 运行
+> 音源脚本由第三方提供，通常包含付费 API Key。请自行确认音源来源、服务条款和当地法律的合规性。
 
-使用 npx
+## 工作原理
 
-```
-$ npx @nondanee/unblockneteasemusic
-```
-
-或使用 Docker
-
-```
-$ docker run nondanee/unblockneteasemusic
-```
-
-```
-$ docker-compose up
-```
-
-### 配置参数
-
-```
-$ unblockneteasemusic -h
-usage: unblockneteasemusic [-v] [-p port] [-a address] [-u url] [-f host]
-                           [-o source [source ...]] [-t token] [-e url] [-s]
-                           [-h]
-
-optional arguments:
-  -v, --version                   output the version number
-  -p port, --port port            specify server port
-  -a address, --address address   specify server host
-  -u url, --proxy-url url         request through upstream proxy
-  -f host, --force-host host      force the netease server ip
-  -o source [source ...], --match-order source [source ...]
-                                  set priority of sources
-  -t token, --token token         set up proxy authentication
-  -e url, --endpoint url          replace virtual endpoint with public host
-  -s, --strict                    enable proxy limitation
-  -h, --help                      output usage information
+```text
+网易云客户端
+    │ hosts / PAC / 系统代理
+    ▼
+UnblockNeteaseMusic（HTTP/HTTPS MITM 代理）
+    │ 拦截歌曲播放地址请求
+    ▼
+LX 路由引擎
+    ├─ 搜索目标平台歌曲
+    ├─ 选择音源并调用 musicUrl(...)
+    ├─ 校验返回直链
+    └─ 失败时按健康度、平台和音质继续尝试
+    ▼
+将可用直链回填到网易云响应
 ```
 
-## 使用
+管理台独立监听 `LX_ADMIN_PORT`（默认 `8088`），与客户端代理端口分开。它没有内置鉴权，**只能监听内网或本机回环地址**。
 
-**警告：本项目不提供线上 demo，请不要轻易信任使用他人提供的公开代理服务，以免发生安全问题**
+## 环境要求
 
-**若将服务部署到公网，强烈建议使用严格模式 (此模式下仅放行网易云音乐所属域名的请求) `-s`  限制代理范围 (需使用 PAC 或 hosts)，~~或启用 Proxy Authentication `-t <name>:<password>` 设置代理用户名密码~~ (目前密码认证在 Windows 客户端设置和 macOS 系统设置都无法生效，请不要使用)，以防代理被他人滥用**
+- Node.js 22 或更高版本
+- Docker 与 Docker Compose（推荐部署方式）
+- OpenSSL（本机生成证书或运行容器启动脚本时需要）
 
-支持 Windows 客户端，UWP 客户端，Android 客户端，Linux 客户端 (1.2 版本以上需要自签证书 MITM，启动客户端需要增加 `--ignore-certificate-errors` 参数)，macOS 客户端 (726 版本以上需要自签证书)，iOS 客户端 (配置 https endpoint 或使用自签证书) 和网页版 (需要自签证书，需要脚本配合)
+项目没有运行时 npm 依赖，本机运行不需要执行 `npm install`。
 
-目前除 UWP 外其它客户端均优先请求 HTTPS 接口，默认配置下本代理对网易云所有 HTTPS API 连接返回空数据，促使客户端降级使用 HTTP 接口 (新版 Linux 客户端和 macOS 客户端已无法降级)
+## 快速开始
 
-因 UWP 应用存在网络隔离，限制流量发送到本机，若使用的代理在 localhost，或修改的 hosts 指向 localhost，需为 "网易云音乐 UWP" 手动开启 loopback 才能使用，请以**管理员身份**执行命令
+### Docker Compose
+
+```bash
+git clone <你的仓库地址>
+cd UnblockNeteaseMusic
+cp .env.example .env
+docker compose up --build -d
+```
+
+首次启动时，容器会在挂载的 `./certs/` 目录生成自签 CA 和服务器证书；已有有效证书不会被覆盖。
+
+默认端口：
+
+| 服务 | 宿主机端口 | 容器端口 |
+| --- | ---: | ---: |
+| 客户端代理 | `8080` | `8080` |
+| 管理台 | `8088` | `8088` |
+| HTTPS MITM 自回连 | 不发布 | `8081` |
+
+打开管理台：
+
+```text
+http://127.0.0.1:8088
+```
+
+如果服务器在另一台机器上，请使用服务器内网 IP。**不要把管理台暴露到公网。**
+
+### 本机运行
+
+```bash
+sh scripts/generate-certs.sh
+node app.js -p 8080:8081
+```
+
+Windows PowerShell 可以执行：
 
 ```powershell
-checknetisolation loopbackexempt -a -n="1F8B0F94.122165AE053F_j2p0p5q0044a6"
+bash scripts/generate-certs.sh
+node app.js -p 8080:8081
 ```
 
-### 方法 1. 修改 hosts
+管理台默认仍为 `http://127.0.0.1:8088`。可通过环境变量调整：
 
-向 hosts 文件添加两条规则
-
-```
-<Server IP> music.163.com
-<Server IP> interface.music.163.com
+```bash
+LX_ADMIN_PORT=18088 node app.js -p 18080:18081
 ```
 
-> 使用此方法必须监听 80 端口 `-p 80` 
->
-> **若在本机运行程序**，请指定网易云服务器 IP `-f xxx.xxx.xxx.xxx` (可在修改 hosts 前通过 `ping music.163.com` 获得) **或** 使用代理 `-u http(s)://xxx.xxx.xxx.xxx:xxx`，以防请求死循环
->
-> **Android 客户端下修改 hosts 无法直接使用**，原因和解决方法详见[云音乐安卓又搞事啦](https://jixun.moe/post/netease-android-hosts-bypass/)，[安卓免 root 绕过网易云音乐 IP 限制](https://jixun.moe/post/android-block-netease-without-root/)
+### 端口冲突
 
-### 方法 2. 设置代理
+只修改宿主机映射端口，不要修改容器内部的 `8080`、`8081`、`8088`：
 
-PAC 自动代理脚本地址 `http://<Server Name:PORT>/proxy.pac`
-
-全局代理地址填写服务器地址和端口号即可
-
-| 平台    | 基础设置 |
-| :------ | :------------------------------- |
-| Windows | 设置 > 工具 > 自定义代理 (客户端内) |
-| UWP     | Windows 设置 > 网络和 Internet > 代理 |
-| Linux   | 系统设置 > 网络 > 网络代理 |
-| macOS   | 系统偏好设置 > 网络 > 高级 > 代理 |
-| Android | WLAN > 修改网络 > 高级选项 > 代理 |
-| iOS     | 无线局域网 > HTTP 代理 > 配置代理 |
-
-> 代理工具和方法有很多请自行探索，欢迎在 issues 讨论
-
-### ✳方法 3. 调用接口
-
-作为依赖库使用
-
-```
-$ npm install @nondanee/unblockneteasemusic
+```bash
+cp .env.example .env
 ```
 
-```javascript
-const match = require('@nondanee/unblockneteasemusic')
-
-/** 
- * Set proxy or hosts if needed
- */
-global.proxy = require('url').parse('http://127.0.0.1:1080')
-global.hosts = {'i.y.qq.com': '59.37.96.220'}
-
-/**
- * Find matching song from other platforms
- * @param {Number} id netease song id
- * @param {Array<String>||undefined} source support qq, xiami, baidu, kugou, kuwo, migu, joox
- * @return {Promise<Object>}
- */
-match(418602084, ['qq', 'kuwo', 'migu']).then(console.log)
+```dotenv
+PROXY_HOST_PORT=18080
+ADMIN_HOST_PORT=18088
 ```
 
-## 效果
+然后重新创建容器：
 
-#### Windows 客户端
+```bash
+docker compose up -d
+```
 
-<img src="https://user-images.githubusercontent.com/26399680/60316017-87de8a80-999b-11e9-9381-16d40efbe7f6.png" width="100%">
+管理台变为 `http://127.0.0.1:18088`，客户端代理变为 `127.0.0.1:18080`。
 
-#### UWP 客户端
+## 导入音源
 
-<img src="https://user-images.githubusercontent.com/26399680/52215123-5a028780-28ce-11e9-8491-08c4c5dac3b4.png" width="100%">
+1. 打开管理台的“音源管理”。
+2. 选择本地 `.js` 文件、HTTP(S) 直链，或使用“在线音源”检索 GitHub 仓库。
+3. 导入后先“解析能力”和“测试音源”，确认平台、音质和直链可用。
+4. 点击“设为当前”将该音源设为首选音源。
 
-#### Linux 客户端
+第一个导入的音源会自动成为当前音源。这里的“当前”是**首选/默认音源**，不是唯一启用开关：`sources/` 下所有顶层 `.js` 音源都会参与路由，系统会根据健康度和策略选择实际音源。
 
-<img src="https://user-images.githubusercontent.com/26399680/60316169-18b56600-999c-11e9-8ae5-5cd168b0edae.png" width="100%">
+音源文件保存在 `sources/`，该目录已被 Git 忽略。不要将音源文件、备份目录或其中的 API Key 提交到公开仓库。
 
-#### macOS 客户端
+## 客户端接入
 
-<img src="https://user-images.githubusercontent.com/26399680/52196035-51418f80-2895-11e9-8f33-78a631cdf151.png" width="100%">
+### 方法一：系统代理或客户端内自定义代理
 
-#### Android 客户端
+在网易云客户端或系统中填写：
 
-<img src="https://user-images.githubusercontent.com/26399680/57972549-eabd2900-79ce-11e9-8fef-95cb60906298.png" width="50%">
+```text
+代理地址：<服务器IP>
+代理端口：8080
+```
 
-#### iOS 客户端
+PAC 地址：
 
-<img src="https://user-images.githubusercontent.com/26399680/57972440-f90a4580-79cc-11e9-8dbf-6150ee299b9c.jpg" width="50%">
+```text
+http://<服务器IP>:8080/proxy.pac
+```
 
-## 致谢
+| 平台 | 设置位置 |
+| --- | --- |
+| Windows 客户端 | 设置 → 工具 → 自定义代理 |
+| Windows 系统 | 设置 → 网络和 Internet → 代理 |
+| macOS | 系统设置 → 网络 → 详细信息 → 代理 |
+| Linux | 系统设置 → 网络 → 网络代理 |
+| Android | WLAN → 修改网络 → 高级选项 → 代理 |
+| iOS | 无线局域网 → HTTP 代理 |
 
-感谢大佬们为逆向 eapi 所做的努力
+### 方法二：修改 hosts
 
-使用的其它平台音源 API 出自
+```text
+<服务器IP> music.163.com
+<服务器IP> interface.music.163.com
+```
 
-[trazyn/ieaseMusic](https://github.com/trazyn/ieaseMusic)
+使用 hosts 方式时，代理需要监听 `80` 端口，例如 `node app.js -p 80`。Docker 部署需要相应调整宿主机端口映射，并确保没有端口冲突。
 
-[listen1/listen1_chrome_extension](https://github.com/listen1/listen1_chrome_extension)
+如果客户端与代理运行在同一台机器上，需要避免请求环路：指定正确的网易云服务器 IP（`-f`）或配置上游代理（`-u`）。
 
-向所有同类项目致敬
+### 证书
 
-[EraserKing/CloudMusicGear](https://github.com/EraserKing/CloudMusicGear)
+HTTPS 拦截需要客户端信任自签 CA：
 
-[EraserKing/Unblock163MusicClient](https://github.com/EraserKing/Unblock163MusicClient)
+- 将 `certs/ca.crt` 导入客户端或系统信任库。
+- `certs/ca.key` 和 `certs/server.key` 是私钥，只能留在服务器。
+- 更换 CA 后，客户端需要重新信任新的 `ca.crt`。
 
-[ITJesse/UnblockNeteaseMusic](https://github.com/ITJesse/UnblockNeteaseMusic/)
+部分桌面客户端默认会降级到 HTTP；Linux、macOS 和网页版通常需要显式信任证书或使用 `--ignore-certificate-errors` 参数。
 
-[bin456789/Unblock163MusicClient-Xposed](https://github.com/bin456789/Unblock163MusicClient-Xposed)
+## 管理台功能
 
-[YiuChoi/Unlock163Music](https://github.com/YiuChoi/Unlock163Music)
+- **概览**：音源数量、当前音源、健康状态和快捷操作。
+- **音源管理**：搜索、筛选、批量停用、导入、更新、重命名、删除、详情与能力测试。
+- **在线音源**：检索 GitHub 仓库、分析候选脚本并导入。
+- **音源测试**：按平台和音质执行取链、格式、大小与码率校验。
+- **运行时路由**：查看音源、平台和单元格健康度，调整策略预设、平台开关和音质策略。
+- **日志**：查看客户端请求、播放结果、音源尝试链和失败原因。
+- **指标**：`http://<服务器IP>:8088/metrics`，建议仅内网访问。
 
-[yi-ji/NeteaseMusicAbroad](https://github.com/yi-ji/NeteaseMusicAbroad)
+## 路由与音质
 
-[stomakun/NeteaseReverseLadder](https://github.com/stomakun/NeteaseReverseLadder/)
+路由由以下状态共同决定：
 
-[fengjueming/unblock-NetEaseMusic](https://github.com/fengjueming/unblock-NetEaseMusic)
+- 当前音源具有有限优先级；候选按音质屏障、能力声明、近期成功率、延迟和手动策略综合评分。
+- 高音质档位结束前不接受低音质抢先返回，避免可降级的源挡住真正的 Hi-Res/母带链路。
+- 音源连续失败会触发熔断和指数退避，冷却结束后仅允许一次半开探测。
+- 平台故障按音源隔离：只冷却该音源使用的平台并降低排序，不影响其他音源；特定“音源×平台×音质”格子另有独立冷却和限流。
+- 成功直链默认缓存 5 分钟，命中前重新检查最低音质、平台开关、黑名单和音源版本。
+- 主动测试复用生产运行时并缓存搜索结果；默认跳过生产冷却，可关闭“跳过冷却”进行强制诊断，且不会改写生产熔断。
+- 所有候选失败时，仍会回落到客户端原始响应。
 
-[acgotaku/NetEaseMusicWorld](https://github.com/acgotaku/NetEaseMusicWorld)
+路由策略保存在 `sources/.routing-config.json`，管理台修改会持久化。环境变量优先于该文件中的数值配置。
 
-[mengskysama/163-Cloud-Music-Unlock](https://github.com/mengskysama/163-Cloud-Music-Unlock)
+### 常用环境变量
 
-[azureplus/163-music-unlock](https://github.com/azureplus/163-music-unlock)
+| 变量 | 说明 | 默认值 |
+| --- | --- | --- |
+| `LX_ADMIN_PORT` | 管理台端口 | `8088` |
+| `LX_SOURCES_DIR` | 音源目录 | `sources` |
+| `LX_SOURCE_PLATFORMS` | 平台尝试顺序 | `kg,kw,tx,mg,wy` |
+| `LX_SOURCE_QUALITY` | 客户端未指定音质时的兜底档位 | `320k` |
+| `LX_SOURCE_FOLLOW_LEVEL` | 是否跟随客户端请求音质 | `true` |
+| `LX_SWITCH_TIMEOUT_MS` | 单曲取链总超时 | `20000` |
+| `LX_SWITCH_MAX_ATTEMPTS` | 单曲最大尝试次数 | `32` |
+| `LX_SWITCH_SOURCE_TRIES` | 单音源最大尝试次数 | `8` |
+| `LX_URL_CACHE_TTL_MS` | 成功直链缓存时间 | `300000` |
+| `LX_CIRCUIT_FAILURES` | 音源熔断阈值 | `3` |
+| `LX_CIRCUIT_COOLDOWN_MS` | 音源基础冷却时间 | `300000` |
+| `ENABLE_LOCAL_VIP` | 本地会员伪装：`true`、`cvip` 或 `svip` | 关闭 |
+| `LOCAL_VIP_UID` | 仅对指定 UID 启用会员伪装，逗号分隔 | 全部用户 |
+| `LX_TLS_KEY` / `LX_TLS_CERT` | 覆盖证书和私钥路径 | 未设置 |
+| `LX_CERT_DIR` | 证书目录 | `certs` |
 
-[typcn/163music-mac-client-unlock](https://github.com/typcn/163music-mac-client-unlock)
+完整参数和实现说明见 [LX-SOURCE.md](./LX-SOURCE.md)。
+
+## 测试
+
+```bash
+npm test
+```
+
+测试使用 Node.js 内置测试框架，覆盖音源生命周期、管理台接口、路由配置、缓存、健康度、更新、错误处理和日志等模块。发布前还应执行 `npm run pack:check`，检查 npm 包未包含私钥、真实证书、音源或本地配置。
+
+单独检查证书链：
+
+```bash
+node scripts/check-certs.js
+```
+
+## 项目结构
+
+```text
+.
+├── app.js                       # CLI 与启动入口
+├── src/
+│   ├── admin/                   # 管理台、音源生命周期、在线检索与更新
+│   ├── provider/lx/             # LX 运行时、搜索、路由、健康度与缓存
+│   ├── certificate.js           # 证书路径解析
+│   ├── routing-config.js        # 用户路由策略持久化
+│   ├── config.js                # 环境变量与策略配置
+│   ├── hook.js                  # 网易云响应改写
+│   └── server.js                # HTTP/HTTPS 代理
+├── certs/                       # 本地证书不提交；仅 cnf 模板纳入版本控制
+├── sources/                     # 本地音源与运行状态，不提交
+├── scripts/                     # 证书、检查和打包脚本
+├── test/                        # 自动化测试
+├── docker-compose.yml
+└── Dockerfile
+```
+
+## 安全与合规
+
+- 不要把代理或管理台直接暴露到公网。
+- 管理台没有鉴权，只能监听本机或受信任内网。
+- 严格模式 `-s` 只能限制代理目标域名，不能替代网络访问控制。
+- 不要把 `certs/*.key`、`sources/`、`source/`、备份目录或包含 Key 的日志发布到公开仓库。
+- 代理能够看到客户端请求的明文内容，请只在可信设备上运行。
+
+发布前请阅读 [SECURITY.md](./SECURITY.md) 和 [PUBLISHING.md](./PUBLISHING.md)。
+
+## 已知限制
+
+- 音源质量、曲库和稳定性取决于第三方脚本及其后端。
+- 平台搜索接口可能变化，需要同步维护。
+- 首次播放变灰歌曲时，搜索和取链可能产生明显延迟。
+- 音源脚本在 Node `vm` 沙箱中运行，不提供 `require`，但仍应只导入可信脚本。
+- 本地会员伪装只影响客户端显示与请求行为，不提供真实会员权益。
 
 ## 许可
 
-The MIT License
+本项目沿用上游 MIT 许可证，保留原作者署名。详见 [LICENSE](./LICENSE)。

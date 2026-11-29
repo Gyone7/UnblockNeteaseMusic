@@ -1,11 +1,74 @@
 const fs = require('fs')
 const net = require('net')
 const path = require('path')
+const { Transform } = require('stream')
 const parse = require('url').parse
 
 const sni = require('./sni')
 const hook = require('./hook')
 const request = require('./request')
+const logs = require('./admin/logs')
+const config = require('./config')
+const metrics = require('./metrics')
+const startup = require('./startup')
+const certificate = require('./certificate')
+
+// Keep a small, human-readable snapshot of an ordinary API response for the
+// admin log detail. This is deliberately bounded: logs are persisted and
+// high-frequency traffic must not turn into a multi-megabyte file.
+const RESPONSE_PREVIEW_LIMIT = 12 * 1024
+const BINARY_RESPONSE_TYPE = /(?:audio|video|image|octet-stream|zip|pdf)/i
+
+const responseCapture = ctx => {
+	const headers = ctx.proxyRes && ctx.proxyRes.headers || {}
+	const contentType = String(headers['content-type'] || '')
+	const binary = BINARY_RESPONSE_TYPE.test(contentType)
+	const chunks = []
+	let captured = 0
+	let total = 0
+	let finished = false
+
+	return {
+		push(chunk) {
+			if (chunk == null) return
+			const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk))
+			total += buffer.length
+			if (binary || captured >= RESPONSE_PREVIEW_LIMIT) return
+			const part = buffer.slice(0, RESPONSE_PREVIEW_LIMIT - captured)
+			if (part.length) {
+				chunks.push(part)
+				captured += part.length
+			}
+		},
+		finish() {
+			if (finished) return
+			finished = true
+			if (!ctx.log || ctx.log.responsePreview || ctx.netease) return
+			const patch = {
+				responseBytes: total,
+				responseContentType: contentType,
+				responseCapturedAt: Date.now(),
+			}
+			if (!binary && chunks.length) {
+				patch.responsePreview = Buffer.concat(chunks).toString('utf8')
+				patch.responseTruncated = total > captured
+			}
+			logs.update(ctx.log.rid, patch)
+		},
+	}
+}
+
+const finishAborted = ctx => {
+	if (!ctx.log) return
+	const error = ctx.error && (ctx.error.message || ctx.error)
+	logs.finish(ctx.log.rid, {
+		status: ctx.proxyRes && ctx.proxyRes.statusCode,
+		responseAt: Date.now(),
+		durationMs: Date.now() - (Number(ctx.log.at) || Date.now()),
+		error: error ? String(error) : '客户端连接中断或代理未收到完整响应',
+		aborted: true,
+	})
+}
 
 const proxy = {
 	core: {
@@ -27,13 +90,18 @@ const proxy = {
 				Promise.resolve()
 				.then(() => proxy.protect(ctx))
 				.then(() => proxy.authenticate(ctx))
+				.then(() => proxy.requireReady(ctx))
+				.then(() => proxy.requireSource(ctx))
 				.then(() => hook.request.before(ctx))
 				.then(() => proxy.filter(ctx))
 				.then(() => proxy.log(ctx))
 				.then(() => proxy.mitm.request(ctx))
 				.then(() => hook.request.after(ctx))
 				.then(() => proxy.mitm.response(ctx))
-				.catch(() => proxy.mitm.close(ctx))
+				.catch(() => {
+					if (hook.request.fallback(ctx)) return proxy.mitm.response(ctx)
+					return proxy.mitm.close(ctx)
+				})
 			}
 		},
 		tunnel: (req, socket, head) => {
@@ -41,6 +109,7 @@ const proxy = {
 			Promise.resolve()
 			.then(() => proxy.protect(ctx))
 			.then(() => proxy.authenticate(ctx))
+			.then(() => proxy.requireSource(ctx))
 			.then(() => hook.connect.before(ctx))
 			.then(() => proxy.filter(ctx))
 			.then(() => proxy.log(ctx))
@@ -53,8 +122,10 @@ const proxy = {
 	},
 	abort: (socket, from) => {
 		// console.log('call abort', from)
-		if (socket) socket.end()
-		if (socket && !socket.destroyed) socket.destroy()
+		if (socket && !socket.destroyed) {
+			socket.end()
+			socket.destroy()
+		}
 	},
 	protect: ctx => {
 		const {req, res, socket} = ctx
@@ -101,21 +172,68 @@ const proxy = {
 	mitm: {
 		request: ctx => new Promise((resolve, reject) => {
 			if (ctx.decision === 'close') return reject(ctx.error = ctx.decision)
-			const {req} = ctx
+			const {req, res} = ctx
 			const url = parse(req.url)
 			const options = request.configure(req.method, url, req.headers)
+			let settled = false
+			let timer = null
+			const finish = (fn, value) => {
+				if (settled) return
+				settled = true
+				if (timer) clearTimeout(timer)
+				fn(value)
+			}
+			const abortUpstream = () => {
+				if (!settled && ctx.proxyReq) ctx.proxyReq.destroy(Object.assign(new Error('client aborted'), {code: 'ECONNRESET'}))
+				else if (ctx.proxyRes) ctx.proxyRes.destroy()
+			}
+			req.once('aborted', abortUpstream)
+			if (res) res.once('close', () => { if (!res.writableFinished) abortUpstream() })
 			ctx.proxyReq = request.create(url)(options)
-			.on('response', proxyRes => resolve(ctx.proxyRes = proxyRes))
-			.on('error', error => reject(ctx.error = error))
+			.on('response', proxyRes => {
+				ctx.proxyRes = proxyRes
+				if (res) res.once('close', () => { if (!res.writableFinished && ctx.proxyRes) ctx.proxyRes.destroy() })
+				finish(resolve, proxyRes)
+			})
+			.on('error', error => finish(reject, ctx.error = error))
+			const timeoutMs = ctx.vipFallback ? 2500 : config.proxy.connectTimeoutMs
+			timer = setTimeout(() => {
+				const error = Object.assign(new Error('upstream timeout after ' + timeoutMs + 'ms'), {code: 'ETIMEDOUT'})
+				if (ctx.proxyReq) ctx.proxyReq.destroy(error)
+				finish(reject, ctx.error = error)
+			}, timeoutMs)
+			if (typeof timer.unref === 'function') timer.unref()
 			req.readable ? req.pipe(ctx.proxyReq) : ctx.proxyReq.end(req.body)
 		}),
 		response: ctx => {
 			const {res, proxyRes} = ctx
 			proxyRes.on('error', () => proxy.abort(proxyRes.socket, 'proxyRes'))
+			// body 阶段也按空闲超时释放 socket；持续传输的正常音频/大文件不会误伤。
+			if (typeof proxyRes.setTimeout === 'function') proxyRes.setTimeout(config.proxy.connectTimeoutMs, () => proxyRes.destroy(Object.assign(new Error('upstream body timeout'), {code: 'ETIMEDOUT'})))
 			res.writeHead(proxyRes.statusCode, proxyRes.headers)
-			proxyRes.readable ? proxyRes.pipe(res) : res.end(proxyRes.body)
+			if (proxyRes.readable) {
+				const capture = responseCapture(ctx)
+				const tap = new Transform({
+					transform(chunk, encoding, callback) {
+						capture.push(chunk)
+						callback(null, chunk)
+					},
+					flush(callback) {
+						capture.finish()
+						callback()
+					},
+				})
+				proxyRes.pipe(tap).pipe(res)
+			}
+			else {
+				const capture = responseCapture(ctx)
+				capture.push(proxyRes.body)
+				capture.finish()
+				res.end(proxyRes.body)
+			}
 		},
 		close: ctx => {
+			finishAborted(ctx)
 			proxy.abort(ctx.res.socket, 'mitm')
 		}
 	},
@@ -124,51 +242,204 @@ const proxy = {
 			if (ctx.decision === 'close') return reject(ctx.error = ctx.decision)
 			const {req} = ctx
 			const url = parse('https://' + req.url)
+			let settled = false
+			let timer = null
+			let proxySocket = null
+			const finish = (fn, value) => {
+				if (settled) return
+				settled = true
+				if (timer) clearTimeout(timer)
+				fn(value)
+			}
 			if (global.proxy && !req.local) {
 				const options = request.configure(req.method, url, req.headers)
-				request.create(proxy)(options)
-				.on('connect', (_, proxySocket) => resolve(ctx.proxySocket = proxySocket))
-				.on('error', error => reject(ctx.error = error))
+				proxySocket = request.create(url, global.proxy)(options)
+				.on('connect', (_, socket) => finish(resolve, ctx.proxySocket = socket))
+				.on('error', error => finish(reject, ctx.error = error))
 				.end()
 			}
 			else {
-				const proxySocket = net.connect(url.port || 443, request.translate(url.hostname))
-				.on('connect', () => resolve(ctx.proxySocket = proxySocket))
-				.on('error', error => reject(ctx.error = error))
+				proxySocket = net.connect(url.port || 443, request.translate(url.hostname))
+				.on('connect', () => finish(resolve, ctx.proxySocket = proxySocket))
+				.on('error', error => finish(reject, ctx.error = error))
 			}
+			timer = setTimeout(() => {
+				const error = Object.assign(new Error('tunnel connect timeout'), {code: 'ETIMEDOUT'})
+				if (proxySocket) proxySocket.destroy(error)
+				finish(reject, ctx.error = error)
+			}, config.proxy.connectTimeoutMs)
+			if (typeof timer.unref === 'function') timer.unref()
 		}),
-		dock: ctx => new Promise(resolve => {
+		dock: ctx => new Promise((resolve, reject) => {
 			const {req, head, socket} = ctx
-			socket
-			.once('data', data => resolve(ctx.head = Buffer.concat([head, data])))
-			.write(`HTTP/${req.httpVersion} 200 Connection established\r\n\r\n`)
-		}).then(data => ctx.socket.sni = sni(data)).catch(() => {}),
+			// 必须先回 200：规范客户端会等待它再发送 TLS ClientHello。
+			// 旧实现反向等待 data，会造成 CONNECT 永久握手死锁。
+			socket.write(`HTTP/${req.httpVersion} 200 Connection established\r\n\r\n`)
+			let timer = null
+			const cleanup = () => {
+				if (timer) clearTimeout(timer)
+				socket.removeListener('data', onData)
+				socket.removeListener('close', onClose)
+				socket.removeListener('error', onError)
+			}
+			const done = data => {
+				cleanup()
+				ctx.head = data
+				resolve(data)
+			}
+			const onClose = () => { cleanup(); reject(Object.assign(new Error('tunnel closed before handshake'), {code: 'ECONNRESET'})) }
+			const onError = error => { cleanup(); reject(error) }
+			const onData = data => done(Buffer.concat([head || Buffer.alloc(0), data]))
+			socket.once('data', onData)
+			socket.once('close', onClose)
+			socket.once('error', onError)
+			timer = setTimeout(() => done(head || Buffer.alloc(0)), config.proxy.handshakeTimeoutMs)
+			if (typeof timer.unref === 'function') timer.unref()
+		}).then(data => {
+			try { ctx.socket.sni = sni(data) } catch (error) {}
+		}),
 		pipe: ctx => {
 			if (ctx.decision === 'blank') return Promise.reject(ctx.error = ctx.decision)
 			const {head, socket, proxySocket} = ctx
 			proxySocket.on('error', () => proxy.abort(ctx.proxySocket, 'proxySocket'))
+			socket.once('close', () => proxy.abort(ctx.proxySocket, 'client-close'))
+			proxySocket.once('close', () => proxy.abort(socket, 'proxy-close'))
 			proxySocket.write(head)
 			socket.pipe(proxySocket)
 			proxySocket.pipe(socket)
 		},
 		close: ctx => {
+			proxy.abort(ctx.proxySocket, 'proxySocket')
 			proxy.abort(ctx.socket, 'tunnel')
 		}
 	}
 }
 
-const options = {
-	key: fs.readFileSync(path.join(__dirname, '..', 'server.key')),
-	cert: fs.readFileSync(path.join(__dirname, '..', 'server.crt'))
+// 证书位置由 certificate 模块统一解析（certs/ 优先，兼容旧部署的根目录副本），
+// server.js 不再关心“证书放在哪、由谁生成”。
+const tls = certificate.load()
+const options = { key: tls.key, cert: tls.cert }
+
+// Wrap the MITM handler so every proxied HTTP request is counted once for
+// /metrics; the handler itself is untouched and keeps its own error handling.
+const onRequest = (req, res) => {
+	metrics.recordRequest(req)
+	return proxy.core.mitm(req, res)
 }
 
 const server = {
-	http: require('http').createServer().on('request', proxy.core.mitm).on('connect', proxy.core.tunnel),
-	https: require('https').createServer(options).on('request', proxy.core.mitm).on('connect', proxy.core.tunnel)
+	http: require('http').createServer().on('request', onRequest).on('connect', proxy.core.tunnel),
+	https: require('https').createServer(options).on('request', onRequest).on('connect', proxy.core.tunnel),
+	tls: { keyPath: tls.keyPath, certPath: tls.certPath },
+}
+// app.js 在首个 LX 音源完成 inited 后把它置为 true；在此之前播放取链直接 503。
+server.startup = { ready: !config.runtime.guard, since: Date.now() }
+
+// 已取消“启用单个音源”的概念：目录里有任意 .js 音源就允许客户端流量通过，
+// 具体用哪一个由路由层决定（所有音源一起参与）。
+const hasActiveSource = () => {
+	const dir = config.sources.dir
+	try {
+		return fs.readdirSync(dir).some(name => name.toLowerCase().endsWith('.js'))
+	}
+	catch (error) {
+		return false
+	}
+}
+
+const isNeteaseHost = req => {
+	const headerHost = String(req.headers.host || '').split(':')[0]
+	if (headerHost && hook.target.host.has(headerHost)) return true
+	try {
+		return hook.target.host.has(parse(req.url).hostname)
+	}
+	catch (error) {
+		return false
+	}
+}
+
+// 启动保护：音源还没完成 inited 时，播放取链直接失败，避免客户端拿到
+// 网易的 30 秒试听并写进本地缓存。普通接口不受影响。
+proxy.requireReady = ctx => {
+	const {req, res, socket} = ctx
+	if (!req || req.url === '/proxy.pac') return
+	if (!isNeteaseHost(req)) return
+	let pathname = req.url
+	try { pathname = parse(req.url).pathname || req.url } catch (error) {}
+	if (!startup.shouldGuard(server.startup.ready, pathname)) return
+
+	logs.add({
+		kind: 'blocked',
+		outcome: 'blocked',
+		status: 503,
+		path: pathname,
+		host: String(req.headers.host || '').split(':')[0],
+		source: null,
+		ok: false,
+		error: '音源初始化中，已返回 503',
+		ms: 0,
+		attempts: 0,
+		triedSources: [],
+	})
+
+	const message = '音源正在初始化，请稍后重试。'
+	if (socket) {
+		socket.write('HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n' + message)
+		socket.end()
+	}
+	else if (res) {
+		res.writeHead(503, {
+			'Content-Type': 'application/json; charset=utf-8',
+			'Cache-Control': 'no-store',
+			'Connection': 'close',
+		})
+		res.end(JSON.stringify({code: 503, message}))
+	}
+	return Promise.reject(ctx.error = 'startup-guard')
+}
+
+// With no imported/activated LX source, the proxy has nothing useful to do.
+// Refuse client traffic instead of silently letting Netease's original response
+// through. The admin page lives on another port and stays reachable.
+proxy.requireSource = ctx => {
+	const { req, res, socket } = ctx
+	if (!req || req.url === '/proxy.pac') return
+	if (!isNeteaseHost(req)) return
+	if (hasActiveSource()) return
+
+	// Keep the admin log meaningful even when the client is rejected before hook.
+	let pathname = req.url
+	try { pathname = parse(req.url).pathname || req.url } catch (error) {}
+	logs.add({
+		kind: 'blocked',
+		outcome: 'blocked',
+		status: 403,
+		path: pathname,
+		host: String(req.headers.host || '').split(':')[0],
+		source: null,
+		ok: false,
+		error: '没有可用音源，已返回 403',
+		ms: 0,
+		attempts: 0,
+		triedSources: [],
+	})
+
+	const message = '没有可用音源，已拒绝客户端请求。请在管理台导入音源脚本后再连接。'
+	if (socket) {
+		socket.write('HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n' + message)
+		socket.end()
+	}
+	else if (res) {
+		res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8', 'Connection': 'close' })
+		res.end(message)
+	}
+	return Promise.reject(ctx.error = 'no-active-source')
 }
 
 server.whitelist = []
 server.blacklist = ['://127\\.\\d+\\.\\d+\\.\\d+', '://localhost']
 server.authentication = null
+// 供启动保护回归测试直接驱动代理中间件；不参与对外接口。
+server._internal = {proxy}
 
 module.exports = server

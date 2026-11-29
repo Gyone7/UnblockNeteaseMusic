@@ -1,0 +1,467 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta http-equiv="Cache-Control" content="no-store, no-cache, must-revalidate" />
+<meta http-equiv="Pragma" content="no-cache" />
+<title>UnblockNeteaseMusic 管理后台</title>
+<link rel="stylesheet" href="/assets/admin.css">
+<script>
+  // Apply the stored theme before the first paint so a dark-mode reload never
+  // flashes a white canvas. The value is re-applied after load by the switcher.
+  (function () {
+    try {
+      var pref = localStorage.getItem('unm-theme') || 'auto';
+      if (pref !== 'light' && pref !== 'dark' && pref !== 'auto') pref = 'auto';
+      var dark = pref === 'dark' || (pref === 'auto' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+      document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+      document.documentElement.setAttribute('data-theme-pref', pref);
+    } catch (e) {}
+  })();
+</script>
+</head>
+<body>
+<div class="wrap" id="mainContent">
+<a class="skip-link" href="#mainContent">跳到主要内容</a>
+  <header class="top">
+    <div class="logo">♪</div>
+    <div class="title">
+      <div class="app-name">UnblockNeteaseMusic 管理后台</div>
+      <p>音源运维 · 播放路由 · 客户端请求日志</p>
+    </div>
+    <div class="ports">
+      <div class="theme-switch" id="themeSwitch" role="group" aria-label="外观主题">
+        <button type="button" class="theme-btn active" data-pref="auto" title="跟随系统" aria-pressed="true">自动</button>
+        <button type="button" class="theme-btn" data-pref="light" title="浅色" aria-pressed="false">浅色</button>
+        <button type="button" class="theme-btn" data-pref="dark" title="深色" aria-pressed="false">深色</button>
+      </div>
+      <span class="chip">代理端口 <b>8080</b></span>
+      <span class="chip">管理端口 <b id="adminPort">8088</b></span>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist" aria-label="管理台页面">
+    <button class="tab active" id="tab-manage" role="tab" aria-selected="true" aria-controls="view-manage" tabindex="0" data-view="manage">音源管理</button>
+    <button class="tab" id="tab-test" role="tab" aria-selected="false" aria-controls="view-test" tabindex="-1" data-view="test">音源测试</button>
+    <button class="tab" id="tab-switch" role="tab" aria-selected="false" aria-controls="view-switch" tabindex="-1" data-view="switch">取链路由</button>
+    <button class="tab" id="tab-logs" role="tab" aria-selected="false" aria-controls="view-logs" tabindex="-1" data-view="logs">日志</button>
+  </nav>
+
+  <!-- ===== 音源管理 ===== -->
+  <section class="view active" id="view-manage" role="tabpanel" aria-labelledby="tab-manage">
+    <header class="view-head manage-head">
+      <div>
+        <h1>音源管理</h1>
+        <p>导入后即参与智能路由。先读取能力，再按需测试，健康度会自动影响后续调度。</p>
+      </div>
+      <div class="row">
+        <button class="btn ghost" id="openOnlineBtn">在线音源</button>
+        <button class="btn primary" id="openImportBtn">导入音源</button>
+      </div>
+    </header>
+
+    <div class="manage-stats" id="sourceSummary" aria-live="polite">
+      <div class="stat"><span>可用音源</span><b id="statAvailable">—</b></div>
+      <div class="stat"><span>已测试</span><b id="statTested">—</b></div>
+      <div class="stat"><span>冷却中</span><b id="statCooling">—</b></div>
+      <div class="stat"><span>已停用</span><b id="statDisabled">—</b></div>
+    </div>
+
+    <div class="card source-library">
+      <div class="library-toolbar">
+        <div class="library-search">
+          <input type="search" id="srcSearch" placeholder="搜索名称、文件名或作者" aria-label="搜索音源" autocomplete="off" />
+          <select id="srcFilter" aria-label="筛选音源">
+            <option value="all">全部音源</option>
+            <option value="tested">已测试</option>
+            <option value="untested">未测试</option>
+            <option value="attention">需要关注</option>
+          </select>
+        </div>
+        <div class="row">
+          <button class="btn ghost small" id="srcDisabledBtn" style="display:none">已停用 0 个</button>
+          <button class="btn ghost small" id="checkAllUpdates">检查更新</button>
+        </div>
+      </div>
+
+      <div class="bulkbar" id="srcBulkBar" hidden>
+        <span id="srcPickHint">已选 0 个</span>
+        <div class="row">
+          <button class="btn ghost small" id="srcPickAll">全选</button>
+          <button class="btn ghost small" id="srcBulkDisableBtn">批量停用</button>
+          <button class="btn danger small" id="srcBulkDeleteBtn">批量删除</button>
+        </div>
+      </div>
+
+      <div class="source-list-head" aria-hidden="true">
+        <span>音源</span><span>能力</span><span>健康状态</span><span>操作</span>
+      </div>
+      <div class="source-list" id="sourceList" role="list" aria-label="已导入音源" aria-busy="true">
+        <div class="source-skeleton"></div>
+        <div class="source-skeleton"></div>
+        <div class="source-skeleton"></div>
+      </div>
+      <div class="library-footer">
+        <span>所有已导入音源都会参与故障转移；“设为当前”只作为默认首选。</span>
+        <button class="btn ghost small" id="srcDedupeBtn">扫描重复音源</button>
+      </div>
+    </div>
+
+    <div class="card" id="disabledCard" hidden>
+      <div class="runtime-toolbar">
+        <div>
+          <h2>已停用音源</h2>
+          <p class="sub">停用后不参与路由，也不会消耗音源额度。恢复后会重新参与智能调度。</p>
+        </div>
+        <button class="btn ghost small" id="ghPruneBtn">停用所有不可用音源</button>
+      </div>
+      <div id="disabledList"></div>
+    </div>
+  </section>
+
+  <!-- ===== 音源测试 ===== -->
+  <section class="view" id="view-test" role="tabpanel" aria-labelledby="tab-test">
+    <header class="view-head">
+      <h1>音源测试</h1>
+      <p>按平台和音质实测可用性，结果用于路由排序与冷却判断。</p>
+    </header>
+    <div class="card">
+      <h2>测试条件</h2>
+      <p class="sub">逐个平台取链并核验实际音频。音质选“全部”会覆盖该音源声明的所有档位，建议先用代表音质快速筛查。</p>
+      <div class="controls">
+        <div class="field">
+          <label for="testSource">音源</label>
+          <select id="testSource"></select>
+        </div>
+        <div class="field">
+          <label for="testPlatform">平台</label>
+          <select id="testPlatform"></select>
+        </div>
+        <div class="field">
+          <label for="testQuality">音质</label>
+          <select id="testQuality"></select>
+        </div>
+        <div class="field">
+          <label for="testKeyword">通用关键词（酷狗 / 酷我 / QQ / 咪咕）</label>
+          <input type="text" id="testKeyword" value="晴天" />
+        </div>
+        <div class="field">
+          <label for="testKeywordWy">网易云关键词</label>
+          <input type="text" id="testKeywordWy" value="十年" />
+        </div>
+        <div class="field">
+          <span class="field-label">生产熔断</span>
+          <label class="check-label" for="testSkipCooling"><input type="checkbox" id="testSkipCooling" checked /> 跳过冷却中的音源、平台和音质</label>
+        </div>
+        <div class="field field-actions">
+          <div class="row">
+            <button class="btn primary" id="startTest">开始测试</button>
+            <button class="btn ghost" id="clearTest">清空结果</button>
+          </div>
+        </div>
+      </div>
+      <div class="progress" id="testProgress" role="progressbar" aria-label="测试进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i id="progressBar"></i></div>
+      <div class="status-line" id="statusLine" role="status" aria-live="polite" aria-atomic="true">就绪。选择音源后开始测试。</div>
+    </div>
+
+    <div class="card">
+      <div class="test-result-head">
+        <h2>测试结果</h2>
+        <div class="test-result-tools">
+          <span class="test-result-count" id="testResultCount" aria-live="polite"></span>
+          <button class="btn ghost small" type="button" id="toggleAllTests">全部展开</button>
+        </div>
+      </div>
+      <div class="table-wrap" tabindex="0" role="region" aria-label="测试结果，可滚动">
+        <table class="res" id="resultTable">
+          <colgroup>
+            <col style="width:16%" /><col style="width:9%" /><col style="width:63%" /><col style="width:12%" />
+          </colgroup>
+          <thead>
+            <tr>
+              <th>音源</th><th>平台</th><th>音质（点击芯片查看详情）</th><th class="num">通过</th>
+            </tr>
+          </thead>
+          <tbody id="resultBody">
+            <tr><td colspan="4" class="empty">暂无结果，点击“开始测试”。</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===== 取链路由与熔断 ===== -->
+  <section class="view" id="view-switch" role="tabpanel" aria-labelledby="tab-switch">
+    <header class="view-head">
+      <h1>取链路由</h1>
+      <p>决定每次请求的音源/平台、降级顺序和冷却策略。</p>
+    </header>
+    <div class="card">
+      <div class="runtime-toolbar">
+        <div>
+          <h2>路由状态与熔断</h2>
+          <p class="sub">路由综合音质屏障、能力声明、成功率和延迟选择候选。平台故障只影响排序，音源与格子独立冷却；冷却结束仅放行一次半开探测。主动测试可跳过生产冷却，不改写生产熔断状态。</p>
+        </div>
+        <div class="row" style="gap:8px;align-items:center">
+          <button class="btn ghost small" id="runtimeResetAllBtn">重置全部冷却</button>
+          <button class="btn ghost small" id="refreshRuntime">刷新状态</button>
+        </div>
+      </div>
+      <div class="runtime-summary" id="runtimeSummary"><span class="runtime-pill">加载中…</span></div>
+      <div class="runtime-list" id="switchList"><div class="empty">加载中…</div></div>
+      <div class="platform-routing" id="platformRouting"></div>
+      <div class="switch-hint" id="switchHint"></div>
+    </div>
+
+    <div class="card">
+      <div class="runtime-toolbar">
+        <div>
+          <h2>取链策略</h2>
+          <p class="sub">用策略预设、平台开关、最低音质和无损偏好控制取链行为；其余参数由预设与自动健康调度接管。</p>
+        </div>
+        <div class="row" style="gap:8px;align-items:center">
+          <button class="btn primary small" id="saveRoutingPolicy">保存策略</button>
+          <button class="btn ghost small" id="exportRoutingPolicy">导出</button>
+          <button class="btn ghost small" id="importRoutingPolicy">导入</button>
+          <button class="btn ghost small" id="resetRoutingPolicy">恢复默认</button>
+        </div>
+      </div>
+      <div class="routing-policy" id="routingPolicy"><div class="empty">加载中…</div></div>
+      <input type="file" id="routingImportFile" accept=".json,application/json" hidden />
+      <div class="switch-hint" id="routingPolicyHint"></div>
+    </div>
+  </section>
+
+  <!-- ===== 客户端请求日志 ===== -->
+  <section class="view" id="view-logs" role="tabpanel" aria-labelledby="tab-logs">
+    <header class="view-head">
+      <h1>请求日志</h1>
+      <p>查看客户端请求、音源尝试链和失败归因。</p>
+    </header>
+    <div class="card">
+      <div class="log-toolbar">
+        <div>
+          <h2>请求概览与筛选</h2>
+          <p class="sub">按音源、平台、音质和错误类型定位请求。列表自动刷新，点击任意一行查看失败归因、尝试链和完整参数。</p>
+        </div>
+        <div class="row">
+          <button class="btn ghost small" id="refreshLogs">刷新</button>
+          <button class="btn ghost small" id="toggleLogPause">暂停刷新</button>
+          <button class="btn ghost small" id="exportLogCsv">导出 CSV</button>
+          <button class="btn ghost small" id="exportLogJson">导出 JSON</button>
+          <span class="toolbar-sep" aria-hidden="true"></span>
+          <button class="btn danger small" id="clearLogs">清空日志</button>
+        </div>
+      </div>
+      <div class="log-stats" id="logStats"><span class="log-stat">加载中…</span></div>
+      <div class="log-analytics" id="logAnalytics"></div>
+      <div class="log-search">
+        <input type="search" id="logSearch" placeholder="搜索歌名 / 歌手 / 音源 / 错误 / RID / 路径" aria-label="搜索日志" />
+        <select id="logSourceFilter" aria-label="按音源筛选"><option value="">全部音源</option></select>
+        <select id="logPlatformFilter" aria-label="按平台筛选"><option value="">全部平台</option></select>
+        <select id="logQualityFilter" aria-label="按音质筛选"><option value="">全部音质</option></select>
+        <select id="logErrorFilter" aria-label="按错误类型筛选"><option value="">全部错误</option></select>
+        <button type="button" class="btn ghost small" id="applyLogFilters">搜索</button>
+        <button type="button" class="btn ghost small" id="resetLogFilters">重置</button>
+      </div>
+      <div class="log-tools">
+        <div class="log-limits">
+          <span class="log-tool-label">配额</span>
+          <label class="log-limit-field">音源 <input type="number" id="logSourceLimit" min="50" max="2000" step="10" /></label>
+          <label class="log-limit-field">其他 <input type="number" id="logOtherLimit" min="20" max="1000" step="10" /></label>
+          <span class="log-tool-hint">总计 <b id="logMaxLimit">—</b></span>
+          <button type="button" class="btn ghost small" id="saveLogLimits">保存配额</button>
+          <span class="log-tool-hint" id="logLimitHint"></span>
+        </div>
+      </div>
+      <div class="log-filters" id="logFilters"></div>
+      <details class="log-help">
+        <summary>统计口径说明</summary>
+        <p>“音源日志”只统计实际调用外部音源的请求；“换源失败”也只统计这些请求里没取到地址的。普通接口透传和后台轮询的失败（网易 4xx/5xx、解析失败、客户端中断等）归入“上游失败”，不计入换源失败与音源失效率。原曲直出、普通 API 透传请在“全部请求”查看；自动续费、播放状态上报、时间校准等客户端后台轮询已聚合到“后台轮询”，与音源无关。歌名/歌手/专辑由网易云详情接口补齐，不调用外部音源，不扣音源次数。</p>
+      </details>
+      <div class="table-wrap" tabindex="0" role="region" aria-label="请求日志，可滚动">
+        <table class="res log-table" id="logTable">
+          <colgroup>
+            <col style="width:11%" /><col style="width:21%" /><col style="width:23%" /><col style="width:19%" /><col style="width:11%" /><col style="width:15%" />
+          </colgroup>
+          <thead>
+            <tr>
+              <th>时间</th><th>客户端接口</th><th>歌曲</th><th>命中音源</th><th>平台/音质</th><th>结果</th>
+            </tr>
+          </thead>
+          <tbody id="logBody">
+            <tr><td colspan="6" class="empty">还没有客户端请求日志。播放器连接代理后，歌单/搜索/播放/下载请求都会显示在这里。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="log-pager" id="logPager"></div>
+    </div>
+  </section>
+</div>
+
+<!-- ===== 导入向导 ===== -->
+<div class="modal-mask" id="importModalMask" hidden>
+  <div class="modal import-modal" role="dialog" aria-modal="true" aria-labelledby="importModalTitle">
+    <div class="modal-head">
+      <div>
+        <h3 id="importModalTitle">导入音源</h3>
+        <p class="modal-sub">支持 LX 自定义音源，导入时自动校验格式与内容。</p>
+      </div>
+      <button class="x" type="button" data-close="importModalMask" aria-label="关闭">×</button>
+    </div>
+    <div class="modal-body">
+      <div class="segmented" role="tablist" aria-label="导入方式">
+        <button class="active" type="button" data-import-tab="file">本地文件</button>
+        <button type="button" data-import-tab="url">链接导入</button>
+      </div>
+      <div id="importFilePane">
+        <div class="drop" id="drop">
+          <div class="big">拖拽 .js 文件到这里，或点击选择</div>
+          <div class="hint">可多选；单个文件不超过 8MB</div>
+          <input type="file" id="fileInput" multiple accept=".js,text/javascript,application/javascript" hidden />
+        </div>
+      </div>
+      <div id="importUrlPane" hidden>
+        <div class="field">
+          <label for="urlInput">音源直链（每行一个）</label>
+          <textarea id="urlInput" placeholder="https://example.com/source.js"></textarea>
+        </div>
+        <button class="btn primary" id="importUrlBtn">从链接导入</button>
+      </div>
+      <div class="import-results" id="importResults" hidden></div>
+    </div>
+    <div class="modal-foot import-foot">
+      <span id="importHint">导入不会自动执行脚本；完成后可读取能力并测试。</span>
+      <button class="btn ghost small" type="button" data-close="importModalMask">关闭</button>
+    </div>
+  </div>
+</div>
+
+<!-- ===== 在线音源 ===== -->
+<div class="modal-mask" id="onlineModalMask" hidden>
+  <div class="modal wide online-modal" role="dialog" aria-modal="true" aria-labelledby="onlineModalTitle">
+    <div class="modal-head">
+      <div>
+        <h3 id="onlineModalTitle">在线音源</h3>
+        <p class="modal-sub">从 GitHub 发现候选仓库，确认后拉取；不会自动导入检索结果。</p>
+      </div>
+      <button class="x" type="button" data-close="onlineModalMask" aria-label="关闭">×</button>
+    </div>
+    <div class="modal-body">
+      <div class="gh-section">
+        <div class="runtime-toolbar">
+          <div>
+            <h3>检索音源仓库</h3>
+            <p class="sub">仅展示候选，选择仓库后才会下载并导入可用脚本。</p>
+          </div>
+          <button class="btn primary" id="ghDiscoverBtn">检索音源仓库</button>
+        </div>
+        <div class="status-line" id="ghDiscoverStatus" role="status" aria-live="polite">就绪。检索后从下方结果中选择仓库。</div>
+        <div id="ghResults"></div>
+      </div>
+      <div class="gh-section">
+        <div class="runtime-toolbar">
+          <div>
+            <h3>仓库清单与拉取</h3>
+            <p class="sub">管理已收录仓库，按需更新或开启定时检查。</p>
+          </div>
+          <div class="row">
+            <button class="btn" id="ghPullBtn">拉取全部已保存仓库音源</button>
+            <label class="check-label"><input type="checkbox" id="ghAutoPull" /> 定时拉取</label>
+            <select id="ghPullInterval" aria-label="定时拉取频率">
+              <option value="0">停止后续定时拉取</option>
+              <option value="3600000">每 1 小时</option>
+              <option value="21600000">每 6 小时</option>
+              <option value="43200000">每 12 小时</option>
+              <option value="86400000">每天</option>
+            </select>
+          </div>
+        </div>
+        <div class="status-line" id="ghPullStatus" role="status" aria-live="polite">就绪。点击仓库行的「拉取」可单独更新。</div>
+        <div class="status-line" id="ghSyncHint" role="status" aria-live="polite"></div>
+        <div class="status-line" id="ghRegistryHint" role="status" aria-live="polite"></div>
+        <div id="ghRegistry"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ===== 音源详情 ===== -->
+<div class="drawer-mask" id="sourceDrawerMask" hidden>
+  <aside class="source-drawer" role="dialog" aria-modal="true" aria-labelledby="sourceDrawerTitle">
+    <div class="drawer-head">
+      <div>
+        <span class="eyebrow">音源详情</span>
+        <h3 id="sourceDrawerTitle">—</h3>
+        <p id="sourceDrawerFile" class="mono">—</p>
+      </div>
+      <button class="x" type="button" data-close="sourceDrawerMask" aria-label="关闭">×</button>
+    </div>
+    <div class="drawer-body" id="sourceDrawerBody"></div>
+    <div class="drawer-foot" id="sourceDrawerActions"></div>
+  </aside>
+</div>
+
+<div class="modal-mask" id="modalMask" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-label="音质详情">
+    <div class="modal-head">
+      <span class="tag" id="mQuality">—</span>
+      <span class="pill" id="mStatus">—</span>
+      <button class="x" id="mClose" title="关闭" aria-label="关闭音质详情">×</button>
+    </div>
+    <div class="modal-body" id="mBody"></div>
+    <div class="modal-foot">
+      <button class="btn ghost small" id="mCopy">复制直链</button>
+      <a class="btn ghost small" id="mOpen" target="_blank" rel="noopener">打开直链 ↗</a>
+    </div>
+  </div>
+</div>
+
+<div class="modal-mask" id="logModalMask" hidden>
+  <div class="modal wide" role="dialog" aria-modal="true" aria-label="请求详情">
+    <div class="modal-head">
+      <span class="tag" id="logModalTitle">请求详情</span>
+      <span class="pill" id="logModalStatus">—</span>
+      <button class="x" id="logModalClose" title="关闭" aria-label="关闭请求详情">×</button>
+    </div>
+    <div class="modal-body" id="logModalBody"></div>
+    <div class="modal-foot">
+      <button class="btn ghost small" id="logModalCopy">复制诊断包 JSON</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-mask" id="updateModalMask" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-label="音源更新">
+    <div class="modal-head">
+      <span class="tag" id="updateModalTitle">音源更新</span>
+      <span class="pill" id="updateModalStatus">—</span>
+      <button class="x" id="updateModalClose" title="关闭" aria-label="关闭音源更新">×</button>
+    </div>
+    <div class="modal-body" id="updateModalBody"></div>
+    <div class="modal-foot">
+      <button class="btn primary small" id="updateNow">立即更新</button>
+      <a class="btn ghost small" id="updateOpen" target="_blank" rel="noopener">打开更新页 ↗</a>
+      <button class="btn ghost small" id="updateLater">稍后</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite" aria-atomic="true"></div>
+
+<div class="cmdk-mask" id="cmdkMask" hidden>
+  <div class="cmdk" role="dialog" aria-modal="true" aria-label="命令面板">
+    <div class="cmdk-head">
+      <span class="cmdk-icon">⌘</span>
+      <input type="text" id="cmdkInput" placeholder="搜索页面或操作…" aria-label="搜索命令" aria-controls="cmdkList" aria-autocomplete="list" autocomplete="off" spellcheck="false" />
+      <kbd>Esc</kbd>
+    </div>
+    <div class="cmdk-list" id="cmdkList" role="listbox" aria-label="命令列表"></div>
+    <div class="cmdk-foot"><span>↑ ↓ 选择</span><span>Enter 执行</span><span>Ctrl / ⌘ + K 打开</span></div>
+  </div>
+</div>
+
+<script src="/assets/admin.js" defer></script>
+</body>
+</html>

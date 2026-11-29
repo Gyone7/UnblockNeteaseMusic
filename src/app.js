@@ -2,7 +2,8 @@
 
 const package = require('../package.json')
 const config = require('./cli.js')
-.program({name: package.name.replace(/@.+\//, ''), version: package.version})
+const appConfig = require('./config')
+config.program({name: package.name.replace(/@.+\//, ''), version: package.version})
 .option(['-v', '--version'], {action: 'version'})
 .option(['-p', '--port'], {metavar: 'port', help: 'specify server port'})
 .option(['-a', '--address'], {metavar: 'address', help: 'specify server host'})
@@ -16,9 +17,8 @@ const config = require('./cli.js')
 .parse(process.argv)
 
 global.address = config.address
-config.port = (config.port || '8080').split(':').map(string => parseInt(string))
-const invalid = value => (isNaN(value) || value < 1 || value > 65535)
-if (config.port.some(invalid)) {
+config.port = require('./startup').parsePorts(config.port || appConfig.proxy.port)
+if (!config.port) {
 	console.log('Port must be a number higher than 0 and lower than 65535.')
 	process.exit(1)
 }
@@ -35,7 +35,7 @@ if (config.forceHost && require('net').isIP(config.forceHost) === 0) {
 	process.exit(1)
 }
 if (config.matchOrder) {
-	const provider = new Set(['netease', 'qq', 'xiami', 'baidu', 'kugou', 'kuwo', 'migu', 'joox', 'youtube'])
+	const provider = new Set(['netease', 'qq', 'xiami', 'baidu', 'kugou', 'kuwo', 'migu', 'joox', 'youtube', 'lx'])
 	const candidate = config.matchOrder
 	if (candidate.some((key, index) => index != candidate.indexOf(key))) {
 		console.log('Please check the duplication in match order.')
@@ -55,6 +55,12 @@ if (config.token && !/\S+:\S+/.test(config.token)) {
 const parse = require('url').parse
 const hook = require('./hook')
 const server = require('./server')
+
+// Third-party LX source scripts sometimes reject promises without catching them;
+// log instead of letting that crash the proxy/admin process.
+process.on('unhandledRejection', reason => {
+	console.log('unhandledRejection:', (reason && reason.message) || String(reason))
+})
 const random = array => array[Math.floor(Math.random() * array.length)]
 const target = Array.from(hook.target.host)
 
@@ -71,16 +77,89 @@ if (config.endpoint) server.whitelist.push(escape(config.endpoint))
 // hosts['httpdns.n.netease.com'] = random(['59.111.179.213', '59.111.179.214'])
 
 const dns = host => new Promise((resolve, reject) => require('dns').lookup(host, {all: true}, (error, records) => error ? reject(error) : resolve(records.map(record => record.address))))
-const httpdns = host => require('./request')('POST', 'http://music.httpdns.c.163.com/d', {}, host).then(response => response.json()).then(jsonBody => jsonBody.dns.reduce((result, domain) => result.concat(domain.ips), []))
-const httpdns2 = host => require('./request')('GET', 'http://httpdns.n.netease.com/httpdns/v2/d?domain=' + host).then(response => response.json()).then(jsonBody => Object.keys(jsonBody.data).map(key => jsonBody.data[key]).reduce((result, value) => result.concat(value.ip || []), []))
+const timeout = (promise, fallback, ms = 2500) => {
+	let timer = null
+	const deadline = new Promise(resolve => {
+		timer = setTimeout(() => resolve(fallback), ms)
+		if (timer.unref) timer.unref()
+	})
+	return Promise.race([promise, deadline]).finally(() => clearTimeout(timer))
+}
+const httpdns = host => timeout(require('./request')('POST', 'http://music.httpdns.c.163.com/d', {}, host).then(response => response.json()).then(jsonBody => jsonBody.dns.reduce((result, domain) => result.concat(domain.ips), [])), [])
+const httpdns2 = host => timeout(require('./request')('GET', 'http://httpdns.n.netease.com/httpdns/v2/d?domain=' + host).then(response => response.json()).then(jsonBody => Object.keys(jsonBody.data).map(key => jsonBody.data[key]).reduce((result, value) => result.concat(value.ip || []), [])), [])
 
-Promise.all([httpdns, httpdns2].map(query => query(target.join(','))).concat(target.map(dns)))
-.then(result => {
-	const {host} = hook.target
-	result.forEach(array => array.forEach(host.add, host))
-	server.whitelist = server.whitelist.concat(Array.from(host).map(escape))
+// 在服务开始监听后预加载前几个 LX 音源；首个完成 inited 就释放启动保护。
+// 预加载失败也不会永久阻断播放：到 initTimeoutMs 后照常放行。
+let preloading = false
+const preloadSources = () => {
+	if (preloading || !appConfig.runtime.guard) return
+	preloading = true
+	let files = []
+	try {
+		const runtime = require('./provider/lx/source-runtime')
+		files = runtime.resolveSourceFiles().slice(0, 3)
+		if (!files.length) {
+			server.startup.ready = true
+			return
+		}
+		const attempts = files.map(file => Promise.resolve()
+			.then(() => runtime.getRuntime(file))
+			.then(instance => runtime.waitReady(instance, appConfig.runtime.initTimeoutMs)))
+		const firstReady = typeof Promise.any === 'function'
+			? Promise.any(attempts).then(() => true).catch(() => false)
+			: Promise.allSettled(attempts).then(list => list.some(item => item.status === 'fulfilled'))
+		let deadlineTimer = null
+		const deadline = new Promise(resolve => {
+			deadlineTimer = setTimeout(() => resolve(false), appConfig.runtime.initTimeoutMs)
+			if (typeof deadlineTimer.unref === 'function') deadlineTimer.unref()
+		})
+		Promise.race([firstReady, deadline])
+		.then(ready => {
+			if (deadlineTimer) clearTimeout(deadlineTimer)
+			server.startup.ready = true
+			console.log(`LX startup guard released (${ready ? 'source ready' : 'timeout'})`)
+		})
+		.catch(() => {
+			if (deadlineTimer) clearTimeout(deadlineTimer)
+			server.startup.ready = true
+		})
+	}
+	catch (error) {
+		server.startup.ready = true
+		console.log('LX preload skipped:', error && error.message)
+	}
+}
+
+// 启动阶段不要把代理端口绑在 DNS/HTTPDNS 预取后面。网络被占满时这几个请求
+// 可能一直不返回，客户端重启就会以为后台没启动；代理必须先监听，预取结果
+// 到了再补进 SNI/白名单。
+const whitelistedHosts = new Set()
+const mergePrefetchedHosts = result => {
+	const host = hook.target.host
+	for (const array of result || []) {
+		for (const name of array || []) host.add(name)
+	}
+	for (const name of host) {
+		if (whitelistedHosts.has(name)) continue
+		whitelistedHosts.add(name)
+		server.whitelist.push(escape(name))
+	}
+}
+const prefetch = query => timeout(query(target.join(',')), []).catch(() => [])
+const start = () => {
+	mergePrefetchedHosts([])
 	const log = type => console.log(`${['HTTP', 'HTTPS'][type]} Server running @ http://${address || '0.0.0.0'}:${port[type]}`)
 	if (port[0]) server.http.listen(port[0], address).once('listening', () => log(0))
 	if (port[1]) server.https.listen(port[1], address).once('listening', () => log(1))
-})
-.catch(error => console.log(error))
+	preloadSources()
+}
+
+start()
+Promise.all([prefetch(httpdns), prefetch(httpdns2)].concat(target.map(host => timeout(dns(host), []).catch(() => []))))
+	.then(mergePrefetchedHosts)
+	.catch(error => console.log('DNS prefetch failed (proxy already listening):', error && error.message))
+
+// LX 音源管理台（音源导入 / 链接导入 / 五平台全音质测试）。
+if (appConfig.admin.enabled) {
+	require('./admin').start().catch(error => console.log('admin UI disabled:', error && error.message));
+}

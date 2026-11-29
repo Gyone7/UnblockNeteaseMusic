@@ -1,4 +1,9 @@
 .git
+.github
+.qoder
+.agents
+.idea
+.vscode
 .npmignore
 .gitignore
 .dockerignore
@@ -10,8 +15,43 @@ node_modules
 npm-debug.log
 
 Dockerfile*
-*.yml
+docker-compose*.yml
 
 src/browser/
 ca.*
 *.worker.js
+
+# Secrets and user-provided scripts are mounted at runtime.
+certs/*
+!certs/*.cnf
+sources/
+source/
+_backup/
+backup/
+backups/
+.deploy-backups/
+.design-backups/
+server.key
+server.crt
+ca.key
+ca.crt
+*.key
+*.pem
+*.pfx
+*.p12
+*.csr
+*.srl
+.env
+.env.*
+!.env.example
+
+# Local diagnostics and build artifacts.
+debug-*.js
+diag-*.js
+debug-out*.txt
+test-out.txt
+test-err.txt
+docs/
+release/
+dist/
+coverage/

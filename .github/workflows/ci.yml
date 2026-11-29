@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 26 是当前 LTS（生产镜像同版本）；22 是声明的最低支持版本
+        node: [22, 26]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Syntax check
+        run: |
+          find src scripts -name '*.js' -print0 | xargs -0 -n1 node --check
+
+      - name: Unit tests
+        run: node --test test/*.test.js
+
+      - name: Package content check
+        run: npm run pack:check
+
+      # Public checkouts contain only OpenSSL templates. Local deployment
+      # certificates are intentionally absent and must not fail clean CI.
+      - name: Certificate chain check
+        run: |
+          if [ -f certs/server.crt ] && [ -f certs/server.key ] && [ -f certs/ca.crt ]; then
+            node scripts/check-certs.js certs
+          else
+            echo "Deployment certs are not tracked; skipping certificate validity check."
+          fi

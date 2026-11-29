@@ -337,18 +337,19 @@ const enrichTrack = record => {
 
 const SENSITIVE_KEY = /^(?:access[_-]?token|refresh[_-]?token|token|cookie|authorization|auth|session(?:id)?|csrf|password|secret|api[_-]?key|apikey|uid|userid|phone|mobile|email)$/i
 const SENSITIVE_QUERY = /(^|[?&\s])((?:access[_-]?token|refresh[_-]?token|token|cookie|authorization|auth|session(?:id)?|csrf|password|secret|api[_-]?key|apikey|uid|userid|phone|mobile|email)=)([^&\s"'<>]+)/gi
-const SENSITIVE_JSON = /("(?:access[_-]?token|refresh[_-]?token|token|cookie|authorization|auth|session(?:id)?|csrf|password|secret|api[_-]?key|apikey|uid|userid|phone|mobile|email)"\s*:\s*")([^"]*)(")/gi
+const SENSITIVE_JSON = /("(?:access[_-]?token|refresh[_-]?token|token|cookie|authorization|auth|session(?:id)?|csrf|password|secret|api[_-]?key|apikey|uid|userid|phone|mobile|email)"\s*:\s*)("(?:[^"\\]|\\.)*"|true|false|null|-?\d+(?:\.\d+)?)/gi
 const redactText = value => {
 	if (value == null) return value
 	return String(value)
 		.replace(SENSITIVE_QUERY, '$1$2' + REDACTED)
-		.replace(SENSITIVE_JSON, '$1' + REDACTED + '$3')
+		.replace(SENSITIVE_JSON, '$1' + REDACTED)
+		.replace(/\b(Bearer)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 ' + REDACTED)
 }
 const redactValue = (value, depth = 0, seen) => {
 	if (value == null) return value
 	if (typeof value === 'string') return redactText(value)
 	if (typeof value !== 'object') return value
-	if (depth > 8) return value
+	if (depth > 8) return '[truncated]'
 	const marker = seen || new WeakSet()
 	if (marker.has(value)) return '[circular]'
 	marker.add(value)
@@ -392,6 +393,14 @@ const redactMatch = match => {
 	}
 	return changed
 }
+const limitPreview = (record, changed) => {
+	if (typeof record.responsePreview === 'string' && record.responsePreview.length > RESPONSE_PREVIEW_LIMIT) {
+		record.responsePreview = record.responsePreview.slice(0, RESPONSE_PREVIEW_LIMIT)
+		record.responseTruncated = true
+		return true
+	}
+	return changed
+}
 const sanitizeRecord = record => {
 	if (!record || typeof record !== 'object') return record
 	let changed = false
@@ -408,6 +417,7 @@ const sanitizeRecord = record => {
 	if (Array.isArray(record.matches)) {
 		record.matches.forEach(match => { if (redactMatch(match)) changed = true })
 	}
+	if (limitPreview(record, false)) changed = true
 	if (changed) record.redacted = true
 	return record
 }
@@ -425,6 +435,7 @@ const sanitizePatch = patch => {
 		const value = redactValue(next.param)
 		if (JSON.stringify(value) !== JSON.stringify(next.param)) { next.param = value; changed = true }
 	}
+	if (limitPreview(next, false)) changed = true
 	if (changed) next.redacted = true
 	return next
 }

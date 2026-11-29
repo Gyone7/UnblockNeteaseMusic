@@ -38,8 +38,23 @@ const check = (url, duration, trace) => {
 	const song = {size: 0, br: null, url: null, md5: null}
 	const wantedLevel = trace && trace.level
 	let responseType = ''
-	return Promise.race([request('GET', url, {'range': 'bytes=0-8191'}), new Promise((_, reject) => setTimeout(() => reject(504), 5 * 1000))])
-	.then(response => {
+	let response = null
+	let pending = null
+	let timer = null
+	return new Promise((resolve, reject) => {
+		pending = request('GET', url, {'range': 'bytes=0-8191'})
+		pending.then(resolve, reject)
+		// 与 request 的全局预算取较短值；结束时必须清理，避免每次探测遗留 5s 定时器。
+		timer = setTimeout(() => {
+			const error = Object.assign(new Error('probe timeout'), {code: 'ETIMEDOUT'})
+			if (response) response.destroy()
+			if (typeof pending.cancel === 'function') pending.cancel(error)
+			reject(error)
+		}, 5000)
+		if (typeof timer.unref === 'function') timer.unref()
+	})
+	.then(value => {
+		response = value
 		if (!response.statusCode.toString().startsWith('2')) return Promise.reject()
 		const type = String(response.headers['content-type'] || '')
 		responseType = type
@@ -52,7 +67,7 @@ const check = (url, duration, trace) => {
 		if (url.includes('qq.com'))
 			song.md5 = response.headers['server-md5']
 		else if (url.includes('xiami.net') || url.includes('qianqian.com'))
-			song.md5 = response.headers['etag'].replace(/"/g, '').toLowerCase()
+			song.md5 = String(response.headers['etag'] || '').replace(/"/g, '').toLowerCase()
 		song.size = parseInt((response.headers['content-range'] || '').split('/').pop() || response.headers['content-length']) || 0
 		song.url = response.url.href
 		// 不能只看 content-length 字符串是否严格等于 '8192'：CDN 常用 chunked、
@@ -60,7 +75,7 @@ const check = (url, duration, trace) => {
 		// song.level 全部丢失，hook.js 会把它回退成 128000/standard，客户端
 		// 永远显示"标准音质"并拒绝切换到用户所选档位。这里统一取 body 后
 		// 由 decode 自己按魔数判断，取不到就用已知信息给出保守估计。
-		return response.body(true).catch(() => null)
+		return response.body(true, 256 * 1024).catch(() => null)
 	})
 	.then(data => {
 		const decoded = data && decode(data)
@@ -94,10 +109,15 @@ const check = (url, duration, trace) => {
 		if (!song.level && wantedLevel) song.level = wantedLevel
 	})
 	.catch(() => {
+		if (response && typeof response.destroy === 'function') response.destroy()
 		// 取链失败也把请求档位作为兜底 level 留下，避免 hook 回退成 standard
 		if (!song.level && wantedLevel) song.level = wantedLevel
 	})
-	.then(() => song)
+	.then(() => {
+		if (timer) clearTimeout(timer)
+		if (!song.url && response && typeof response.destroy === 'function') response.destroy()
+		return song
+	})
 }
 
 const decode = buffer => {

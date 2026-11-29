@@ -1,9 +1,62 @@
-version: '3'
-
 services:
   unblockneteasemusic:
-    image: nondanee/unblockneteasemusic
+    build: .
+    # 8080=HTTP 代理, 8081=HTTPS MITM（容器内部端口，供代理自身回连，无需对外发布）
+    command: ["node", "app.js", "-p", "8080:8081"]
+    dns:
+      - 223.5.5.5
+      - 119.29.29.29
     environment:
       NODE_ENV: production
+      LX_SOURCES_DIR: /usr/src/app/sources
+      LX_SOURCE_PLATFORMS: "kg,kw,tx,mg,wy"
+      # 客户端没带音质时（旧版播放/下载接口）的兜底档位
+      # 六个音质选项按客户端原始 level 精确取链，不再把 lossless 升级成 master
+      LX_UPGRADE_LOSSLESS_TO_MASTER: "false"
+      LX_SOURCE_QUALITY: "320k"
+      # 按客户端实际请求的音质向音源取链（无损/Hi-Res 会取 flac/更高档）
+      LX_SOURCE_FOLLOW_LEVEL: "true"
+      # 本地伪装 SVIP：解开客户端的无损/Hi-Res/母带音质选项和“开通会员”弹窗
+      # 可选 true/cvip/svip；只想伪装黑胶VIP时改成 cvip
+      ENABLE_LOCAL_VIP: "svip"
+      # 可选：只给指定网易云 UID 伪装会员，逗号分隔；不要提交个人 UID。
+      LX_SOURCE_LOG: "false"
+      LX_ADMIN_PORT: "8088"
+      # 其余阈值/缓存/超时全部集中在 src/config.js，按需用环境变量覆盖：
+      #   LX_URL_CACHE_TTL_MS=300000        直链缓存 TTL（毫秒）
+      #   LX_URL_CACHE_MAX=200              直链缓存条数
+      #   LX_RUNTIME_CACHE_MAX=24           音源实例缓存条数（全部音源常驻）
+      #   LX_ALL_SOURCES_LIMIT=16           参与路由的音源上限（默认全部 .js 都参与，无“启用”开关）
+      #   LX_SWITCH_HEDGE=3                 同一音质档并行尝试数
+      #   LX_GITHUB_AUTO_IMPORT=true        检索到仓库后自动分析+自动导入可用脚本
+      #   LX_GITHUB_AUTO_IMPORT_LIMIT=8     每轮自动导入上限
+      #   LX_GITHUB_AUTO_IMPORT_MIN_SCORE=45 自动导入的最低能力分（45≈至少有无损档）
+      #   LX_CIRCUIT_FAILURES=3             音源熔断阈值
+      #   LX_CIRCUIT_COOLDOWN_MS=300000     熔断冷却
+      #   LX_SWITCH_TIMEOUT_MS=20000        单次播放总预算
+      #   LX_SWITCH_REQUEST_TIMEOUT_MS=8000 单次音源取链超时
+      #   LX_ADMIN_MAX_IMPORT_BYTES=8388608 导入音源大小上限
+      #   LX_ADMIN_BODY_MAX_BYTES=9437184   管理台请求体上限
+      #   LX_RUNTIME_INIT_TIMEOUT_MS=20000  音源脚本初始化超时
+      # /metrics 没有开关，始终在 LX_ADMIN_PORT 上提供（建议只在内网访问）。
     ports:
-      - 8080:8080
+      # 只改冒号左边的宿主机端口；容器内部固定 8080/8088。
+      # 端口冲突时复制 .env.example 为 .env，修改 PROXY_HOST_PORT / ADMIN_HOST_PORT。
+      - "${PROXY_HOST_PORT:-8080}:8080"
+      - "${ADMIN_HOST_PORT:-8088}:8088"
+    volumes:
+      - ./sources:/usr/src/app/sources
+      # 整个 certs 目录以读写挂载：容器首次启动时若缺证书会在此自动生成，
+      # server.js 通过 src/certificate.js 直接读取 certs/，已有有效证书不会被覆盖。
+      - ./certs:/usr/src/app/certs
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8088/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    restart: unless-stopped
