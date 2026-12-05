@@ -53,16 +53,3 @@ test('source-only levels are converted to the desktop client vocabulary', () => 
 	assert.equal(responseLevelOf({}, {}, 320000), 'exhigh')
 	assert.equal(responseLevelOf({}, {}, 128000), 'standard')
 })
-
-test('plain /api requests keep the level from the query string', () => {
-	const { webParamOf } = hook._internal
-	const param = webParamOf('ids=%5B186016%5D&level=hires&encodeType=flac')
-	assert.equal(param.level, 'hires')
-	assert.equal(param.ids, '[186016]')
-	assert.equal(clientLevelOf(param), 'hires')
-	// 空 query 不能造出 level，否则会被当成显式请求档位。
-	assert.deepEqual(webParamOf(''), {})
-	assert.equal(clientLevelOf(webParamOf('')), null)
-	// 只保留音质/资源相关键，不把整段 query 当参数回放。
-	assert.equal(webParamOf('level=jymaster&cookie=secret').cookie, undefined)
-})

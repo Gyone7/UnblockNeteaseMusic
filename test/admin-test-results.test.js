@@ -123,7 +123,6 @@ test('tester.run exposes all required exports and helper categories', () => {
 		assert.equal(typeof tester.__testing[name], 'function', `missing __testing.${name}`)
 	}
 	assert.deepEqual(tester.PLATFORMS, ['kg', 'kw', 'tx', 'mg', 'wy'])
-	assert.deepEqual(tester.QUALITIES, [
-		'master', 'atmos_plus', 'atmos', 'hires', 'jyeffect', 'flac24bit', 'flac', '320k', '128k',
-	])
+	// 管理台音质下拉与客户端菜单同口径：只列能真正交付的 5 档。
+	assert.deepEqual(tester.QUALITIES, ['jymaster', 'jyeffect', 'flac', '320k', '128k'])
 })

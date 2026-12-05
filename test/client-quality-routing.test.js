@@ -62,6 +62,41 @@ test.after(() => {
 	}
 })
 
+test('客户端每个档位都从自己的精确阶梯开始，不二次升级', async t => {
+	fs.writeFileSync(path.join(dir, 'all-quality.js'), '// test source\n')
+	const calls = []
+	const provider = loadProvider(t, {
+		'all-quality.js': { platforms: { wy: { qualitys: ['master', 'hires', 'flac24bit', 'flac', '320k', 'jyeffect', 'sky', 'vivid', 'atmos', 'atmos_plus'] } } },
+	}, async (context, platform, quality) => {
+		calls.push(quality)
+		return { url: `https://cdn.example/${quality}`, platform, quality }
+	})
+	const cases = [
+		['jymaster', 'master'], ['hires', 'hires'], ['lossless', 'flac'],
+		['jyeffect', 'jyeffect'], ['sky', 'sky'], ['vivid', 'vivid'],
+		['atmos', 'atmos'], ['atmos_plus', 'atmos_plus'], ['exhigh', '320k'],
+	]
+	for (const [level, expected] of cases) {
+		const before = calls.length
+		const url = await provider.check({ id: `switch-${level}`, name: 'song' }, { level })
+		assert.equal(url, `https://cdn.example/${expected}`)
+		assert.deepEqual(calls.slice(before), [expected], `${level} must start at ${expected}`)
+	}
+})
+
+test('没有能力声明的旧脚本只在最终保底档尝试', async t => {
+	fs.writeFileSync(path.join(dir, 'legacy.js'), '// legacy source\n')
+	const calls = []
+	const provider = loadProvider(t, {}, async (context, platform, quality) => {
+		if (quality !== '320k') return { skip: true, reason: '音质未声明' }
+		calls.push(quality)
+		return { url: `https://cdn.example/${quality}`, platform, quality }
+	})
+	const url = await provider.check({ id: 'legacy-song', name: 'song' }, { level: 'hires' })
+	assert.equal(url, 'https://cdn.example/320k')
+	assert.deepEqual(calls, ['320k'])
+})
+
 test('真实 FLAC 分辨率满足下一档时允许一次降级重试', async t => {
 	fs.writeFileSync(path.join(dir, 'flac24.js'), '// test source\n')
 	const calls = []

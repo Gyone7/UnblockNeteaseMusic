@@ -51,13 +51,11 @@ const qualityOf = trace => {
 const config = trace => {
 	const platforms = appConfig.sources.platforms
 	let quality = null
+	// 客户端点名哪一档，就先走哪一列。immerseType=c51 只保留在日志里，
+	// 不能覆盖 level；否则客户端要 Master，路由却从 Atmos 开始。
 	if (appConfig.sources.followLevel) quality = qualityOf(trace)
 	if (!quality) quality = appConfig.sources.quality
 	if (!quality) quality = appConfig.sources.flac ? 'flac' : '320k'
-	// 临时验收开关：客户端仍按 lossless 发请求时，允许先走 master 取链；
-	// 音源不支持 master 时仍由 qualityLadder 自动降级，不会伪造 master。
-	if (appConfig.switch.upgradeLosslessToMaster && quality === 'flac')
-		quality = 'master'
 	return { platforms, quality }
 }
 

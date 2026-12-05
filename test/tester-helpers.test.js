@@ -254,11 +254,12 @@ test('qualitiesFor expands the full tier table or maps a requested one', () => {
 			tx: { qualitys: ['320k'], actions: ['search'] },
 		},
 	}
-	// “全部音质”始终覆盖完整 9 档，不因为音源只声明 3 档就漏掉
-	// master / atmos_plus / atmos / hires / jyeffect / flac24bit。
+	// “全部音质”按客户端 5 档对应的实际取链档位展开（master / flac24bit /
+	// flac / 320k / 128k），与客户端音质菜单同口径；客户端没有入口的
+	// atmos/atmos_plus/hires 不再混进结果。
 	assert.deepEqual(t.qualitiesFor(runtime, 'kg', 'all'), {
 		declared: ['128k', '320k', 'flac'],
-		qualities: ['master', 'atmos_plus', 'atmos', 'hires', 'jyeffect', 'flac24bit', 'flac', '320k', '128k'],
+		qualities: ['master', 'flac24bit', 'flac', '320k', '128k'],
 		supported: true,
 	})
 	assert.deepEqual(t.qualitiesFor(runtime, 'kg', '320k'), {

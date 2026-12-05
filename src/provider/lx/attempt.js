@@ -67,6 +67,9 @@ const musicInfoKey = item => String((item && (item.songmid || item.songId || ite
 const attempt = async (context, platform, quality, info, getItems, tried, deadline, options) => {
 	const allowFallback = Boolean(options && options.allowFallback)
 	const minQuality = options && options.minQuality
+	// 客户端真正点名的档位（quality 只是当前阶梯档）。回显与“是否命中目标”
+	// 都以它为准，避免低阶梯文件被标成高档。
+	const targetQuality = String((options && (options.targetQuality || options.requestedQuality)) || quality || '').toLowerCase()
 	const instance = await ensureReady(context, { deadline })
 	const declared = (instance.sources[platform] && instance.sources[platform].qualitys) || []
 	if (!declared.length) return { skip: true, reason: '平台未声明可用音质' }
@@ -125,8 +128,12 @@ const attempt = async (context, platform, quality, info, getItems, tried, deadli
 		triedAny = true
 		try {
 			let deliveredQuality = actual
+			// QQ 音乐源把 5.1/atmos 文件放在 master 取链接口里；直接传
+			// quality=atmos 很多源会卡住或 500。这里只改“向源请求的档位”，
+			// 校验仍按目标 atmos 做（未通过 6 声道检查就继续下一个单元格）。
+			const sourceQuality = actual === 'atmos' && platform === 'tx' ? 'master' : actual
 			const url = await withTimeout(
-				instance.getMusicUrl(platform, musicInfoFor(platform, item, actual), actual),
+				instance.getMusicUrl(platform, musicInfoFor(platform, item, sourceQuality), sourceQuality),
 				operationTimeout(deadline, requestTimeout),
 				'音源取链',
 			)
@@ -145,9 +152,13 @@ const attempt = async (context, platform, quality, info, getItems, tried, deadli
 			const duration = info.duration
 				? info.duration / 1000
 				: (Number(item.interval) || 0)
-			const mismatch = qualityMismatch(Object.assign({}, probeResult, { url }), actual, duration)
-			if (mismatch) {
-				lastError = { error: mismatch, platform, quality: actual, probe: probeLog(probeResult), track: trackOf(item) }
+			// 几十 KB 到两百 KB 的“高音质”基本都是 5 秒试听片段。任何档位都
+			// 不能把它当成功交付，否则客户端会显示切档成功却只响 5 秒。
+			if (Number(probeResult.size) > 0 && Number(probeResult.size) < 200 * 1024) {
+				lastError = {
+					error: `疑似试听/截断：文件仅 ${probeResult.size} 字节`,
+					platform, quality: actual, probe: probeLog(probeResult), track: trackOf(item),
+				}
 				continue
 			}
 			// A FLAC container alone is not enough for hires/24-bit/master. Some
@@ -155,7 +166,30 @@ const attempt = async (context, platform, quality, info, getItems, tried, deadli
 			// FLAC; verify STREAMINFO before accepting. Include jyeffect because a
 			// plain lossless FLAC is not spatial audio either.
 			const resolutionChecked = ['flac', 'hires', 'flac24bit', 'jyeffect', 'master', 'jymaster', 'atmos', 'atmos_plus']
-			if (resolutionChecked.includes(toStandardQuality(actual))) {
+			// 客户端点名高音质档（Hi-Res/臻音/环绕/母带）时，无论 URL 看起来像不像
+			// FLAC，都必须读 STREAMINFO：不是 FLAC、或体积小到像试听片段的，一律
+			// 判失败，杜绝“响应写 jymaster/jyeffect、实际给 128k MP3 片段”。
+			const strictRequest = ['hires', 'jyeffect', 'sky', 'jymaster', 'master'].includes(toStandardQuality(quality))
+			const needFlacCheck = resolutionChecked.includes(toStandardQuality(actual)) || strictRequest
+			// 先嗅探真实容器，再做 MIME/后缀判定。酷狗/酷我/网易云都出现过
+			// 真 FLAC 被标成 audio/mpeg 的情况；如果先看 MIME，会在读
+			// STREAMINFO 之前就把真无损误杀成“高码率 MP3”。
+			let flacInfo = null
+			let isFlac = false
+			if (needFlacCheck) {
+				flacInfo = await probeFlacDetails(url, deadline)
+				isFlac = Boolean(flacInfo && flacInfo.flac)
+			}
+			const mismatch = qualityMismatch(
+				Object.assign({}, probeResult, { url, flac: isFlac, container: isFlac ? 'FLAC' : '' }),
+				actual,
+				duration,
+			)
+			if (mismatch) {
+				lastError = { error: mismatch, platform, quality: actual, probe: probeLog(probeResult), track: trackOf(item) }
+				continue
+			}
+			if (needFlacCheck) {
 				// 酷狗/酷我等直链既不写 .flac 后缀，也常把 content-type 标成
 				// audio/mpeg，仅凭 URL 判断会漏掉真 FLAC，交付档位就永远按
 				// 音源声明回显（24bit/96kHz 的真臻音被写成 Hi-Res）。这里统一
@@ -164,8 +198,26 @@ const attempt = async (context, platform, quality, info, getItems, tried, deadli
 				const looksFlac = /flac/i.test(probeResult.type || '')
 					|| /\.flac(?:[?#]|$)/i.test(url)
 					|| /[?&](?:q|quality|format)=flac(?:[&#]|$)/i.test(url)
-				const flacInfo = await probeFlacDetails(url, deadline)
-				const isFlac = Boolean(flacInfo && flacInfo.flac)
+				if (strictRequest && !isFlac) {
+					lastError = {
+						error: `音质不符：请求 ${quality}，交付不是 FLAC（type=${probeResult.type || '-'}，size=${probeResult.size || 0}）`,
+						platform,
+						quality: actual,
+						probe: Object.assign(probeLog(probeResult), flacInfo || {}),
+						track: trackOf(item),
+					}
+					continue
+				}
+				if (strictRequest && Number(probeResult.size) > 0 && Number(probeResult.size) < 1024 * 1024) {
+					lastError = {
+						error: `音质不符：请求 ${quality}，交付文件仅 ${probeResult.size} 字节（疑似试听片段）`,
+						platform,
+						quality: actual,
+						probe: probeLog(probeResult),
+						track: trackOf(item),
+					}
+					continue
+				}
 				if (isFlac || looksFlac) {
 					const resolutionError = flacResolutionError(flacInfo, actual)
 					if (resolutionError) {
@@ -178,7 +230,7 @@ const attempt = async (context, platform, quality, info, getItems, tried, deadli
 						}
 						continue
 					}
-					if (isFlac) deliveredQuality = deliveredTier(actual, quality, flacInfo)
+					if (isFlac) deliveredQuality = deliveredTier(actual, targetQuality || quality, flacInfo)
 					// 点名「高清臻音」时只认真 24bit/96kHz：音源声明 hires/flac24bit
 					// 但实测只有 44.1/48kHz 的，不能在这一档算成功（否则 24bit 普通
 					// 无损会把真 96k 的源挡住）。这里让它落到更低一档再按实际档位交付。

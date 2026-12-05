@@ -27,6 +27,11 @@ const BAN_TTL = () => {
 	const value = Number(process.env.LX_QUALITY_BAN_TTL_MS)
 	return Number.isFinite(value) && value >= 0 ? value : 10 * 60 * 1000
 }
+// 音源“虚标”与网络抖动要分开：声明 flac24bit/jymaster 却给 128k MP3 或直接
+// 不是 FLAC 的，是源本身在骗人，重启不会好，封一天；超时/5xx 这类瞬时失败
+// 仍按 10 分钟短封，避免把可用源一封到底。
+const STICKY_TTL = () => 24 * 60 * 60 * 1000
+const isLieError = error => /声明.*实际|交付不是 FLAC|疑似试听|不是 FLAC 容器/.test(String(error || ''))
 
 const now = () => Date.now()
 const clean = value => String(value == null ? '' : value).trim()
@@ -120,8 +125,10 @@ const getEntry = (source, platform, quality) => {
 
 // 到期封禁按「失效」处理，避免管理台和取链路径对同一格给出两种结论。
 const banExpired = entry => {
-	const ttl = BAN_TTL()
-	return Boolean(entry && entry.banned && ttl > 0 && entry.bannedAt && now() - entry.bannedAt >= ttl)
+	if (!entry || !entry.banned || !entry.bannedAt) return false
+	const ttl = entry.lie ? STICKY_TTL() : BAN_TTL()
+	if (ttl <= 0) return false
+	return now() - entry.bannedAt >= ttl
 }
 const releaseExpired = entry => {
 	if (!banExpired(entry)) return false
@@ -131,15 +138,22 @@ const releaseExpired = entry => {
 	return true
 }
 
-const isBanned = (source, platform, quality) => {
-	const entry = getEntry(source, platform, quality)
-	if (!entry || !entry.banned) return false
-	if (releaseExpired(entry)) {
-		persist()
-		return false
-	}
-	return true
+// 路由封禁已取消：单元格失败不再全局跳过，只把它排到该音质列的最后，
+// 由下次请求从其他单元格开始取。这里保留状态记录（管理台可看），但
+// 不再据此拦截任何请求。
+const isBanned = () => false
+
+// 音质列内的单元格顺序：记录每个单元格最近一次失败时间，排序时失败过的
+// 排到后面（时间越近越靠后），没失败过的保持原来的“音源 → 平台”顺序。
+const cellFailureAt = new Map()
+const cellKey = (quality, source, platform) =>
+	`${clean(quality)}\u0000${clean(source)}\u0000${clean(platform)}`
+const bumpCell = (quality, source, platform) => {
+	const key = cellKey(quality, source, platform)
+	if (key) cellFailureAt.set(key, now())
 }
+const cellFailureRank = (quality, source, platform) =>
+	cellFailureAt.get(cellKey(quality, source, platform)) || 0
 
 const record = (source, platform, quality, detail = {}) => {
 	load()
@@ -153,22 +167,26 @@ const record = (source, platform, quality, detail = {}) => {
 	if (detail.ok === true || detail.probeOk === true) {
 		entry.consecutiveFailures = 0
 		entry.banned = false
+		entry.lie = false
 		entry.lastSuccessAt = at
 		entry.lastError = null
+		// 成功后恢复该单元格在音质列内的原始顺位：失败只是临时排到列尾，
+		// 不能因为历史上失败过一次就永久钉在队尾。
+		cellFailureAt.delete(key)
 	}
 	else {
 		entry.consecutiveFailures += 1
 		entry.firstFailureAt = entry.firstFailureAt || at
 		entry.lastFailureAt = at
 		entry.lastError = clean(detail.error) || '取链失败'
+		if (isLieError(entry.lastError)) entry.lie = true
 		if (detail.probe) {
 			entry.probeAttempts = Math.max(0, Number(entry.probeAttempts) || 0) + 1
 			entry.lastProbeAt = at
 		}
 		if (!entry.banned && entry.consecutiveFailures >= FAILURE_LIMIT()) {
-			entry.banned = true
-			entry.bannedAt = at
-			entry.banCount = Math.max(0, Number(entry.banCount) || 0) + 1
+			// 路由封禁已取消：只累计失败次数供管理台观察，不再置 banned。
+			entry.banned = false
 		}
 	}
 	state.pairs[key] = entry
@@ -198,8 +216,23 @@ const migrate = (from, to) => {
 	persist()
 }
 
+const clearCellOrder = (source, platform, quality) => {
+	const targetSource = source ? clean(source) : ''
+	const targetPlatform = platform ? clean(platform) : ''
+	const targetQuality = quality ? clean(quality) : ''
+	for (const key of Array.from(cellFailureAt.keys())) {
+		const parts = key.split('\u0000')
+		const [cellQuality, cellSource, cellPlatform] = parts
+		if (targetQuality && cellQuality !== targetQuality) continue
+		if (targetSource && cellSource !== targetSource) continue
+		if (targetPlatform && cellPlatform !== targetPlatform) continue
+		cellFailureAt.delete(key)
+	}
+}
+
 const reset = (source, platform, quality) => {
 	load()
+	clearCellOrder(source, platform, quality)
 	if (source && platform && quality) {
 		delete state.pairs[keyOf(source, platform, quality)]
 	}
@@ -237,6 +270,13 @@ const snapshot = () => {
 			if (a.banned !== b.banned) return a.banned ? -1 : 1
 			return (b.lastFailureAt || 0) - (a.lastFailureAt || 0)
 		})
+	const cells = Array.from(cellFailureAt.entries())
+		.map(([key, failedAt]) => {
+			const [quality, source, platform] = key.split('\u0000')
+			return { quality, source, platform, failedAt }
+		})
+		.filter(item => item.quality && item.source && item.platform)
+		.sort((a, b) => a.failedAt - b.failedAt)
 	if (changed) persist()
 	return {
 		version: 2,
@@ -244,6 +284,9 @@ const snapshot = () => {
 		banTtlMs: BAN_TTL(),
 		banned: pairs.filter(entry => entry.banned).length,
 		pairs,
+		// 每个“音源×平台×音质”单元格最近一次失败的时间；前端按它渲染
+		// 每个音质列的真实取链顺序（失败过的排到列尾）。
+		cells,
 	}
 }
 
@@ -272,6 +315,8 @@ module.exports = {
 	snapshot,
 	listBanned,
 	prune,
+	bumpCell,
+	cellFailureRank,
 	failureLimit: FAILURE_LIMIT,
 	banTtl: BAN_TTL,
 	flush: persistNow,

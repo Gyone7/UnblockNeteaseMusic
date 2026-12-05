@@ -154,6 +154,11 @@ const rankOf = quality => {
 	return Object.prototype.hasOwnProperty.call(QUALITY_RANK, value) ? QUALITY_RANK[value] : -1
 }
 
+// 与 src/provider/lx/quality 的退役档位保持一致：没有任何音源能精确声明的
+// 档位不允许被 floor / preference / 预设插回阶梯（取链侧也会再拦一次）。
+const RETIRED_QUALITIES = new Set(['sky', 'vivid'])
+const isRetiredQuality = quality => RETIRED_QUALITIES.has(String(quality || ''))
+
 const floorOf = value => {
 	const text = String(value == null ? '' : value).trim().toLowerCase()
 	if (!text || text === 'none' || text === 'null') return null
@@ -434,6 +439,7 @@ const qualityList = (requested, base) => {
 	// 仅在 lossless/flac 请求上插入母带预选，避免把 hires/vivid/sky/jyeffect 顶掉
 	if (preferenceTier && requestedRank === rankOf('flac')) result = [preferenceTier].concat(result)
 	if (floorRank >= 0) result = result.filter(item => rankOf(item) >= floorRank)
+	result = result.filter(item => !isRetiredQuality(item))
 	result = result.filter((item, index) => result.indexOf(item) === index)
 	return result.slice(0, 4)
 }

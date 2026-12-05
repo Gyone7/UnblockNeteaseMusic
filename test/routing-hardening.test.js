@@ -136,6 +136,66 @@ test('reset invalidates outstanding normal permits', () => {
 	assert.equal(runtimeHealth.snapshotOne('source.js').failures, 0)
 })
 
+test('unsupported high-quality candidates do not consume the fallback attempt budget', async t => {
+	setEnv({ LX_ROUTE_MAX_ATTEMPTS: '1' })
+	sourceFile('flac-only.js')
+	let calls = 0
+	const provider = loadProvider(t, {
+		'flac-only.js': { platforms: { wy: { qualitys: ['flac'] } } },
+	}, async (context, platform, quality) => {
+		calls += 1
+		if (quality !== 'flac') return { skip: true, reason: '音质未声明' }
+		return { url: 'https://cdn.example/fallback.flac', platform, quality: 'flac' }
+	})
+	assert.equal(await provider.check({ id: 'unsupported-high', name: 'song' }, { level: 'hires' }), 'https://cdn.example/fallback.flac')
+	assert.equal(calls, 1, '不支持的阶梯在规划期过滤，只调用可用的 FLAC 档')
+})
+
+test('failed high label is not retried without resolution evidence', async t => {
+	sourceFile('hires-stage.js')
+	sourceFile('flac-fallback.js')
+	const calls = []
+	const provider = loadProvider(t, {
+		'hires-stage.js': { platforms: { wy: { qualitys: ['hires'] } } },
+		'flac-fallback.js': { platforms: { wy: { qualitys: ['flac'] } } },
+	}, async (context, platform, quality) => {
+		calls.push(`${context.name}:${quality}`)
+		if (context.name === 'hires-stage.js')
+			return { error: '音质不符：声明 hires，实际只有约 128 kbps MP3', quality: 'hires' }
+		return { url: 'https://cdn.example/fallback.flac', platform, quality: 'flac' }
+	})
+	const url = await provider.check({ id: 'quality-key', name: 'song' }, { level: 'hires' })
+	assert.equal(url, 'https://cdn.example/fallback.flac')
+	assert.deepEqual(calls, ['hires-stage.js:hires', 'flac-fallback.js:flac'])
+	const hires = qualityHealth.getEntry('hires-stage.js', 'wy', 'hires')
+	assert.equal(hires && hires.consecutiveFailures, 1)
+	assert.equal(qualityHealth.getEntry('hires-stage.js', 'wy', 'flac24bit'), null)
+})
+
+test('hedge limits concurrent attempts within each quality stage', async t => {
+	setEnv({ LX_ROUTE_HEDGE: '1' })
+	for (const name of ['one.js', 'two.js', 'three.js', 'four.js']) sourceFile(name)
+	let active = 0
+	const activeByQuality = new Map()
+	const maxByQuality = new Map()
+	const capabilities = {}
+	for (const name of ['one.js', 'two.js', 'three.js', 'four.js']) {
+		capabilities[name] = { platforms: { wy: { qualitys: ['flac'] } } }
+	}
+	const provider = loadProvider(t, capabilities, async (context, platform, quality) => {
+		active += 1
+		activeByQuality.set(quality, (activeByQuality.get(quality) || 0) + 1)
+		maxByQuality.set(quality, Math.max(maxByQuality.get(quality) || 0, activeByQuality.get(quality)))
+		await sleep(30)
+		active -= 1
+		activeByQuality.set(quality, activeByQuality.get(quality) - 1)
+		return { url: `https://cdn.example/${context.name}.flac`, platform, quality }
+	})
+	await provider.check({ id: 'hedge-limit', name: 'song' }, { level: 'lossless' })
+	assert.ok(maxByQuality.size > 0)
+	for (const [quality, count] of maxByQuality) assert.ok(count <= 1, `${quality} 并发超过 hedge 上限`)
+})
+
 test('cache hits revalidate quality floor, blacklist, platform switch and source mtime', () => {
 	const file = sourceFile('cached.js')
 	const mtime = fs.statSync(file).mtimeMs
@@ -182,6 +242,44 @@ test('lower stages cannot start before the current stage is decided', async t =>
 	resolveHigh({ url: 'https://cdn.example/high.flac', platform: 'wy', quality: 'hires' })
 	assert.equal(await pending, 'https://cdn.example/high.flac')
 	assert.equal(lowFinished, false)
+})
+
+test('the absolute deadline releases a slow high tier and accepts the waiting low tier', async t => {
+	setEnv({ LX_ROUTE_TIMEOUT_MS: '1000', LX_ROUTE_CANDIDATE_BUDGET_MS: '1000', LX_ROUTE_RUNG_BUDGET_MS: '1000' })
+	sourceFile('a-high.js')
+	sourceFile('b-low.js')
+	let lowFinished = false
+	const provider = loadProvider(t, {
+		'a-high.js': { platforms: { wy: { qualitys: ['hires', 'flac'] } } },
+		'b-low.js': { platforms: { wy: { qualitys: ['flac', '320k'] } } },
+	}, async (context, platform, quality) => {
+		if (context.name === 'a-high.js' && quality === 'hires') return new Promise(() => {})
+		if (context.name === 'b-low.js' && quality === 'flac') {
+			lowFinished = true
+			return { url: 'https://cdn.example/low.flac', platform, quality: 'flac' }
+		}
+		return { skip: true }
+	})
+	const started = Date.now()
+	const url = await provider.check({ id: 'deadline', name: 'song' }, { level: 'hires' })
+	await waitFor(() => lowFinished)
+	assert.equal(url, 'https://cdn.example/low.flac')
+	assert.ok(Date.now() - started < 1800)
+})
+
+test('parallel launches cannot exceed maxAttempts', async t => {
+	setEnv({ LX_ROUTE_MAX_ATTEMPTS: '2' })
+	for (const name of ['a.js', 'b.js', 'c.js']) sourceFile(name)
+	let calls = 0
+	const provider = loadProvider(t, Object.fromEntries(['a.js', 'b.js', 'c.js'].map(name => [name, {
+		platforms: { wy: { qualitys: ['flac'] } },
+	}])), async () => {
+		calls += 1
+		await sleep(20)
+		return { error: 'failed' }
+	})
+	await assert.rejects(provider.check({ id: 'budget', name: 'song' }, { level: 'lossless' }))
+	assert.equal(calls, 2)
 })
 
 test('concurrent requests both reach the source', async t => {

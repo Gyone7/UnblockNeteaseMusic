@@ -127,11 +127,19 @@ const statePayload = () => {
 		}),
 		routingConfig: routingConfig.publicSnapshot(),
 		// 音质元数据：rank/label/order 单一来源，前端不再硬编码排序与中文名。
+		// order 只下发客户端菜单真能点、我们也真能交付的 5 档；内部阶梯
+		// （hires/atmos/flac24bit 等）仍按全量 rank 参与取链，但不作为音质列
+		// 展示，避免“取链顺序”里出现客户端根本没入口的空列。
 		qualityMeta: {
 			rank: quality.QUALITY_RANK,
 			label: QUALITY_LABEL,
-			order: Object.keys(quality.QUALITY_RANK)
+			order: quality.CLIENT_QUALITIES
+				.slice()
 				.sort((a, b) => (quality.QUALITY_RANK[a] - quality.QUALITY_RANK[b]) || a.localeCompare(b)),
+			// 客户端档位 -> 实际取链档位：前端据此把 master 格子挂到 jymaster
+			// 列、flac24bit 格子挂到 jyeffect 列，列内不再空白。
+			stage: quality.CLIENT_STAGE,
+			retired: Array.from(quality.RETIRED_QUALITIES),
 		},
 	}
 }

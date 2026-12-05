@@ -20,6 +20,25 @@ test('quality tiers match the reference project plus flac24bit', () => {
 	assert.equal(quality.qualityLabel('flac24bit'), '24bit FLAC')
 })
 
+test('client level aliases resolve like hook.js', () => {
+	for (const [level, expected] of [
+		['standard', '128k'],
+		['higher', '192k'],
+		['exhigh', '320k'],
+		['lossless', 'flac'],
+		['dolby', 'atmos'],
+		['sq', 'flac'],
+		['hi-res', 'hires'],
+		['master', 'jymaster'],
+	]) {
+		assert.equal(quality.toStandardQuality(level), expected, level)
+	}
+	// 源声明 master 时优先原样返回，不应被别名改写成 jymaster。
+	assert.equal(quality.resolveQuality(['master', 'flac'], 'master'), 'master')
+	assert.equal(quality.resolveQuality(['jymaster', 'flac24bit'], 'master'), 'jymaster')
+	assert.equal(quality.resolveQuality(['flac24bit', '320k'], 'lossless'), null)
+})
+
 test('kw N_MINFO parses every declared tier', () => {
 	const minfo = [
 		'level:20900,bitrate:20900,format:flac,size:121.21MB',

@@ -77,6 +77,31 @@ const toStandardQuality = quality => {
 	return value
 }
 
+// 取链模块里已“死掉”的档位：没有任何音源能精确声明它们（能力表里恒为 0 格），
+// 留在阶梯里只会多出一列永远取不到的空列，白白消耗轮次和总预算，还会让客户端
+// 看到“点了沉浸环绕声/臻音全景声却一路降档”。这里静态清理，请求连列都进不来。
+// atmos / atmos_plus 不在此列：它们有真实声明，管理台测试档位还要用。
+const RETIRED_QUALITIES = new Set(['sky', 'vivid'])
+const isRetiredQuality = quality => RETIRED_QUALITIES.has(toStandardQuality(quality))
+
+// 客户端音质菜单真正能点、且我们真能交付的档位（升序）。
+// sky/vivid 已退役；hires/atmos/atmos_plus/24bit 只是音源侧声明，客户端菜单里
+// 没有入口。这 5 档是唯一的对外口径：客户端菜单、管理台“取链顺序”、测试下拉
+// 全部以它为准，数量必须一致。
+const CLIENT_QUALITIES = ['128k', '320k', 'flac', 'jyeffect', 'jymaster']
+// 客户端档位 -> 真正去音源取链时用的档位（第一跳）。
+// jymaster 请求在 index.js 折叠成 master；jyeffect 没有音源声明，实际取
+// flac24bit 后按 FLAC 实测规格（24bit/96kHz）抬档回显。管理台据此把同一批
+// 单元格挂到客户端档位下面，而不是显示成空列。
+const CLIENT_STAGE = {
+	'128k': '128k',
+	'320k': '320k',
+	flac: 'flac',
+	jyeffect: 'flac24bit',
+	jymaster: 'master',
+}
+const clientStageOf = quality => CLIENT_STAGE[toStandardQuality(quality)] || toStandardQuality(quality)
+
 // Map a requested quality to one the source actually declares; null when unsupported.
 // Declared qualities are returned verbatim, so a source that declares "jymaster"
 // is asked for "jymaster" and we know it really served a master file.
@@ -204,20 +229,50 @@ const qualitySatisfies = (actual, requested) => {
 // 切档失败（点“高清臻音”，响应却写 Hi-Res）。这里只做“按实测规格抬档”：
 // 24bit 且 96kHz 以上、点名的就是 jyeffect 时回 jyeffect；24bit 且 48kHz
 // 以上回 hires。母带的 176.4kHz 门槛不在这里放宽，仍由 flacResolutionError 把关。
-const HIGH_TIER_REQUESTS = new Set(['hires', 'jyeffect', 'sky'])
-const deliveredTier = (declared, requested, flacInfo) => {
-	if (!flacInfo || !flacInfo.flac) return declared
-	const want = toStandardQuality(requested)
-	if (!HIGH_TIER_REQUESTS.has(want)) return declared
-	// 沉浸环绕声只按真实声道数认定：atmos/atmos_plus 给 6 声道时就是 5.1，
-	// 按客户端档位记 sky；2 声道的一律不认。
-	if (want === 'sky' && (Number(flacInfo.channels) || 0) >= 6) return 'sky'
+const HIGH_TIER_REQUESTS = new Set(['hires', 'jyeffect', 'sky', 'jymaster', 'master'])
+// 只按 FLAC 头实测规格推断真实档位，不采信音源自己的声明。
+const specTierOf = flacInfo => {
 	const bits = Number(flacInfo.bitsPerSample) || 0
 	const rate = Number(flacInfo.sampleRate) || 0
-	if (bits < 24) return declared
-	if (want === 'jyeffect' && rate >= 96000 && toStandardQuality(declared) !== 'jyeffect') return 'jyeffect'
-	if (rate >= 48000 && rankOf(declared) < rankOf('hires')) return 'hires'
-	return declared
+	const channels = Number(flacInfo.channels) || 0
+	if (channels >= 6) return 'sky'
+	if (bits >= 24 && rate >= 176400) return 'jymaster'
+	if (bits >= 24 && rate >= 96000) return 'jyeffect'
+	if (bits >= 24 && rate >= 48000) return 'hires'
+	if (bits >= 24) return 'flac24bit'
+	return 'flac'
+}
+// 回显档位以「客户端点名的那一档」为上限：点 hires 拿到 24bit/192kHz 仍写
+// hires（不越级冒充母带）；达不到点名档位时回真实规格，由调度层决定是
+// “目标命中”还是“降级兜底”，不再由哪个源先赢决定。
+const deliveredTier = (declared, requested, flacInfo) => {
+	if (!flacInfo || !flacInfo.flac) {
+		// 不是 FLAC 时绝不能沿用音源声明的高档位，否则 76KB 的 MP3 试听片段
+		// 会被标成 jymaster/jyeffect 变成“假交付”。高档位请求按普通 MP3 记，
+		// 只能作为降级兜底，不能命中目标。
+		const want = toStandardQuality(requested)
+		if (HIGH_TIER_REQUESTS.has(want)) return '320k'
+		return declared
+	}
+	const want = toStandardQuality(requested)
+	if (!HIGH_TIER_REQUESTS.has(want)) return declared
+	const spec = specTierOf(flacInfo)
+	if (rankOf(spec) >= rankOf(want)) return want
+	return spec
+}
+
+// 目标契约：交付档位是否真正满足客户端点名档位。空间音频/母带按实测档位
+// 判定，不能用“更高 rank”把 2 声道 hires 当成 5.1，也不能把 24/96 当母带。
+const qualityMeets = (delivered, requested) => {
+	if (!requested || requested === 'all') return true
+	if (!delivered) return false
+	const want = toStandardQuality(requested)
+	const have = toStandardQuality(delivered)
+	if (want === 'sky' || want === 'vivid') return have === want
+	if (want === 'jymaster') return have === 'jymaster' || have === 'master'
+	if (want === 'jyeffect') return have === 'jyeffect'
+	if (want === 'atmos' || want === 'atmos_plus') return ATMOS_QUALITIES.has(have)
+	return rankOf(have) >= rankOf(want)
 }
 const QUALITY_LADDER = ['32k', '64k', '128k', '192k', '256k', '320k', 'flac', 'flac24bit', 'hires', 'master']
 const EXPECTED_MIN_KBPS = {
@@ -235,7 +290,12 @@ const qualityLadder = requested => {
 		.filter(quality => QUALITY_RANK[quality] < rank)
 		.sort((a, b) => QUALITY_RANK[b] - QUALITY_RANK[a])
 	const list = [requested].concat(lower)
-	return list.filter((item, index) => list.indexOf(item) === index).slice(0, 4)
+	// 退役档位（sky/vivid）直接剔除：点名它们时阶梯从最高可达档位开始，
+	// 不再先给它们留一列空跑。
+	return list
+		.filter(item => !isRetiredQuality(item))
+		.filter((item, index, arr) => arr.indexOf(item) === index)
+		.slice(0, 4)
 }
 
 // Catches the "30 秒试听" case directly, but a high-bitrate MP3 served for a
@@ -244,14 +304,23 @@ const qualityMismatch = (probeResult, quality, duration) => {
 	const standard = toStandardQuality(quality)
 	const type = String(probeResult.type || '').toLowerCase()
 	const kbps = duration > 0 && probeResult.size ? Math.round(probeResult.size * 8 / duration / 1000) : 0
-	if (LOSSLESS.has(standard) && (/audio\/mpeg/.test(type) || /\.mp3(\?|$)/i.test(String(probeResult.url || '')))) {
+	// 有些源把真 FLAC 的 Content-Type 写成 audio/mpeg（酷狗/聆澜常见），
+	// 不能只凭 MIME 就判成 MP3。URL 是 .flac、容器已嗅探为 FLAC，或已经
+	// 读出 fLaC 魔数时，跳过 MP3 分支，后面交给 probeFlacDetails 校验
+	// 实际位深/采样率。真的 MP3 即使挂 .flac 后缀，也会在 STREAMINFO
+	// 校验时被拒绝。
+	const knownFlac = probeResult.flac === true
+		|| /^flac$/i.test(String(probeResult.container || ''))
+		|| /\.flac(?:[?#]|$)/i.test(String(probeResult.url || ''))
+	if (LOSSLESS.has(standard) && !knownFlac && (/audio\/mpeg/.test(type) || /\.mp3(\?|$)/i.test(String(probeResult.url || '')))) {
 		// 普通无损请求允许高码率 MP3 作为降级结果；母带 / Hi-Res 也允许
 		// “高码率 MP3”降级（例如 3114 kbps），但仍拒绝低码率 MP3 冒充，
 		// 避免日志写 master、实际却播放 128k。24bit / 空间音频必须真正
 		// 拿到对应容器，不接受 MP3 降级。
+		// 只允许普通无损请求接受高码率 MP3 降级；Hi-Res / 母带 / 臻音 / 环绕
+		// 一律不接受 MP3（高码率也不行），否则会出现“响应写母带、实际播 MP3”
+		// 的假交付。
 		if (standard === 'flac' && kbps >= 240) return null
-		const highBitrate = (standard === 'master' || standard === 'jymaster' || standard === 'hires')
-		if (highBitrate && kbps >= 1000) return null
 		return kbps
 			? `音质不符：声明 ${quality}，实际只有约 ${kbps} kbps MP3`
 			: `音质不符：声明 ${quality}，实际返回 MP3`
@@ -301,6 +370,13 @@ const flacResolutionError = (flacInfo, quality) => {
 	if (standard === 'jyeffect' && (bits < 24 || rate < 48000)) {
 		return `音质不符：声明 ${quality}，实际 ${bits}bit/${rate}Hz FLAC`
 	}
+	// atmos / atmos_plus 是 5.1 起步的空间音频，不能用 2 声道立体声
+	// FLAC 冒充。酷我经常把 16bit/44.1kHz 立体声标成 atmos；必须看
+	// STREAMINFO 的 channels，否则会在 atmos 列第一个“成功”就停住，
+	// 永远轮不到 QQ 音乐真正的 6 声道文件。
+	if ((standard === 'atmos' || standard === 'atmos_plus') && Number(flacInfo.channels) > 0 && Number(flacInfo.channels) < 6) {
+		return `音质不符：声明 ${quality}，实际 ${flacInfo.channels} 声道 FLAC`
+	}
 	return null
 }
 
@@ -317,7 +393,9 @@ module.exports = {
 	QUALITY_RANK,
 	rankOf,
 	qualitySatisfies,
+	qualityMeets,
 	deliveredTier,
+	specTierOf,
 	acceptsForStage,
 	SPATIAL_QUALITIES,
 	ATMOS_QUALITIES,
@@ -325,6 +403,11 @@ module.exports = {
 	EXPECTED_MIN_KBPS,
 	LOSSLESS,
 	qualityLadder,
+	RETIRED_QUALITIES,
+	isRetiredQuality,
+	CLIENT_QUALITIES,
+	CLIENT_STAGE,
+	clientStageOf,
 	qualityMismatch,
 	flacResolutionError,
 	CLIENT_ALIASES,

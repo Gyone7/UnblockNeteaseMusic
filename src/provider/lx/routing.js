@@ -68,11 +68,16 @@ const planRoutes = ({
 			// Platform order is exactly the configured order; no dynamic sort.
 			for (const platform of platformList) {
 				if (isBlocked && isBlocked(entry.source.name, platform, quality)) continue
+				const capabilityTier = entry.tierOfCell(entry.source, platform, quality)
+				// 严格按列：只把“确实声明了这一档”的单元格放进本列。
+				// 声明 flac24bit 的源不应出现在 master 列里被当成 master 试，
+				// 否则同一列会混入不同实际音质，也会把慢请求拖满整列。
+				if (capabilityTier !== 0) continue
 				routes.push({
 					source: entry.source,
 					platform,
 					quality,
-					capabilityTier: entry.tierOfCell(entry.source, platform, quality),
+					capabilityTier,
 				})
 			}
 		}

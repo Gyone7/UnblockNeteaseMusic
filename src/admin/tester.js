@@ -2,6 +2,8 @@ const sourceRuntime = require('../provider/lx/source-runtime')
 const qualityHealth = require('../provider/lx/quality-health')
 const declarations = require('../provider/lx/declarations')
 const { searchers, pickForKeyword, musicInfoFor, resolveQuality, toStandardQuality } = require('../provider/lx/index')
+const { probeFlacDetails } = require('../provider/lx/probe')
+const { deliveredTier, CLIENT_QUALITIES, CLIENT_STAGE } = require('../provider/lx/quality')
 const request = require('../request')
 const sources = require('./sources')
 const qualityAudit = require('./quality-audit')
@@ -30,7 +32,10 @@ const keywordFor = (code, options = {}) =>
 // (master / atmos_plus / atmos / hires / jyeffect / flac24bit / flac / 320k / 128k).
 // jyeffect 对应客户端“空间音频”，必须与 hires 分开测，不能把 24bit FLAC
 // 当成真正的空间音频交付。
-const QUALITIES = qualityAudit.QUALITY_TIERS.slice()
+// 测试下拉与客户端音质菜单同口径：只列客户端真能点的 5 档（高→低）。
+// 音源侧的 hires/atmos/atmos_plus/24bit 仍由 quality-audit 的后台审计覆盖，
+// 不在界面上单独出现，否则管理台档位数量和客户端对不上。
+const QUALITIES = CLIENT_QUALITIES.slice().reverse()
 
 // 每个音质的合理码率区间（kbps）。判定只防“明显偏低”（疑似试听、
 // 截断或降码率）；实测码率高于区间不再判失败，避免把更高质量误判为
@@ -586,7 +591,23 @@ const combo = async (context, runtime, platform, musicInfo, quality, duration, p
 		}
 		const probe = await probeUrl(url, probeOptions)
 		const sizes = qualityAudit.qualitySizesOf(musicInfo)
-		const validation = probe.ok ? validateQuality(Object.assign({ url }, probe), quality, duration, sizes, platform) : null
+		let validation = probe.ok ? validateQuality(Object.assign({ url }, probe), quality, duration, sizes, platform) : null
+		// 测试页过去只看声明大小/码率，把 29MB 的 2 声道 FLAC 误标成
+		// atmos；这会让测试页说“通过/降级 atmos”，真实路由却按 6 声道
+		// 拒绝它。这里补读 STREAMINFO，用实际位深/采样率/声道回填档位。
+		if (probe.ok && validation && (probe.flac || /flac/i.test(String(probe.container || '')) || /\.flac(?:[?#]|$)/i.test(String(url)))) {
+			const flacInfo = await probeFlacDetails(url, Date.now() + 5000)
+			if (flacInfo && flacInfo.flac) {
+				const spec = deliveredTier(quality, quality, flacInfo)
+				if (spec) validation.actualQuality = spec
+				if (spec && toStandardQuality(spec) !== toStandardQuality(quality)) {
+					validation.degraded = true
+					validation.ok = true
+					validation.bucket = 'downgrade'
+					validation.reason = `降级：请求 ${quality}，实际 ${spec}（${flacInfo.channels || '?'} 声道 / ${flacInfo.bitsPerSample || '?'}bit/${flacInfo.sampleRate || '?'}Hz）`
+				}
+			}
+		}
 		const degraded = Boolean(validation && validation.degraded)
 		const probeFailure = probe.ok ? null : classifyFailure(probe.error, {stage: 'probe'})
 		const validationFailure = validation && !validation.ok && !validation.degraded
@@ -682,7 +703,15 @@ const qualitiesFor = (runtime, platform, requested) => {
 	// 参考项目 sourceTest 固定遍历完整档位表，不管音源有没有声明：
 	// 未声明的档位也要实际请求一次并给出失败/降级结论，否则结果里会缺
 	// master / atmos_plus / atmos / hires，看起来像“测试没跑”。
-	if (requested === 'all') return { declared, qualities: qualityAudit.QUALITY_TIERS.slice(), supported: true }
+	// “全部音质”只按客户端 5 档对应的实际取链档位测（master / flac24bit /
+	// flac / 320k / 128k）。hires/atmos/atmos_plus/24bit 这些客户端没有入口的
+	// 音源侧档位不再混进结果，保证管理台和客户端档位数量一致。
+	if (requested === 'all') {
+		const stages = Array.from(new Set(
+			CLIENT_QUALITIES.slice().reverse().map(quality => CLIENT_STAGE[quality] || quality)
+		))
+		return { declared, qualities: stages, supported: true }
+	}
 	const mapped = resolveQuality(declared, requested)
 	return { declared, qualities: mapped ? [mapped] : [requested], supported: true }
 }

@@ -47,12 +47,11 @@ test('raises a privilege to master for a local svip', () => {
 		plLevel: 'exhigh', dlLevel: 'exhigh', flLevel: 'none',
 	}
 	vip.patchItem(item, 'svip')
-	// SVIP 的数值上限抬到沉浸环绕声(sky 5999000)，等级名仍是母带。
-	assert.equal(item.maxbr, 5999000)
-	assert.equal(item.playMaxbr, 5999000)
-	assert.equal(item.downloadMaxbr, 5999000)
-	assert.equal(item.pl, 5999000)
-	assert.equal(item.dl, 5999000)
+	assert.equal(item.maxbr, 4999000)
+	assert.equal(item.playMaxbr, 4999000)
+	assert.equal(item.downloadMaxbr, 4999000)
+	assert.equal(item.pl, 4999000)
+	assert.equal(item.dl, 4999000)
 	assert.equal(item.maxBrLevel, 'jymaster')
 	assert.equal(item.playMaxBrLevel, 'jymaster')
 	assert.equal(item.downloadMaxBrLevel, 'jymaster')
@@ -85,7 +84,7 @@ test('maps a privilege to master even when upstream advertises vivid or dolby', 
 	vip.patchItem(vivid, 'svip')
 	assert.equal(vivid.plLevel, 'jymaster')
 	assert.equal(vivid.dlLevel, 'jymaster')
-	assert.equal(vivid.maxbr, 5999000)
+	assert.equal(vivid.maxbr, 4999000)
 
 	const dolby = {
 		fee: 0, payed: 0, st: 0, pl: 128000, dl: 128000, sp: 7, cp: 1, subp: 1,
@@ -96,7 +95,7 @@ test('maps a privilege to master even when upstream advertises vivid or dolby', 
 	vip.patchItem(dolby, 'svip')
 	assert.equal(dolby.plLevel, 'jymaster')
 	assert.equal(dolby.dlLevel, 'jymaster')
-	assert.equal(dolby.maxbr, 5999000)
+	assert.equal(dolby.maxbr, 4999000)
 })
 
 test('patches the vip entitlement response as a cvip', () => {
@@ -128,7 +127,7 @@ test('patches the account vip flag', () => {
 	assert.equal(cvip.profile.vipType, 11)
 })
 
-test('patches account vip type to 100 for svip', () => {
+test('patches account vip type with an svip badge', () => {
 	const account = {profile: {userId: 7, vipType: 0, vipRights: {redplus: {rights: true}}}}
 	vip.applyLocalVip(account, '/api/nuser/account/get', {mode: 'svip', uids: []})
 	assert.equal(account.profile.vipType, 100)
@@ -168,9 +167,9 @@ test('records the owner from vip info and patches that user detail', () => {
 
 test('sets the retained high-quality capability bits and clears the trial and removed bits', () => {
 	const qualityBits =
-		(1 << 12) | (1 << 14) | (1 << 16) | (1 << 17) | (1 << 18)
+		(1 << 12) | (1 << 14) | (1 << 16) | (1 << 17)
 	const removedBits =
-		(1 << 21)
+		(1 << 18) | (1 << 21)
 	const item = {
 		flag: 3638276, // 含试听位和歌曲的高音质能力位
 		pl: 320000, dl: 320000, plLevel: 'exhigh', dlLevel: 'exhigh',
@@ -197,7 +196,12 @@ test('hides the Hi-Res capability bit without removing Master', () => {
 	}
 	assert.equal(item.flag & (1 << 12), 0)
 	assert.notEqual(item.flag & (1 << 16), 0)
-	assert.equal(item.maxbr, 5999000)
+	// maxbr 只抬到母带 4999000：5999000 会让客户端菜单重新渲染出已退役的
+	// “沉浸环绕声”，而这一档没有音源能交付。
+	assert.equal(item.maxbr, 4999000)
+	// sky(18) / vivid(21) 能力位必须清掉，菜单只留能真正交付的档位。
+	assert.equal(item.flag & (1 << 18), 0)
+	assert.equal(item.flag & (1 << 21), 0)
 })
 
 test('does not clear flags when local vip is disabled', () => {
@@ -263,21 +267,4 @@ test('reads the member tier from ENABLE_LOCAL_VIP', () => {
 		if (previous === undefined) delete process.env.ENABLE_LOCAL_VIP
 		else process.env.ENABLE_LOCAL_VIP = previous
 	}
-})
-
-test('disables npu upscaling so the client asks for a real jymaster stream', () => {
-	const delivery = {code: 200, data: {modelList: [
-		{modelId: 'super_res_model', modelOffline: false},
-		{modelId: 'emoFX', modelOffline: false},
-	]}}
-	assert.equal(vip.applyLocalVip(delivery, '/api/dai/distribute/getModelInfoList', {mode: null}), true)
-	assert.deepEqual(delivery.data.modelList.map(item => item.modelId), ['emoFX'])
-
-	const abtest = {data: [
-		{expName: 'PH-PC-NPU-Switch', expGroupName: 'c'},
-		{expName: 'other-exp', expGroupName: 'c'},
-	]}
-	assert.equal(vip.applyLocalVip(abtest, '/api/rtrs/abt/front/expinfo/list', {mode: null}), true)
-	assert.equal(abtest.data[0].expGroupName, 't1')
-	assert.equal(abtest.data[1].expGroupName, 'c')
 })

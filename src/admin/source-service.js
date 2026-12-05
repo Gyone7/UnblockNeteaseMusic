@@ -25,7 +25,7 @@ const invalidateRuntime = name => {
 	urlCache.clear()
 }
 
-const importSource = (name, content, options = {}) => {
+const importSource = (name, content) => {
 	const cleanName = sources.sanitizeName(name)
 	const existed = Boolean(cleanName && sources.resolveEntry(cleanName))
 	const saved = sources.save(name, content)
@@ -36,11 +36,7 @@ const importSource = (name, content, options = {}) => {
 	if (existed) urlCache.clear()
 	// 所有落盘路径（本地上传、链接导入、GitHub 手动/自动导入、定时拉取）都从
 	// 这里走，统一入队自动解析与体检；lazy require 避免和 auto-pipeline 循环依赖。
-	// 仓库流水线会在导入后立刻做可用性测试，测试通过才入队，避免同一份脚本
-	// 被流水线和仓库测试同时跑两遍（失败脚本也不会进入队列）。
-	if (!options.deferPipeline) {
-		try { require('./auto-pipeline').enqueue([saved]) } catch (error) {}
-	}
+	try { require('./auto-pipeline').enqueue([saved]) } catch (error) {}
 	return {
 		name: saved,
 		created: !existed,

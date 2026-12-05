@@ -54,15 +54,14 @@ const isFallbackPath = path => BATCH_PATHS.has(path)
 const YEAR = 366 * 24 * 60 * 60 * 1000
 const VIP_LEVEL = 7
 // 客户端音质菜单直接读 privilege.flag 的能力位：
-// hires(12) / dolby(14) / jymaster(16) / jyeffect(17) / sky(18)。
-// sky(沉浸环绕声) 可以由音源里真实的 6 声道 atmos 文件交付，所以放出来；
-// vivid(全景声, bit21) 仍然清掉——没有任何音源能给 7.1/Audio Vivid，
-// 强行放出来只能拿 5.1 冒充，属于假交付。
+// hires(12) / dolby(14) / jymaster(16) / jyeffect(17) / sky(18) / vivid(21)。
+// sky（沉浸环绕声）与 vivid（臻音全景声）已退役：取链模块里没有任何音源能
+// 精确声明这两档，5.1/7.1 也没有可靠来源，放出来只会让客户端显示“点了必降档”
+// 的入口。这里把对应位从上游 flag 里清掉，菜单只剩能真正交付的 5 档。
 const TRY_FLAG_BIT = 1 << 10
 const HIRES_FLAG_BIT = 1 << 12
-const SKY_FLAG_BIT = 1 << 18
-const QUALITY_FLAG_BITS = HIRES_FLAG_BIT | (1 << 14) | (1 << 16) | (1 << 17) | SKY_FLAG_BIT
-const REMOVED_QUALITY_BITS = (1 << 21)
+const QUALITY_FLAG_BITS = HIRES_FLAG_BIT | (1 << 14) | (1 << 16) | (1 << 17)
+const REMOVED_QUALITY_BITS = (1 << 18) | (1 << 21)
 // 头像旁的 SVIP 标：redplus.rights 为 true 且 redVipLevel >= 8 时客户端画 SVIP 标，
 // 小于 8 会画成普通黑胶等级标。
 const SVIP_BADGE_LEVEL = 8
@@ -424,12 +423,9 @@ const patchItem = (value, localVip) => {
 	// SVIP 伪装到超清母带；普通 CVIP 只放到无损。
 	const targetLevel = enabled ? (localVip === 'svip' ? 'jymaster' : 'lossless') : null
 	const targetBitrate = targetLevel ? LEVEL_BITRATE[targetLevel] : 0
-	// 菜单按 maxbr 过滤档位：只给到母带的 4999000，5999000 的沉浸环绕声会被
-	// 客户端直接滤掉。SVIP 下把数值上限抬到 sky 档，但等级名仍留 jymaster，
-	// 免得把默认档位改成别的。
-	const maxBitrate = enabled && localVip === 'svip'
-		? Math.max(targetBitrate, LEVEL_BITRATE.sky || 0)
-		: targetBitrate
+	// 菜单既读 flag 位也按 maxbr 过滤档位。SVIP 只抬到母带 4999000：
+	// 再抬到 5999000 会让客户端把已退役的“沉浸环绕声”重新渲染出来。
+	const maxBitrate = targetBitrate
 	const isPrivilege = 'maxbr' in value || 'playMaxbr' in value || 'downloadMaxbr' in value
 		|| 'maxBrLevel' in value || 'playMaxBrLevel' in value || 'downloadMaxBrLevel' in value
 		|| 'plLevel' in value || 'dlLevel' in value

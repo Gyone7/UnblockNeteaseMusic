@@ -730,10 +730,6 @@ const actualQualityOf = item => {
 }
 const requestedQualityOf = param => {
 	let requested = qualityFromLevel(param && param.level)
-	// The temporary lossless->master upgrade must also affect the decision not
-	// to use an already playable (but lower quality) origin url.
-	if (requested === 'flac' && appConfig.switch.upgradeLosslessToMaster)
-		requested = 'master'
 	if (!requested && param && param.br) {
 		const br = Number(param.br) || 0
 		if (br >= 1400000) requested = 'hires'
@@ -804,6 +800,8 @@ const tryMatch = ctx => {
 				ua: req.headers['user-agent'] || '',
 				level: param.level || null,
 				br: parseInt(param.br) || null,
+				encodeType: param.encodeType || null,
+				immerseType: param.immerseType || null,
 			})
 			.then(song => {
 				item.type = song.codec === 'flac' || isFlacUrl(song.url) ? 'flac' : 'mp3'

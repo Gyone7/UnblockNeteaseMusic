@@ -12,7 +12,7 @@ const { PLATFORM_NAMES, config } = require('./config')
 const searchers = require('./searchers')
 const { singerOf, pickItem, pickCandidates } = require('./match')
 const { queryVariants, pickForKeyword } = require('./query')
-const { qualityLadder, resolveQuality, bestQuality, toStandardQuality, musicInfoFor, qualitySatisfies } = require('./quality')
+const { qualityLadder, resolveQuality, bestQuality, toStandardQuality, musicInfoFor, qualitySatisfies, qualityMeets, rankOf, isRetiredQuality } = require('./quality')
 const { resolveSourceFile, resolveSourceFiles, runtimeCache } = require('./source-runtime')
 const { probe } = require('./probe')
 const { sourceContext, attempt, ensureReady, withTimeout } = require('./attempt')
@@ -26,6 +26,15 @@ const check = async (info, trace) => {
 	const deadline = startedAt + totalBudget
 	const traceInfo = trace || {}
 	const attemptsLog = []
+	// 目前音源都只声明 master，不声明客户端别名 jymaster。若没有任何音源
+	// 真正声明 jymaster，就把它折叠回 master，避免同一批 master 单元格在
+	// “jymaster 列”和“master 列”被各试一遍（UI 上也会出现两个 Master）。
+	const capabilities = sources.readCapabilities()
+	const declaresJymaster = Object.values(capabilities || {}).some(cap =>
+		Object.values((cap && cap.platforms) || {}).some(platform =>
+			Array.isArray(platform && platform.qualitys) && platform.qualitys.includes('jymaster')
+		)
+	)
 	// 网络抖动时 probe 失败的缓存 URL 仍然可能是有效的。若整条取链都失败，
 	// 用它兜底，避免用户看到「歌曲变灰」。仅在缓存档位满足请求时才记录。
 	let cachedFallback = null
@@ -71,7 +80,10 @@ const check = async (info, trace) => {
 		if (traceInfo.rid) logs.appendMatch(traceInfo.rid, payload)
 		else logs.add(payload)
 	}
-	const { platforms, quality } = config(traceInfo)
+	let { platforms, quality } = config(traceInfo)
+	if (quality === 'jymaster' && !declaresJymaster) quality = 'master'
+	// 一次请求锁定一个目标档位，后面所有胜负判定都对着它算。
+	const targetQuality = quality && quality !== 'all' ? quality : null
 
 	// Reuse a URL that this source already returned recently. Re-probing the CDN
 	// is cheap and never calls the source, so a repeat play does not consume any
@@ -89,7 +101,7 @@ const check = async (info, trace) => {
 		// jyeffect/hires 时若上次降级拿到了 flac，直接复用会让请求永远停在
 		// 低档位。命中时必须校验实际档位是否满足本次请求，不满足就失效重查。
 		const cachedQualitySatisfies = !quality || !cached.quality || quality === 'all'
-			|| qualitySatisfies(cached.quality, quality)
+			|| qualityMeets(cached.quality, quality)
 		if (cachedQualitySatisfies) {
 			const probeResult = await probe(cached.url, { deadline })
 			if (probeResult.ok) {
@@ -136,13 +148,25 @@ const check = async (info, trace) => {
 		return Promise.reject(new Error(error))
 	}
 
-	const capabilities = sources.readCapabilities()
 	const sourceList = files.map(file => sourceContext(file, capabilities[path.basename(file)]))
-	const qualityList = routing.qualityList(quality, qualityLadder(quality))
-	// 只有最后一个音质档位允许“跨档兜底”；高音质档位必须严格匹配，
-	// 否则只支持 320k 的源会在 hires 阶段提前成功，真正的 Hi-Res 源就没机会了。
-	const terminalQuality = qualityList[qualityList.length - 1]
-
+	// 路由硬约束：第一列必须就是客户端点名的档位。任何“c51 优化”
+	// “lossless 升 master”之类的旁路都不能插到前面；这里再做一次
+	// 归一化校验，发现不一致就把目标档位插回首位并留下错误日志。
+	let qualityList = routing.qualityList(quality, qualityLadder(quality))
+	const firstStage = qualityList[0]
+	if (isRetiredQuality(quality)) {
+		// 已退役档位（sky/vivid）没有任何音源能声明：不再把它插回首位，
+		// 直接从最高可达档位开始。日志保留一条，便于确认“客户端还在点”的请求。
+		console.warn('[routing-retired] requested quality retired', JSON.stringify({
+			requested: quality, ladder: qualityList,
+		}))
+	}
+	else if (firstStage && toStandardQuality(firstStage) !== toStandardQuality(quality)) {
+		console.error('[routing-guard] first stage mismatch', JSON.stringify({
+			requested: quality, firstStage, ladder: qualityList,
+		}))
+		qualityList = [quality].concat(qualityList)
+	}
 	// Platform order is the configured order. There is no platform health
 	// ranking, no user-level fetch strategy and no per-platform priority.
 	const platformOrder = platforms
@@ -180,15 +204,35 @@ const check = async (info, trace) => {
 		console.log(`[route] quality=${quality} route=${summary}`)
 	}
 
-	// Same quality stage: capability order only. Runtime scores/latency never
-	// reorder sources; import order is preserved inside the same tier.
+	// 空列清理（硬约束）：只保留“至少有一个单元格能精确声明”的音质档位。
+	// 没有音源声明的档位（sky/vivid，或以后再加的新档位）连列都不保留，后续
+	// 请求就不会把轮次浪费在永远取不到的空列上，阶梯直接落到最高可达档位。
+	const stageHits = new Set(candidates.map(item => item.quality))
+	const deadStages = qualityList.filter(item => !stageHits.has(item))
+	if (deadStages.length) {
+		qualityList = qualityList.filter(item => stageHits.has(item))
+		console.log('[route-prune] dropped empty stages', JSON.stringify({
+			requested: quality, dropped: deadStages, ladder: qualityList,
+		}))
+	}
+	if (!qualityList.length) qualityList = [quality]
+
+	// 只有最后一个音质档位允许“跨档兜底”；高音质档位必须严格匹配，
+	// 否则只支持 320k 的源会在 hires 阶段提前成功，真正的 Hi-Res 源就没机会了。
+	const terminalQuality = qualityList[qualityList.length - 1]
+
+	// 同一音质（列）内：失败过的单元格排到后面，其余保持“音源 → 平台”原序。
+	// 失败越近越靠后；从没失败过的排最前。
 	const qualityIndex = new Map(qualityList.map((item, i) => [item, i]))
+	const defaultOrder = new Map(candidates.map((item, i) => [item, i]))
 	candidates.sort((a, b) => {
 		const qa = qualityIndex.has(a.quality) ? qualityIndex.get(a.quality) : 0
 		const qb = qualityIndex.has(b.quality) ? qualityIndex.get(b.quality) : 0
 		if (qa !== qb) return qa - qb
-		if (a.capabilityTier !== b.capabilityTier) return a.capabilityTier - b.capabilityTier
-		return 0
+		const fa = qualityHealth.cellFailureRank(a.quality, a.source.name, a.platform)
+		const fb = qualityHealth.cellFailureRank(b.quality, b.source.name, b.platform)
+		if (fa !== fb) return fa - fb
+		return defaultOrder.get(a) - defaultOrder.get(b)
 	})
 
 	// Search once per platform and reuse the ranked candidate versions across
@@ -240,19 +284,13 @@ const check = async (info, trace) => {
 	}
 
 	const tried = new Map(sourceList.map(context => [context.file, new Set()]))
-	const maxAttempts = appConfig.switch.maxAttempts
-	const maxPerPlatform = appConfig.switch.qualityTries
-	const maxPerSource = appConfig.switch.sourceTries
+	// 每个 source×platform×quality 单元格在一次请求里只打一次：整列扫完即止，
+	// 不重复打同一个格子，避免同一列被重试拖到全局超时。
+	const attemptedCells = new Set()
 	const missNotes = new Map()
 	let attempts = 0
-	// 每个音质阶梯（master/hires/flac24bit/atmos/…）独立预留时间片。
-	// 否则 atmos 这类源里无法真正提供的档位会用慢请求耗尽总预算，
-	// flac/flac24bit/320k 等真正可用的降级档位根本没机会被尝试。
-	const rungBudget = appConfig.switch.rungBudgetMs > 0
-		? appConfig.switch.rungBudgetMs
-		: Math.max(3000, Math.floor(totalBudget / Math.max(1, qualityList.length)))
-	const rungFailureLimit = appConfig.switch.rungFailures
-	const atmosTries = appConfig.switch.atmosTries
+	// 严格按音质列推进：一列必须把所有可用单元格都试完，全部失败才降档。
+	// 不设列级时间片、不按失败数提前关列——只有全局请求预算能终止整次取链。
 
 	// One candidate attempt with all bookkeeping. There is no circuit permit,
 	// half-open token, cell cooldown or platform reservation: only the
@@ -287,7 +325,7 @@ const check = async (info, trace) => {
 				() => candidatesOf(platform),
 				tried.get(context.file),
 				deadline,
-				{ allowFallback: candidate.quality === terminalQuality, minQuality: null },
+				{ allowFallback: candidate.quality === terminalQuality, minQuality: null, targetQuality },
 			)
 			if (canceled()) return { skipped: true, canceled: true }
 			const attemptMs = Date.now() - attemptStartedAt
@@ -380,6 +418,12 @@ const check = async (info, trace) => {
 	const candidateBudget = appConfig.switch.candidateBudgetMs
 	const perSourceInflight = Math.max(1, appConfig.switch.sourceInflight)
 	const sourceInflight = new Map()
+	// QQ 音乐接口对并发很敏感：同一时刻多个 tx 单元格一起取链，经常
+	// 全部卡到候选超时，单独测同一个源却 200ms 就返回。给平台加一个
+	// 并发闸门，tx 只放 1 路，其它平台仍按原并发跑。
+	const perPlatformInflight = Math.max(1, appConfig.switch.platformInflight || 2)
+	const platformInflight = new Map()
+	const platformCapOf = candidate => candidate.platform === 'tx' ? 1 : perPlatformInflight
 	const perCellInflight = Math.max(1, appConfig.switch.cellInflight)
 	const cellInflight = new Map()
 	const cellKeyOf = candidate => `${candidate.source.name}|${candidate.platform}|${candidate.quality}`
@@ -389,10 +433,7 @@ const check = async (info, trace) => {
 		candidates: candidates.filter(candidate => candidate.quality === quality),
 		cursor: 0,
 		pending: [],
-		failures: 0,
 		inflight: 0,
-		deadline: Math.min(deadline, Date.now() + rungBudget),
-		limit: quality === 'atmos' || quality === 'atmos_plus' ? atmosTries : rungFailureLimit,
 		closed: false,
 		settled: false,
 	}))
@@ -402,7 +443,12 @@ const check = async (info, trace) => {
 	let inflight = 0
 	let globallyDone = false
 	let winner = null
-	let deferredWinner = null
+	// 不满足目标档位的赢家先作为“兜底候选”留着：等所有目标档阶段都判完，
+	// 再从中挑实测档位最高的交付；在此之前绝不让它抢赢真档。
+	let fallbackWinner = null
+	let bestFallbackAt = 0
+	const resultRank = result => rankOf(result && result.quality)
+	const meetsTarget = result => !targetQuality || qualityMeets(result && result.quality, targetQuality)
 
 	const wakeAll = () => {
 		while (settleWaiters.length) {
@@ -429,12 +475,12 @@ const check = async (info, trace) => {
 	}
 
 	const takeNext = stage => {
-		// Permanently ineligible: banned pair, platform/source quota exhausted.
+		// 本列只按“单元格”推进：同一格一次请求只尝试一次，不按平台/音源配额
+		// 提前淘汰。失败会在 drain 里 bump 到列尾，下一次请求自然换别的格子。
 		const permitted = candidate => {
 			const context = candidate.source
 			return !qualityHealth.isBanned(context.name, candidate.platform, candidate.quality)
-				&& (context.platformTries.get(candidate.platform) || 0) < maxPerPlatform
-				&& context.attempts < maxPerSource
+				&& !attemptedCells.has(cellKeyOf(candidate))
 		}
 		// Temporarily unavailable: the source or cell already has its allowed
 		// number of in-flight attempts. These candidates must be kept and retried
@@ -443,16 +489,21 @@ const check = async (info, trace) => {
 		const slotFree = candidate => {
 			const context = candidate.source
 			return (sourceInflight.get(context.file) || 0) < perSourceInflight
+				&& (platformInflight.get(candidate.platform) || 0) < platformCapOf(candidate)
 				&& (cellInflight.get(cellKeyOf(candidate)) || 0) < perCellInflight
 		}
 		const eligible = candidate => permitted(candidate) && slotFree(candidate)
+		const claim = candidate => {
+			attemptedCells.add(cellKeyOf(candidate))
+			return candidate
+		}
 		// Deferred candidates first, so a previously busy source/cell is not
 		// starved by newly scanned candidates.
 		for (let i = 0; i < stage.pending.length; i += 1) {
 			const candidate = stage.pending[i]
 			if (eligible(candidate)) {
 				stage.pending.splice(i, 1)
-				return candidate
+				return claim(candidate)
 			}
 			if (!permitted(candidate)) {
 				stage.pending.splice(i, 1)
@@ -462,7 +513,7 @@ const check = async (info, trace) => {
 		while (stage.cursor < stage.candidates.length) {
 			const candidate = stage.candidates[stage.cursor]
 			stage.cursor += 1
-			if (eligible(candidate)) return candidate
+			if (eligible(candidate)) return claim(candidate)
 			if (permitted(candidate)) stage.pending.push(candidate)
 		}
 		return null
@@ -495,6 +546,8 @@ const check = async (info, trace) => {
 		stage.inflight += 1
 		active.set(reservation, { candidate, stage })
 		sourceInflight.set(key, (sourceInflight.get(key) || 0) + 1)
+		const platformKey = candidate.platform
+		platformInflight.set(platformKey, (platformInflight.get(platformKey) || 0) + 1)
 		const cellKey = cellKeyOf(candidate)
 		cellInflight.set(cellKey, (cellInflight.get(cellKey) || 0) + 1)
 		const finishPhysical = () => {
@@ -503,6 +556,9 @@ const check = async (info, trace) => {
 			const left = (sourceInflight.get(key) || 1) - 1
 			if (left > 0) sourceInflight.set(key, left)
 			else sourceInflight.delete(key)
+			const platformLeft = (platformInflight.get(platformKey) || 1) - 1
+			if (platformLeft > 0) platformInflight.set(platformKey, platformLeft)
+			else platformInflight.delete(platformKey)
 			const cellLeft = (cellInflight.get(cellKey) || 1) - 1
 			if (cellLeft > 0) cellInflight.set(cellKey, cellLeft)
 			else cellInflight.delete(cellKey)
@@ -511,6 +567,11 @@ const check = async (info, trace) => {
 		const release = outcome => {
 			if (released) return
 			released = true
+			// 逻辑上超时/被赢家取消时，物理请求可能还挂在音源里（有的源
+			// 搜索要十几秒）。如果不立刻归还 source/platform/cell 槽位，
+			// 这些慢请求会把并发槽全部占死，后续单元格只能排队，整列 20 秒
+			// 也扫不完。物理完成时 finishPhysical 有幂等保护，不会重复归还。
+			finishPhysical()
 			clearTimeout(timer)
 			active.delete(reservation)
 			inflight -= 1
@@ -527,7 +588,10 @@ const check = async (info, trace) => {
 		reservation.startedAt = Date.now()
 		reservation.timeout = timeout
 		reservation.cancel = () => release({ kind: 'canceled' })
-		const timeoutMs = Math.max(0, Math.min(candidateBudget, deadline - Date.now(), stage.deadline - Date.now()))
+		const attemptBudget = ['jymaster', 'master', 'hires', 'atmos', 'atmos_plus', 'flac24bit'].includes(candidate.quality)
+			? Math.min(candidateBudget, (candidate.quality === 'atmos' || candidate.quality === 'atmos_plus') ? 3500 : 2000)
+			: candidateBudget
+		const timeoutMs = Math.max(0, Math.min(attemptBudget, deadline - Date.now()))
 		timer = setTimeout(timeout, timeoutMs)
 		attemptOne(candidate, () => globallyDone || released)
 			.then(result => {
@@ -546,7 +610,7 @@ const check = async (info, trace) => {
 	const acceptWinner = result => {
 		winner = result
 		globallyDone = true
-		deferredWinner = null
+		fallbackWinner = null
 		// Cancel logical timers without recording failures for requests that lost
 		// the race. Their late physical completions cannot write health/cache.
 		for (const reservation of Array.from(active.keys())) reservation.cancel()
@@ -554,25 +618,43 @@ const check = async (info, trace) => {
 	}
 
 	const drain = () => {
-		let eligibleWinner = null
+		let targetWinner = null
 		while (outcomes.length) {
 			const outcome = outcomes.shift()
 			if (outcome.kind === 'failed' || outcome.kind === 'timeout') {
-				outcome.stage.failures += 1
+				// 这个单元格这次没取到：把它挪到该音质列的最后，下次请求先试别人。
+				qualityHealth.bumpCell(outcome.stage.quality, outcome.candidate.source.name, outcome.candidate.platform)
 				continue
 			}
 			if (outcome.kind !== 'winner' || winner) continue
-			const barrier = firstUnsettled()
-			if (barrier && barrier.order < outcome.stage.order && Date.now() < deadline) {
-				if (!deferredWinner || outcome.stage.order < deferredWinner.stage.order) deferredWinner = outcome
+			// 命中目标档位：不管来自哪个阶梯，立即算赢。
+			if (meetsTarget(outcome.result)) {
+				if (!targetWinner || resultRank(outcome.result) > resultRank(targetWinner.result)) targetWinner = outcome
 				continue
 			}
-			if (!eligibleWinner || outcome.stage.order < eligibleWinner.stage.order) eligibleWinner = outcome
+			// 不满足目标：只留作兜底，挑实测档位最高的；同档取更早的阶梯。
+			const rank = resultRank(outcome.result)
+			const best = fallbackWinner && resultRank(fallbackWinner.result)
+			if (!fallbackWinner || rank > best || (rank === best && outcome.stage.order < fallbackWinner.stage.order)) {
+				fallbackWinner = outcome
+				bestFallbackAt = Date.now()
+			}
 		}
 		settleStages()
-		const barrier = firstUnsettled()
-		if (!winner && eligibleWinner) acceptWinner(eligibleWinner.result)
-		else if (!winner && deferredWinner && !barrier) acceptWinner(deferredWinner.result)
+		if (!winner && targetWinner) acceptWinner(targetWinner.result)
+		else if (!winner && fallbackWinner) {
+			// 严格按列：只要更高列已经判完，而这一列拿到的实际档位不低于
+			// 后面任何一列的目标档位，就立即交付，不再把本列剩余单元格扫完。
+			// 这样“取到就停”，失败单元格仍然会被排到列尾，为下一次铺路。
+			const higherUnsettled = stages.some(stage =>
+				stage.order < fallbackWinner.stage.order && !stage.settled && !stage.closed)
+			const laterBestRank = stages.reduce((best, stage) => {
+				if (stage.order <= fallbackWinner.stage.order || stage.settled || stage.closed) return best
+				return Math.max(best, rankOf(stage.quality))
+			}, -Infinity)
+			const rank = resultRank(fallbackWinner.result)
+			if (!higherUnsettled && rank >= laterBestRank) acceptWinner(fallbackWinner.result)
+		}
 	}
 
 	// Warm searches and source instances within the same absolute deadline.
@@ -589,22 +671,35 @@ const check = async (info, trace) => {
 			for (const reservation of Array.from(active.keys())) reservation.timeout()
 			drain()
 			for (const stage of stages) stage.settled = true
-			if (deferredWinner) acceptWinner(deferredWinner.result)
+			if (fallbackWinner) acceptWinner(fallbackWinner.result)
 			break
 		}
-		if (attempts >= maxAttempts) {
-			for (const stage of stages) closeStage(stage)
-		}
+		// 严格按“列”推进：当前列必须把所有候选都试完（或确认无可用候选），
+		// 全部取不到才进入下一列；只有全局 deadline 能终止整次取链。
+		let currentStage = null
 		for (const stage of stages) {
-			if (stage.settled || stage.closed || Date.now() >= stage.deadline || stage.failures >= stage.limit) {
-				if (!stage.settled) closeStage(stage)
-				continue
+			if (!stage.settled && !stage.closed) { currentStage = stage; break }
+		}
+		if (!currentStage) break
+		// 这一列已经扫完候选、没有在途、也没有待重试：整列结束，进入下一列。
+		const exhausted = currentStage.cursor >= currentStage.candidates.length
+			&& currentStage.pending.length === 0
+			&& currentStage.inflight === 0
+		if (exhausted) {
+			closeStage(currentStage)
+			settleStages()
+			// 这一列已经取到过文件（即使低于目标）：它已经是“能取到的最高一列”，
+			// 直接交付，不再为了更低音质继续空跑。
+			if (!winner && fallbackWinner && fallbackWinner.stage === currentStage) {
+				acceptWinner(fallbackWinner.result)
+				break
 			}
-			while (inflight < slots && stage.inflight < appConfig.switch.hedge && attempts < maxAttempts && Date.now() < deadline && Date.now() < stage.deadline) {
-				const candidate = takeNext(stage)
-				if (!candidate) break
-				if (!launch(candidate, stage)) break
-			}
+			continue
+		}
+		while (inflight < slots && currentStage.inflight < Math.min(slots, 6) && Date.now() < deadline) {
+			const candidate = takeNext(currentStage)
+			if (!candidate) break
+			if (!launch(candidate, currentStage)) break
 		}
 		drain()
 		if (winner) break
@@ -618,8 +713,8 @@ const check = async (info, trace) => {
 		// 标记"实际交付档位是否满足请求档位"：跨档降级（jyeffect 请求拿到
 		// flac、hires 请求拿到普通 flac）不再伪装成完全成功，日志与 UI
 		// 能据此提示用户，而不是让客户端静默停在错误档位。
-		const degraded = Boolean(quality && quality !== 'all' && winner.quality
-			&& !qualitySatisfies(winner.quality, quality))
+		const degraded = Boolean(targetQuality && winner.quality
+			&& !qualityMeets(winner.quality, targetQuality))
 		emitMatch(Object.assign(summaryLog(), {
 			source: winner.source,
 			platform: winner.platform,

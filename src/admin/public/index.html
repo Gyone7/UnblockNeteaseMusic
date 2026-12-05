@@ -20,6 +20,41 @@
     } catch (e) {}
   })();
 </script>
+<style>
+.routing-table-wrap{max-height:70vh;overflow:auto;border:1px solid var(--line,#e4e6eb);border-radius:12px;margin:14px 0 0;background:var(--panel,#fff)}
+.routing-table{border-collapse:separate;border-spacing:0;width:100%;font-size:12px;line-height:1.35}
+.routing-table th,.routing-table td{border-bottom:1px solid var(--line-soft,#eceef2);border-right:1px solid var(--line-soft,#eceef2);padding:5px 8px;text-align:left;white-space:nowrap;background:inherit}
+.routing-table th:last-child,.routing-table td:last-child{border-right:0}
+.routing-table thead th{position:sticky;top:0;z-index:3;background:var(--panel-2,#f7f8fa);font-weight:600;font-size:12px}
+.routing-table .rt-rownum{position:sticky;left:0;z-index:2;width:46px;min-width:46px;text-align:right;color:var(--text-faint,#8a8f99);font-weight:500;background:var(--panel,#fff)}
+.routing-table thead .rt-rownum{z-index:4;background:var(--panel-2,#f7f8fa);text-align:center}
+.routing-table tbody tr:nth-child(even) td,.routing-table tbody tr:nth-child(even) .rt-rownum{background:rgba(127,127,127,.035)}
+.routing-table td.rt-empty{background:transparent}
+.routing-table .rt-qhead{display:flex;flex-direction:column;gap:1px}
+.routing-table .rt-qhead small{font-weight:400;font-size:10px;opacity:.55}
+.routing-table .rt-qhead em{font-style:normal;font-weight:400;font-size:10px;opacity:.55}
+.rt-chip{display:inline-flex;align-items:center;gap:5px;padding:2px 7px;border-radius:6px;font-size:12px;background:rgba(64,158,255,.1);border:1px solid rgba(64,158,255,.25);color:inherit;max-width:100%;overflow:hidden;text-overflow:ellipsis}
+.rt-chip b{font-weight:500;font-size:11px;opacity:.6}
+.rt-chip.tail{background:rgba(230,162,60,.14);border-color:rgba(230,162,60,.45)}
+table.res.test-matrix{width:max-content;min-width:0;table-layout:auto}
+#resultTable.test-matrix thead{display:table-header-group !important}
+#resultTable.test-matrix tbody{display:table-row-group !important}
+#resultTable.test-matrix tr{display:table-row !important}
+.test-matrix th,.test-matrix td{padding:6px 8px;border-bottom:1px solid var(--line-soft,#eceef2);border-right:1px solid var(--line-soft,#eceef2);white-space:nowrap}
+.test-matrix thead th{position:sticky;top:0;z-index:3;background:var(--table-head,#f7f8fa);text-align:center;font-size:11.5px;color:var(--text-dim,#555)}
+.test-matrix .tm-source{position:sticky;left:0;z-index:2;min-width:170px;max-width:210px;text-align:left;background:var(--panel,#fff);font-family:ui-monospace,"Cascadia Code",Consolas,monospace;font-size:12px;overflow:hidden;text-overflow:ellipsis}
+.test-matrix thead .tm-source{z-index:5;background:var(--table-head,#f7f8fa);text-align:left}
+.test-matrix .tm-platform{min-width:78px;text-align:left;color:var(--text-dim,#555)}
+.test-matrix .tm-q{min-width:84px}
+.test-matrix td.tm-cell{text-align:center;cursor:pointer;min-width:84px}
+.test-matrix td.tm-cell:hover{background:rgba(64,158,255,.08)}
+.tm-pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11.5px;line-height:1.5}
+.tm-pill.ok{background:rgba(52,199,89,.14);color:var(--ok,#1a7f37)}
+.tm-pill.warn{background:rgba(255,149,0,.16);color:var(--warn,#95601a)}
+.tm-pill.bad{background:rgba(255,59,48,.14);color:var(--bad,#b03838)}
+.tm-pill.skip{background:rgba(127,127,127,.14);color:var(--text-faint,#6b7280)}
+.tm-cell small{display:block;margin-top:1px;font-size:10px;opacity:.6}
+</style>
 </head>
 <body>
 <div class="wrap" id="mainContent">
@@ -44,7 +79,7 @@
   <nav class="tabs" role="tablist" aria-label="管理台页面">
     <button class="tab active" id="tab-manage" role="tab" aria-selected="true" aria-controls="view-manage" tabindex="0" data-view="manage">音源管理</button>
     <button class="tab" id="tab-test" role="tab" aria-selected="false" aria-controls="view-test" tabindex="-1" data-view="test">音源测试</button>
-    <button class="tab" id="tab-switch" role="tab" aria-selected="false" aria-controls="view-switch" tabindex="-1" data-view="switch">取链路由</button>
+    <button class="tab" id="tab-switch" role="tab" aria-selected="false" aria-controls="view-switch" tabindex="-1" data-view="switch">取链顺序</button>
     <button class="tab" id="tab-logs" role="tab" aria-selected="false" aria-controls="view-logs" tabindex="-1" data-view="logs">日志</button>
   </nav>
 
@@ -64,7 +99,7 @@
     <div class="manage-stats" id="sourceSummary" aria-live="polite">
       <div class="stat"><span>可用音源</span><b id="statAvailable">—</b></div>
       <div class="stat"><span>已测试</span><b id="statTested">—</b></div>
-      <div class="stat"><span>封禁组合</span><b id="statCooling">—</b></div>
+      <div class="stat"><span>列尾单元格</span><b id="statCooling">—</b></div>
       <div class="stat"><span>已停用</span><b id="statDisabled">—</b></div>
     </div>
 
@@ -124,7 +159,7 @@
   <section class="view" id="view-test" role="tabpanel" aria-labelledby="tab-test">
     <header class="view-head">
       <h1>音源测试</h1>
-      <p>按平台和音质实测可用性。测试会绕过音质封禁，成功后自动解封对应的“音源×平台×音质”组合。</p>
+      <p>按平台和音质实测可用性。测试直接取链核验并记录连续失败次数；它不会改变各音质列的取链顺序，需要恢复原序请到“取链顺序”清空记录。</p>
     </header>
     <div class="card">
       <h2>测试条件</h2>
@@ -166,21 +201,16 @@
         <h2>测试结果</h2>
         <div class="test-result-tools">
           <span class="test-result-count" id="testResultCount" aria-live="polite"></span>
-          <button class="btn ghost small" type="button" id="toggleAllTests">全部展开</button>
         </div>
       </div>
-      <div class="table-wrap" tabindex="0" role="region" aria-label="测试结果，可滚动">
-        <table class="res" id="resultTable">
-          <colgroup>
-            <col style="width:16%" /><col style="width:9%" /><col style="width:63%" /><col style="width:12%" />
-          </colgroup>
+      <div class="status-line" id="testMetaLine" role="status" aria-live="polite" aria-atomic="true">测试歌曲：等待搜索…</div>
+      <div class="table-wrap" tabindex="0" role="region" aria-label="测试结果矩阵，可滚动">
+        <table class="res test-matrix" id="resultTable">
           <thead>
-            <tr>
-              <th>音源</th><th>平台</th><th>音质（点击芯片查看详情）</th><th class="num">通过</th>
-            </tr>
+            <tr><th class="tm-source">音源</th><th class="tm-platform">平台</th><th>音质（开始测试后按音质展开）</th></tr>
           </thead>
           <tbody id="resultBody">
-            <tr><td colspan="4" class="empty">暂无结果，点击“开始测试”。</td></tr>
+            <tr><td colspan="3" class="empty">暂无结果，点击“开始测试”。</td></tr>
           </tbody>
         </table>
       </div>
@@ -190,19 +220,30 @@
   <!-- ===== 音质封禁 ===== -->
   <section class="view" id="view-switch" role="tabpanel" aria-labelledby="tab-switch">
     <header class="view-head">
-      <h1>音质封禁</h1>
-      <p>按“音源×平台×音质”统计失败；连续 3 次失败即封禁该平台上的该音质，客户端请求不再发往这个组合。</p>
+      <h1>取链顺序</h1>
+      <p>严格按音质列推进：请求哪一档，就只在该档这一列取链；列内按“音源 → 平台”，失败过的单元格排到列尾；整列都取不到，才降一档进入下一列。列与客户端音质菜单一一对应（标准 128K、极高 320K、无损 SQ、高清臻音、超清母带），已退役的沉浸环绕声 / 臻音全景声不再出现在这里。</p>
     </header>
     <div class="card">
       <div class="runtime-toolbar">
         <div>
-          <h2>音源 / 音质状态</h2>
-          <p class="sub">路由只按“音源×平台×音质”和客户端请求档位选择候选。封禁某个平台的某个音质不会影响同音源的其他平台。封禁后由后台定时探测，或在这里手动探测；拿到可播放链接才解封。</p>
+          <h2>音质列与单元格</h2>
+          <p class="sub">每一列固定一个客户端音质，按顺位从上到下取链（先音源、再平台）。失败的单元格排到本列末尾并标成橙色，下次请求先试前面的单元格；整列都取不到才降一档。“超清母带”列挂的是音源声明 master 的单元格，“高清臻音”列挂的是 flac24bit（按 24bit/96kHz 实测抬档回显）。</p>
+        </div>
+        <div class="row" style="gap:8px;align-items:center">
+          <button class="btn ghost small" id="runtimeResetAllBtn">清空列尾记录</button>
+          <button class="btn ghost small" id="refreshRuntime">刷新状态</button>
+        </div>
+      </div>
+      <div class="routing-columns" id="routingColumns"><div class="empty">加载中…</div></div>
+    </div>
+    <div class="card">
+      <div class="runtime-toolbar">
+        <div>
+          <h2>音源明细</h2>
+          <p class="sub">按音源查看成功率与列尾单元格；展开后可单独探测或清空某个单元格的记录。</p>
         </div>
         <div class="row" style="gap:8px;align-items:center">
           <button class="btn ghost small" id="runtimeExpandAllBtn">展开全部</button>
-          <button class="btn ghost small" id="runtimeResetAllBtn">重置全部封禁</button>
-          <button class="btn ghost small" id="refreshRuntime">刷新状态</button>
         </div>
       </div>
       <div class="runtime-summary" id="runtimeSummary"><span class="runtime-pill">加载中…</span></div>

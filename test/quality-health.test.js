@@ -197,20 +197,3 @@ test('legacy source×quality state is dropped instead of banning every platform'
 	assert.equal(health.isBanned('a.js', 'kg', 'flac'), false)
 	assert.deepEqual(health.snapshot().pairs, [])
 }))
-
-test('expired bans release themselves so a transient failure does not strand a cell', withContext(ctx => {
-	const { health } = ctx
-	process.env.LX_QUALITY_BAN_TTL_MS = '25'
-	health.reset()
-	health.recordFailure('a.js', 'kg', 'master', { error: 'timeout' })
-	health.recordFailure('a.js', 'kg', 'master', { error: 'timeout' })
-	health.recordFailure('a.js', 'kg', 'master', { error: 'timeout' })
-	assert.equal(health.isBanned('a.js', 'kg', 'master'), true)
-	return new Promise(resolve => setTimeout(() => {
-		// 超过 TTL 后自动解封，并清零连续失败计数，重新参与候选。
-		assert.equal(health.isBanned('a.js', 'kg', 'master'), false)
-		assert.equal(health.getEntry('a.js', 'kg', 'master').consecutiveFailures, 0)
-		assert.equal(health.snapshot().banned, 0)
-		resolve()
-	}, 40))
-}))

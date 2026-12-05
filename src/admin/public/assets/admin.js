@@ -461,20 +461,26 @@ function sourceMetaWarnings(s) {
 }
 
 function renderSourceSummary() {
-  const bannedPairs = ((state.qualityBans || {}).pairs || []).filter(item => item.banned);
-  const bannedSources = new Set(bannedPairs.map(item => item.source));
+  const banPayload = state.qualityBans || {};
+  const failedCells = new Set(
+    (banPayload.cells || []).map(item => `${item.quality}|${item.source}|${item.platform}`)
+  );
+  for (const item of (banPayload.pairs || [])) {
+    if (item.consecutiveFailures > 0) failedCells.add(`${item.quality}|${item.source}|${item.platform}`);
+  }
+  const affectedSources = new Set(Array.from(failedCells).map(key => key.split('|')[1]));
   const tested = state.sources.filter(item => item.health && item.health.total > 0).length;
   const available = state.sources.filter(item => !item.runtime || item.runtime.available !== false).length;
   $('statAvailable').textContent = `${available}/${state.sources.length}`;
   $('statTested').textContent = String(tested);
-  $('statCooling').textContent = String(bannedPairs.length);
+  $('statCooling').textContent = String(failedCells.size);
   $('statDisabled').textContent = String((state.disabled || []).length);
   $('statAvailable').parentElement.classList.toggle('is-attention', available < state.sources.length);
   $('statTested').parentElement.classList.toggle('is-attention', tested < state.sources.length);
-  $('statCooling').parentElement.classList.toggle('is-danger', bannedPairs.length > 0);
-  $('statCooling').title = bannedSources.size
-    ? `${bannedPairs.length} 个“音源×平台×音质”组合已封禁，影响 ${bannedSources.size} 个音源`
-    : '';
+  $('statCooling').parentElement.classList.toggle('is-attention', failedCells.size > 0);
+  $('statCooling').title = failedCells.size
+    ? `${failedCells.size} 个单元格失败过，已排到各自音质列的最后；下次请求先试同列其他单元格（不是封禁）`
+    : '没有单元格失败记录，所有列都按“音源 → 平台”原序取链';
 }
 
 function sourceCapabilitySummary(s) {
@@ -689,12 +695,23 @@ function openSourceDetail(name) {
     ['文件大小', fmtSize(source.size)],
     ['导入时间', fmtTime(source.mtime)],
   ];
-  const bannedPairs = ((state.qualityBans || {}).pairs || []).filter(item => item.source === source.name && item.banned);
+  const sourceCells = new Map();
+  for (const item of ((state.qualityBans || {}).cells || [])) {
+    if (item.source !== source.name) continue;
+    sourceCells.set(`${item.quality}|${item.platform}`, { quality: item.quality, platform: item.platform, failures: 0 });
+  }
+  for (const item of ((state.qualityBans || {}).pairs || [])) {
+    if (item.source !== source.name || item.consecutiveFailures <= 0) continue;
+    const key = `${item.quality}|${item.platform}`;
+    const cell = sourceCells.get(key) || { quality: item.quality, platform: item.platform, failures: 0 };
+    cell.failures = item.consecutiveFailures;
+    sourceCells.set(key, cell);
+  }
   const status = [
-    ['路由状态', bannedPairs.length ? `封禁 ${bannedPairs.length} 个平台×音质组合` : '全部平台与音质参与路由'],
+    ['取链规则', '严格按音质列推进：同列内按“音源 → 平台”取，整列不响应才降一档'],
     ['手动测试', health && health.total ? `通过 ${health.passed}/${health.total}${health.degraded ? ` · 降级 ${health.degraded}` : ''}` : '尚未测试'],
     ['运行评分', runtime && Number.isFinite(runtime.score) ? esc(runtime.score) : '—'],
-    ['封禁组合', bannedPairs.length ? bannedPairs.map(item => `${platformNameOf(item.platform)} / ${qualityLabel(item.quality)}（连续 ${item.consecutiveFailures} 次）`).join('、') : '无'],
+    ['列尾单元格', sourceCells.size ? Array.from(sourceCells.values()).map(item => `${platformNameOf(item.platform)} / ${qualityLabel(item.quality)}${item.failures ? `（连续 ${item.failures} 次）` : ''}`).join('、') : '无，全部单元格都在本列前排'],
   ];
   const description = source.description ? `<p>${esc(source.description)}</p>` : '<p>脚本未提供描述。</p>';
   const autoJob = autoJobOf(name);
@@ -1975,10 +1992,10 @@ $('srcBulkDeleteBtn').onclick = async () => {
 };
 
 $('runtimeResetAllBtn').onclick = async () => {
-  if (!confirm('清空所有“音源×平台×音质”封禁和失败记录？')) return;
+  if (!confirm('清空所有“音源×平台×音质”的列尾记录和失败计数？')) return;
   try {
     await api('/api/cells/reset', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-    toast('已清空所有平台×音质封禁');
+    toast('已清空所有列尾记录');
     await loadState();
   } catch (e) { toast(e.message, true); }
 };
@@ -2053,37 +2070,163 @@ function qualityLabel(q) {
   return (qualityMeta().label || {})[q] || q;
 }
 
+function renderRoutingColumns() {
+  const wrap = $('routingColumns');
+  if (!wrap) return;
+  const payload = state.qualityBans || {};
+  const failedAt = new Map();
+  const failureCount = new Map();
+  const keyOf = (quality, source, platform) => `${quality}|${source}|${platform || ''}`;
+  for (const item of (payload.cells || [])) {
+    if (!item || !item.quality || !item.source) continue;
+    failedAt.set(keyOf(item.quality, item.source, item.platform), item.failedAt || 1);
+  }
+  for (const item of (payload.pairs || [])) {
+    if (!(item.consecutiveFailures > 0) || !item.quality || !item.source) continue;
+    failureCount.set(keyOf(item.quality, item.source, item.platform), item.consecutiveFailures);
+  }
+  const platformOrder = (state.platforms || []).map(p => p.code);
+  const qualities = (qualityMeta().order || []).slice().reverse();
+  const nameCount = new Map();
+  for (const source of state.sources) {
+    const label = source.displayName || source.name;
+    nameCount.set(label, (nameCount.get(label) || 0) + 1);
+  }
+  const labelOf = new Map();
+  const nameSeen = new Map();
+  for (const source of state.sources) {
+    const base = source.displayName || source.name;
+    if ((nameCount.get(base) || 0) > 1) {
+      const seq = (nameSeen.get(base) || 0) + 1;
+      nameSeen.set(base, seq);
+      labelOf.set(source.name, `${base} #${seq}`);
+    }
+    else labelOf.set(source.name, base);
+  }
+  // 客户端档位 -> 实际取链档位。jymaster 列挂 master 的格子（请求会折叠成
+  // master 取链），jyeffect 列挂 flac24bit 的格子（按 24bit/96kHz 实测抬档
+  // 回显），否则这两列会长期空白，看起来像“没有音源支持”。
+  const stageOf = quality => (qualityMeta().stage || {})[quality] || quality;
+  const columns = qualities.map(quality => {
+    const stage = stageOf(quality);
+    const cells = [];
+    state.sources.forEach((source, index) => {
+      const platforms = (source.capabilities && source.capabilities.platforms) || {};
+      for (const code of Object.keys(platforms)) {
+        const declared = (platforms[code] || {}).qualitys;
+        if (!Array.isArray(declared) || !declared.includes(stage)) continue;
+        cells.push({ source: source.name, label: labelOf.get(source.name) || source.name, platform: code, index, key: keyOf(stage, source.name, code) });
+      }
+    });
+    for (const key of failedAt.keys()) {
+      const parts = key.split('|');
+      if (parts[0] !== stage) continue;
+      if (cells.some(cell => cell.key === key)) continue;
+      cells.push({ source: parts[1], label: parts[1], platform: parts[2], index: 999, key });
+    }
+    cells.sort((a, b) => {
+      const fa = failedAt.has(a.key) ? 1 : 0;
+      const fb = failedAt.has(b.key) ? 1 : 0;
+      if (fa !== fb) return fa - fb;
+      const ia = a.index - b.index;
+      if (ia) return ia;
+      const pa = platformOrder.indexOf(a.platform);
+      const pb = platformOrder.indexOf(b.platform);
+      return (pa < 0 ? 999 : pa) - (pb < 0 ? 999 : pb) || String(a.platform).localeCompare(String(b.platform));
+    });
+    return { quality, cells };
+  }).filter(column => column.cells.length);
+  if (!columns.length) {
+    wrap.innerHTML = '<div class="empty">还没有音源能力数据，先在“音源管理”读取能力。</div>';
+    return;
+  }
+  const qualityLabelCount = new Map();
+  for (const column of columns) {
+    const label = qualityLabel(column.quality);
+    qualityLabelCount.set(label, (qualityLabelCount.get(label) || 0) + 1);
+  }
+  const shortSource = label => {
+    const seq = /^(.*) (#\d+)$/.exec(label);
+    const base = seq ? seq[1] : label;
+    let short = base
+      .replace(/[（(][^）)]*[）)]/g, '')
+      .replace(/\[[^\]]*\]/g, '')
+      .replace(/(聚合音源|音源|赞助版|公益版|永久|客户端)/g, '')
+      .trim();
+    if (!short) short = base;
+    if (short.length > 8) short = `${short.slice(0, 7)}…`;
+    return seq ? `${short}${seq[2]}` : short;
+  };
+  const rowCount = columns.reduce((max, column) => Math.max(max, column.cells.length), 0);
+  const head = columns.map(column => {
+    const heading = qualityLabel(column.quality);
+    const code = (qualityLabelCount.get(heading) || 0) > 1 ? `<em>${esc(column.quality)}</em>` : '';
+    const stage = stageOf(column.quality);
+    const stageNote = stage !== column.quality ? ` · 取链 ${esc(stage)}` : '';
+    return `<th><span class="rt-qhead">${esc(heading)}${code}<small>${column.cells.length} 个${stageNote}</small></span></th>`;
+  }).join('');
+  const rows = [];
+  for (let r = 0; r < rowCount; r++) {
+    const tds = columns.map(column => {
+      const cell = column.cells[r];
+      if (!cell) return '<td class="rt-empty"></td>';
+      const failed = failedAt.has(cell.key);
+      const count = failureCount.get(cell.key) || 0;
+      const tail = failed ? `已排到列尾${count ? `（连续失败 ${count} 次）` : ''}` : '本列前排';
+      const sourceNote = cell.label === cell.source ? '' : `（${cell.source}）`;
+      const title = `${cell.label}${sourceNote} · ${platformNameOf(cell.platform)} · ${qualityLabel(column.quality)} · 第 ${r + 1} 顺位；${tail}`;
+      return `<td><span class="rt-chip${failed ? ' tail' : ''}" title="${esc(title)}">${esc(shortSource(cell.label))}<b>${esc(platformShortNameOf(cell.platform))}</b></span></td>`;
+    }).join('');
+    rows.push(`<tr><th class="rt-rownum">${r + 1}</th>${tds}</tr>`);
+  }
+  wrap.innerHTML = `<div class="routing-table-wrap"><table class="routing-table"><thead><tr><th class="rt-rownum">顺位</th>${head}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
+}
+
 function renderSwitch() {
+  renderRoutingColumns();
   const wrap = $('switchList');
   if (!wrap) return;
   const runtime = state.runtime || {};
   const banPayload = state.qualityBans || {};
   const pairs = (banPayload.pairs || []).filter(item => item && item.source && item.quality);
-  const banned = pairs.filter(item => item.banned);
   const limit = Number(banPayload.failureLimit) || 3;
   const list = state.sources.slice();
-  const bannedBySource = new Map();
-  for (const item of pairs) {
-    const bucket = bannedBySource.get(item.source) || [];
-    bucket.push(item);
-    bannedBySource.set(item.source, bucket);
+  // 列尾单元格：内存里的失败顺序（cells）+ 持久化的连续失败计数（pairs）。
+  const tailCells = new Map();
+  const tailKey = item => `${item.quality}|${item.source}|${item.platform || ''}`;
+  for (const item of (banPayload.cells || [])) {
+    tailCells.set(tailKey(item), { quality: item.quality, source: item.source, platform: item.platform, failedAt: item.failedAt, failures: 0 });
   }
-  const affected = list.filter(s => (bannedBySource.get(s.name) || []).some(item => item.banned)).length;
+  for (const item of pairs) {
+    if (!(item.consecutiveFailures > 0)) continue;
+    const key = tailKey(item);
+    const cell = tailCells.get(key) || { quality: item.quality, source: item.source, platform: item.platform, failedAt: item.lastFailureAt || 0, failures: 0 };
+    cell.failures = item.consecutiveFailures;
+    if (!cell.failedAt) cell.failedAt = item.lastFailureAt || 0;
+    tailCells.set(key, cell);
+  }
+  const cellsBySource = new Map();
+  for (const cell of tailCells.values()) {
+    const bucket = cellsBySource.get(cell.source) || [];
+    bucket.push(cell);
+    cellsBySource.set(cell.source, bucket);
+  }
+  const affected = list.filter(s => (cellsBySource.get(s.name) || []).length).length;
   const expandAll = list.length > 0 && list.every(s => expandedRuntimeSources.has(s.name));
   const expandBtn = $('runtimeExpandAllBtn');
   if (expandBtn) expandBtn.textContent = expandAll ? '收起全部' : '展开全部';
 
   $('runtimeStats').innerHTML = [
     { label: '参与路由', value: list.length, cls: '' },
-    { label: '封禁组合', value: banned.length, cls: banned.length ? 'is-danger' : '' },
-    { label: '受影响音源', value: affected, cls: affected ? 'is-attention' : '' },
+    { label: '列尾单元格', value: tailCells.size, cls: tailCells.size ? 'is-attention' : '' },
+    { label: '涉及音源', value: affected, cls: affected ? 'is-attention' : '' },
     { label: '直链缓存', value: fmtDuration((state.runtimeConfig || {}).urlCacheTtlMs || 300000), cls: '' },
   ].map(item => `<div class="stat ${item.cls}"><span>${item.label}</span><b>${item.value}</b></div>`).join('');
 
   const filters = [
     { key: 'all', label: '全部音源', count: list.length },
-    { key: 'banned', label: '有封禁', count: list.filter(s => (bannedBySource.get(s.name) || []).some(item => item.banned)).length },
-    { key: 'healthy', label: '无封禁', count: list.filter(s => !(bannedBySource.get(s.name) || []).some(item => item.banned)).length },
+    { key: 'banned', label: '有列尾', count: list.filter(s => (cellsBySource.get(s.name) || []).length).length },
+    { key: 'healthy', label: '无列尾', count: list.filter(s => !(cellsBySource.get(s.name) || []).length).length },
   ];
   $('runtimeSummary').innerHTML = filters.map(item =>
     `<button type="button" class="runtime-pill filter${runtimeFilter === item.key ? ' active' : ''}" data-rfilter="${item.key}" aria-pressed="${runtimeFilter === item.key ? 'true' : 'false'}">${item.label} <b>${item.count}</b></button>`
@@ -2095,9 +2238,9 @@ function renderSwitch() {
   }
 
   const visible = list.filter(s => {
-    const sourcePairs = bannedBySource.get(s.name) || [];
-    if (runtimeFilter === 'banned') return sourcePairs.some(item => item.banned);
-    if (runtimeFilter === 'healthy') return !sourcePairs.some(item => item.banned);
+    const cells = cellsBySource.get(s.name) || [];
+    if (runtimeFilter === 'banned') return cells.length > 0;
+    if (runtimeFilter === 'healthy') return cells.length === 0;
     return true;
   });
   if (!visible.length) {
@@ -2110,11 +2253,10 @@ function renderSwitch() {
       const rate = total ? Math.round((r.successes || 0) / total * 100) : null;
       const score = Math.round((r.score || 0) * 100);
       const last = r.lastSuccessAt || r.lastFailureAt;
-      const sourcePairs = bannedBySource.get(s.name) || [];
-      const bannedCount = sourcePairs.filter(item => item.banned).length;
+      const sourceCells = cellsBySource.get(s.name) || [];
       const expanded = expandedRuntimeSources.has(s.name);
       const groups = new Map();
-      for (const item of sourcePairs) {
+      for (const item of sourceCells) {
         const platform = item.platform || '';
         const bucket = groups.get(platform) || [];
         bucket.push(item);
@@ -2132,45 +2274,44 @@ function renderSwitch() {
       });
 
       const platformBadges = groupedPairs.map(([platform, items]) => {
-        const badgeBans = items.filter(item => item.banned).length;
         const hint = items.map(item => qualityLabel(item.quality)
-          + (item.banned ? ' 已封禁' : ` 连续失败 ${item.consecutiveFailures}/${limit}`)).join('；');
-        return `<span class="rt-platform-badge ${badgeBans ? 'bad' : 'warn'}" title="${esc(platformNameOf(platform) + '：' + hint)}">${esc(platformShortNameOf(platform))}<b>${badgeBans || items.length}</b></span>`;
+          + (item.failures ? ` 连续失败 ${item.failures}/${limit}，已排到列尾` : ' 已排到列尾')).join('；');
+        return `<span class="rt-platform-badge warn" title="${esc(platformNameOf(platform) + '：' + hint)}">${esc(platformShortNameOf(platform))}<b>${items.length}</b></span>`;
       }).join('');
 
-      const health = sourcePairs.length
+      const health = sourceCells.length
         ? `<div class="rt-ban-summary">
             <div class="rt-ban-line">
-              <span class="rt-ban-number ${bannedCount ? 'bad' : ''}"><b>${bannedCount}</b> 个封禁</span>
-              <span class="rt-note">${sourcePairs.length} 条失败记录</span>
+              <span class="rt-ban-number"><b>${sourceCells.length}</b> 个列尾单元格</span>
+              <span class="rt-note">${sourceCells.length} 条失败记录</span>
               <button type="button" class="rt-detail-toggle" data-rtoggle="${esc(s.name)}" aria-expanded="${expanded}">${expanded ? '收起' : '详情'}<i>${expanded ? '▴' : '▾'}</i></button>
             </div>
             <div class="rt-platform-badges">${platformBadges}</div>
           </div>`
-        : '<span class="rt-ok">全部平台与音质参与路由</span>';
+        : '<span class="rt-ok">全部单元格在本列前排</span>';
 
       const detailRows = groupedPairs.map(([platform, items]) => `
         <div class="rt-platform-row">
           <span class="ban-platform">${esc(platformNameOf(platform))}</span>
           <div class="ban-chips">${items.map(item => `
-            <button type="button" class="ban-pair ${item.banned ? 'bad' : 'warn'}" data-rprobe-pair data-source="${esc(s.name)}" data-platform="${esc(platform)}" data-quality="${esc(item.quality)}" title="${esc(`点击探测：${platformNameOf(platform)} / ${qualityLabel(item.quality)}`)}">
+            <button type="button" class="ban-pair warn" data-rprobe-pair data-source="${esc(s.name)}" data-platform="${esc(platform)}" data-quality="${esc(item.quality)}" title="${esc(`点击探测：${platformNameOf(platform)} / ${qualityLabel(item.quality)}`)}">
               <span class="bp-quality">${esc(qualityLabel(item.quality))}</span>
-              <small>${item.banned ? '已封禁' : `连续 ${item.consecutiveFailures}/${limit}`}</small>
+              <small>${item.failures ? `连续 ${item.failures}/${limit}，已排到列尾` : '已排到列尾'}</small>
             </button>`).join('')}</div>
-          <button type="button" class="btn ghost small rt-platform-reset" data-rreset-platform data-source="${esc(s.name)}" data-platform="${esc(platform)}">重置平台</button>
+          <button type="button" class="btn ghost small rt-platform-reset" data-rreset-platform data-source="${esc(s.name)}" data-platform="${esc(platform)}">清空平台记录</button>
         </div>`).join('');
-      const detail = sourcePairs.length ? `
+      const detail = sourceCells.length ? `
         <div class="rt-detail" ${expanded ? '' : 'hidden'}>
           <div class="rt-platforms">${detailRows}</div>
-          <p class="rt-detail-hint">点击音质标签探测该组合；探测成功只解封对应的“平台×音质”。</p>
+          <p class="rt-detail-hint">点击音质标签探测该单元格是否可用；探测只验证当前状态，不改变列尾顺序。要让整列恢复原序，点“清空记录”。</p>
         </div>` : '';
 
-      const actions = sourcePairs.length
-        ? `<button type="button" class="btn ghost small" data-rprobe-source="${esc(s.name)}" title="逐个探测该音源当前失败的平台×音质组合">探测失败组合</button>
-           <button type="button" class="btn ghost small" data-ract="reset" data-name="${esc(s.name)}" title="清空该音源所有平台的音质失败记录">重置全部</button>`
+      const actions = sourceCells.length
+        ? `<button type="button" class="btn ghost small" data-rprobe-source="${esc(s.name)}" title="逐个探测该音源当前排在列尾的单元格">探测列尾单元格</button>
+           <button type="button" class="btn ghost small" data-ract="reset" data-name="${esc(s.name)}" title="清空该音源所有列尾记录">清空记录</button>`
         : '';
       return `
-        <div class="runtime-item${bannedCount ? ' has-ban' : ''}${expanded ? ' expanded' : ''}">
+        <div class="runtime-item${sourceCells.length ? ' has-ban' : ''}${expanded ? ' expanded' : ''}">
           <div class="runtime-name rt-source">
             <span class="nm" title="${esc(s.name)}">${esc(s.displayName || s.name)}</span>
             ${runtimeBadge(r)}
@@ -2186,18 +2327,18 @@ function renderSwitch() {
           </div>
           <div class="rt-cell rt-latency" data-label="耗时"><b>${r.avgLatencyMs ? fmtDuration(r.avgLatencyMs) : '—'}</b></div>
           <div class="rt-cell rt-last" data-label="最近活动"><b>${last ? fmtTime(last) : '—'}</b></div>
-          <div class="rt-cell rt-health" data-label="封禁概览">${health}</div>
+          <div class="rt-cell rt-health" data-label="列尾概览">${health}</div>
           <div class="rt-actions">${actions}</div>
           ${detail}
         </div>`;
     }).join('');
     wrap.innerHTML = `<div class="runtime-head">
-      <span>音源</span><span>评分</span><span>成功率</span><span>耗时</span><span>最近活动</span><span>封禁概览</span><span>操作</span>
+      <span>音源</span><span>评分</span><span>成功率</span><span>耗时</span><span>最近活动</span><span>列尾概览</span><span>操作</span>
     </div>` + rows;
   }
 
   const probe = state.qualityProbe || {};
-  $('switchHint').innerHTML = `路由按客户端请求的档位逐级尝试，只按“音源×平台×音质”封禁：同一个音源在同一个平台的同一个音质连续 ${limit} 次失败后跳过，任意一次该平台该音质成功立即清零；不会因为一个平台失败而封掉同音源的其他平台。后台探测${probe.enabled === false ? '已关闭' : `每 ${fmtDuration(probe.intervalMs || 300000)} 跑 ${probe.batch || 3} 个组合`}，手动“探测”只验证对应平台/音质。直链缓存 <b>${fmtDuration((state.runtimeConfig || {}).urlCacheTtlMs || 300000)}</b>。`;
+  $('switchHint').innerHTML = `取链严格按音质列推进：客户端请求哪一档，就只在该档这一列里按“音源 → 平台”顺序尝试；某个单元格这次失败，只把它排到本列最后，下次请求先试同列其他单元格，不做任何跨请求封禁。整列都取不到，才进入下一档。后台探测${probe.enabled === false ? '已关闭' : `每 ${fmtDuration(probe.intervalMs || 300000)} 跑 ${probe.batch || 3} 个单元格`}。直链缓存 <b>${fmtDuration((state.runtimeConfig || {}).urlCacheTtlMs || 300000)}</b>。`;
 }
 
 // ---- 客户端请求日志 ----
@@ -2898,7 +3039,16 @@ function openLogDetail(item) {
       steps.forEach((step, stepIndex) => {
         const probe = step.probe || {};
         const size = probe.size ? fmtSize(probe.size) : '';
-        const http = [probe.status ? 'HTTP ' + probe.status : '', size, probe.type || ''].filter(Boolean).join(' · ');
+        // 有的源把真 FLAC 的响应头写成 audio/mpeg。日志里不能直接把这个
+        // MIME 当成文件格式显示，否则会看成“MP3 却 .flac 后缀”。优先按
+        // 链接/嗅探结果显示实际容器，MIME 只作为附注。
+        const looksFlac = /\.flac(?:[?#]|$)/i.test(String(step.url || ''))
+          || /^flac$/i.test(String(probe.container || ''))
+          || /^flac$/i.test(String(probe.format || ''));
+        const mime = String(probe.type || '');
+        const format = looksFlac ? 'FLAC' : (probe.format || probe.container || '');
+        const mimeNote = looksFlac && /audio\/mpeg/i.test(mime) ? `（响应头 ${mime}）` : '';
+        const http = [probe.status ? 'HTTP ' + probe.status : '', size, format ? format + mimeNote : mime].filter(Boolean).join(' · ');
         const detail = step.ok ? (step.url || '') : (step.error || '');
         html += `<tr><td>${stepIndex + 1}</td><td>${esc(step.source || '')}</td><td>${esc((step.platform || '') + ' / ' + (step.quality || ''))}</td><td class="${step.ok ? 'ok' : 'bad'}">${step.ok ? '成功' : '失败'}</td><td>${step.ms != null ? fmtMs(step.ms) : '—'}</td><td>${esc(http || '—')}</td><td>${esc(detail || '—')}</td></tr>`;
       });
@@ -3332,7 +3482,26 @@ progressObserver.observe($('progressBar'), { attributes: true, attributeFilter: 
 progressObserver.observe($('startTest'), { attributes: true, attributeFilter: ['disabled'] });
 syncTestProgress();
 const groups = new Map();
+const testSearches = new Map();
+const renderTestMeta = () => {
+  const el = $('testMetaLine');
+  if (!el) return;
+  const rows = [];
+  testSearches.forEach((entry, platform) => {
+    if (!entry) return;
+    const platformName = entry.platformName || platform;
+    if (entry.found && entry.item) {
+      const name = entry.item.name || '';
+      const singer = entry.item.singer || '';
+      rows.push(`${platformName} ${name}${singer ? ' / ' + singer : ''}`.trim());
+    }
+    else rows.push(`${platformName} 无结果`);
+  });
+  el.textContent = rows.length ? `测试歌曲：${rows.join(' · ')}` : '测试歌曲：等待搜索…';
+};
 let groupCount = 0;
+let testColumns = [];
+let testSourceCount = 0;
 let testResultsLoaded = false;
 let testResultsRestoring = false;
 let testLoadSeq = 0;
@@ -3363,6 +3532,11 @@ async function loadTestResults() {
 function restoreTestResults(data) {
   const plan = data.plan || {};
   const results = data.results || [];
+  testSearches.clear();
+  (data.searches || []).forEach(item => {
+    if (item && item.platform) testSearches.set(item.platform, item);
+  });
+  renderTestMeta();
   const sources = Array.isArray(plan.sources) && plan.sources.length
     ? plan.sources
     : [...new Set(results.map(item => item.source).filter(Boolean))];
@@ -3370,7 +3544,7 @@ function restoreTestResults(data) {
     ? plan.platforms
     : [...new Set(results.map(item => item.platform).filter(Boolean))];
   if (!sources.length || !platforms.length) return;
-  prepareGrid(sources, platforms);
+  prepareGrid(sources, platforms, plan.quality || 'all');
   results.forEach(item => addResult(item));
   const done = data.done;
   if (done) {
@@ -3399,13 +3573,18 @@ function restoreTestResults(data) {
 function clearResults() {
   stopActiveTest();
   groups.clear();
-  sourceGroups.clear();
+  testSearches.clear();
+  renderTestMeta();
   groupCount = 0;
+  testColumns = [];
+  testSourceCount = 0;
   latestTestResults.clear();
-  $('resultBody').innerHTML = '<tr><td colspan="4" class="empty">暂无结果，点击“开始测试”。</td></tr>';
+  const table = $('resultTable');
+  if (table) table.querySelector('thead').innerHTML = '<tr><th class="tm-source">音源</th><th class="tm-platform">平台</th><th>音质（开始测试后按音质展开）</th></tr>';
+  $('resultBody').innerHTML = '<tr><td colspan="3" class="empty">暂无结果，点击“开始测试”。</td></tr>';
   $('progressBar').style.width = '0%';
   $('statusLine').textContent = '就绪。';
-  updateTestToggles();
+  updateTestCounts();
 }
 
 async function clearTestResults() {
@@ -3478,8 +3657,7 @@ function openModal(r) {
 function closeModal() {
   modalMask.hidden = true;
   modalResult = null;
-  groups.forEach(g => { g.openIdx = -1; });
-  document.querySelectorAll('.qchip.open').forEach(el => el.classList.remove('open'));
+  document.querySelectorAll('.tm-cell.open').forEach(el => el.classList.remove('open'));
 }
 
 $('mClose').onclick = closeModal;
@@ -3507,30 +3685,56 @@ $('mCopy').onclick = async () => {
   }
 };
 
-function updatePass(g) {
-  const tested = g.results.filter(item => !item.skipped);
-  const skipped = g.results.filter(item => item.skipped).length;
-  const total = tested.length;
-  if (!total && skipped) {
-    g.passCell.innerHTML = `<span class="pass none">跳过<span class="of">${skipped ? ' ' + skipped : ''}</span></span>`;
-    refreshSourceHead(g.source);
-    return;
-  }
-  const passed = tested.filter(item => item.ok).length;
-  const degraded = tested.filter(item => item.degraded).length;
-  const usable = passed + degraded;
-  const cls = passed === total ? 'all' : (usable ? 'partial' : 'none');
-  g.passCell.innerHTML = `<span class="pass ${cls}">${usable}<span class="of">/${total}</span>${degraded ? `<span class="degraded">降 ${degraded}</span>` : ''}</span>`;
-  refreshSourceHead(g.source);
+function matrixQualityLabel(q) {
+  return (qualityMeta().label || {})[q] || q;
 }
 
-function openDetail(g, idx) {
-  if (g.openIdx === idx) { closeModal(); return; }
-  document.querySelectorAll('.qchip.open').forEach(el => el.classList.remove('open'));
-  g.openIdx = idx;
-  const target = g.chips.find(chip => Number(chip.dataset.idx) === idx);
-  if (target) target.classList.add('open');
-  openModal(g.results[idx]);
+function matrixQualityList(quality) {
+  if (quality && quality !== 'all') return [quality];
+  return (state.qualities || []).slice();
+}
+
+function testStatusOf(r) {
+  if (!r) return null;
+  if (r.skipped) return { cls: 'skip', text: '跳过', sub: testFailureLabel(r) || '' };
+  if (r.degraded) return { cls: 'warn', text: '降级', sub: r.actualQuality ? matrixQualityLabel(r.actualQuality) : (r.kbps ? r.kbps + 'k' : '') };
+  if (r.ok) return { cls: 'ok', text: '通过', sub: r.kbps ? r.kbps + 'k' : '' };
+  return { cls: 'bad', text: testFailureLabel(r) || '失败', sub: r.kbps ? r.kbps + 'k' : '' };
+}
+
+function renderTestCell(cell, r) {
+  const st = testStatusOf(r);
+  cell.td.className = 'tm-cell' + (st ? ' ' + st.cls : '');
+  if (!st) { cell.td.innerHTML = ''; cell.td.removeAttribute('title'); return; }
+  cell.td.innerHTML = `<span class="tm-pill ${st.cls}">${esc(st.text)}</span>${st.sub ? `<small>${esc(st.sub)}</small>` : ''}`;
+  cell.td.title = [
+    matrixQualityLabel(r.quality),
+    r.actualQuality ? `实际 ${matrixQualityLabel(r.actualQuality)}` : '',
+    testFailureLabel(r),
+    r.format,
+    r.kbps ? r.kbps + ' kbps' : '',
+    r.error,
+    r.hint,
+  ].filter(Boolean).join(' · ');
+}
+
+function rebuildTestHead() {
+  const table = $('resultTable');
+  if (!table) return;
+  const head = testColumns.map(q => `<th class="tm-q" title="${esc(q)}">${esc(matrixQualityLabel(q))}</th>`).join('');
+  table.querySelector('thead').innerHTML = `<tr><th class="tm-source">音源</th><th class="tm-platform">平台</th>${head}</tr>`;
+}
+
+function openTestCell(td) {
+  const tr = td.closest('tr');
+  if (!tr) return;
+  const key = (tr.dataset.source || '') + '\u0000' + (tr.dataset.platform || '');
+  const g = groups.get(key);
+  const cell = g && g.cells.get(td.dataset.quality);
+  if (!cell || !cell.result) return;
+  document.querySelectorAll('.tm-cell.open').forEach(el => el.classList.remove('open'));
+  td.classList.add('open');
+  openModal(cell.result);
 }
 
 function platformNameOf(code) {
@@ -3543,217 +3747,93 @@ function platformShortNameOf(code) {
   return name.replace(/音乐$/, '') || name;
 }
 
-// ---- 按音源折叠：一个音源只占一行摘要，默认收起明细 ----
-const sourceGroups = new Map();
-
-function sourceGroupOf(source) {
-  let sg = sourceGroups.get(source);
-  if (!sg) {
-    sg = { source, head: null, total: null, platsWrap: null, plats: new Map(), rows: [], lastRow: null, open: false };
-    sourceGroups.set(source, sg);
-  }
-  return sg;
-}
-
-function createSourceHead(source) {
-  const sg = sourceGroupOf(source);
-  if (sg.head) return sg;
-  const tr = document.createElement('tr');
-  tr.className = 'src-head';
-  tr.dataset.source = source || '';
-  tr.tabIndex = 0;
-  tr.setAttribute('role', 'button');
-  tr.setAttribute('aria-expanded', 'false');
-  tr.setAttribute('aria-label', `展开 ${source || '音源'} 测试明细`);
-  tr.innerHTML = '<td colspan="4" class="src-head-cell"><div class="src-head-inner">'
-    + '<span class="src-toggle" aria-hidden="true">▸</span>'
-    + `<span class="src-head-name">${esc(source || '')}</span>`
-    + '<span class="src-head-total">—</span>'
-    + '<span class="src-head-plats"></span>'
-    + '</div></td>';
-  $('resultBody').appendChild(tr);
-  sg.head = tr;
-  sg.total = tr.querySelector('.src-head-total');
-  sg.platsWrap = tr.querySelector('.src-head-plats');
-  tr.addEventListener('click', () => setSourceOpen(sg, !sg.open));
-  tr.addEventListener('keydown', event => {
-    if (event.key !== 'Enter' && event.key !== ' ') return;
-    event.preventDefault();
-    setSourceOpen(sg, !sg.open);
-  });
-  return sg;
-}
-
-function setSourceOpen(sg, open) {
-  sg.open = Boolean(open);
-  sg.rows.forEach(row => { row.hidden = !sg.open; });
-  if (sg.head) {
-    sg.head.classList.toggle('open', sg.open);
-    sg.head.setAttribute('aria-expanded', sg.open ? 'true' : 'false');
-    sg.head.setAttribute('aria-label', `${sg.open ? '收起' : '展开'} ${sg.source || '音源'} 测试明细`);
-    const toggle = sg.head.querySelector('.src-toggle');
-    if (toggle) toggle.classList.toggle('open', sg.open);
-  }
-  updateTestToggles();
-}
-
-// One summary line per source: usable / tested plus a badge per platform.
-function refreshSourceHead(source) {
-  const sg = sourceGroups.get(source);
-  if (!sg || !sg.head) return;
-  let usable = 0;
-  let tested = 0;
-  let degradedTotal = 0;
-  let skippedTotal = 0;
-  sg.plats.forEach(entry => {
-    const group = entry.g;
-    const done = group.results.filter(item => !item.skipped);
-    const skipped = group.results.length - done.length;
-    const passed = done.filter(item => item.ok).length;
-    const degraded = done.filter(item => item.degraded).length;
-    usable += passed + degraded;
-    tested += done.length;
-    degradedTotal += degraded;
-    skippedTotal += skipped;
-    let cls = '';
-    if (done.length) cls = passed === done.length ? 'ok' : ((passed + degraded) ? 'partial' : 'none');
-    entry.pill.className = 'src-plat' + (cls ? ' ' + cls : '');
-    entry.pill.textContent = entry.name + ' '
-      + (done.length ? `${passed + degraded}/${done.length}` : (skipped ? '跳过' : '—'))
-      + (degraded ? ` 降${degraded}` : '');
-  });
-  sg.total.textContent = `可用 ${usable} / ${tested}`
-    + (degradedTotal ? ` · 降级 ${degradedTotal}` : '')
-    + (skippedTotal ? ` · 跳过 ${skippedTotal}` : '');
-}
-
-function updateTestToggles() {
-  const values = [...sourceGroups.values()];
-  const btn = $('toggleAllTests');
-  const count = $('testResultCount');
-  const table = $('resultTable');
-  const anyOpen = values.some(sg => sg.open);
-  if (table) table.classList.toggle('has-open', anyOpen);
-  if (!values.length) {
-    if (btn) { btn.textContent = '全部展开'; btn.disabled = true; }
-    if (count) count.textContent = '';
-    return;
-  }
-  if (btn) {
-    btn.disabled = false;
-    btn.textContent = values.some(sg => !sg.open) ? '全部展开' : '全部收起';
-  }
-  if (count) count.textContent = `${values.length} 个音源 · ${groupCount} 组平台 · 点音源行展开明细`;
-}
-
-const toggleAllTestsBtn = $('toggleAllTests');
-if (toggleAllTestsBtn) {
-  toggleAllTestsBtn.disabled = true;
-  toggleAllTestsBtn.onclick = () => {
-    const values = [...sourceGroups.values()];
-    if (!values.length) return;
-    const expand = values.some(sg => !sg.open);
-    values.forEach(sg => setSourceOpen(sg, expand));
-  };
-}
-
-function createGroup(source, platform, platformName) {
-  if (groupCount === 0 && !sourceGroups.size) $('resultBody').innerHTML = '';
-  const sg = createSourceHead(source);
+// ---- 音源 × 平台 × 音质 矩阵表 ----
+function ensureTestRow(source, platform, platformName) {
   const key = (source || '') + '\u0000' + (platform || '');
+  let g = groups.get(key);
+  if (g) return g;
+  const tbody = $('resultBody');
+  if (tbody.querySelector('td.empty')) tbody.innerHTML = '';
   const tr = document.createElement('tr');
-  tr.className = 'detail-row';
   tr.dataset.source = source || '';
   tr.dataset.platform = platform || '';
-  tr.innerHTML = `<td class="mono src-cell" data-label="音源" title="${esc(source || '')}">${esc(source || '')}</td>`
-    + `<td class="platform-cell" data-label="平台">${esc(platformName)}</td>`
-    + `<td class="quality-cell" data-label="音质"><div class="qchips"></div></td>`
-    + `<td class="num pass-cell" data-label="通过"></td>`;
-  if (sg.lastRow) sg.lastRow.parentNode.insertBefore(tr, sg.lastRow.nextSibling);
-  else sg.head.parentNode.insertBefore(tr, sg.head.nextSibling);
-  sg.lastRow = tr;
-  sg.rows.push(tr);
-  tr.hidden = !sg.open;
-  const pill = document.createElement('span');
-  pill.className = 'src-plat';
-  pill.textContent = platformName;
-  sg.platsWrap.appendChild(pill);
-  const g = { tr, chipsWrap: tr.querySelector('.qchips'), passCell: tr.querySelector('.pass-cell'), results: [], chips: [], openIdx: -1, source, platform };
-  sg.plats.set(platform || '', { g, pill, name: platformName });
-  g.chipsWrap.addEventListener('click', e => {
-    const btn = e.target.closest('.qchip');
-    if (!btn) return;
-    const idx = Number(btn.dataset.idx);
-    if (Number.isNaN(idx)) return;
-    openDetail(g, idx);
+  tr.innerHTML = `<td class="tm-source" title="${esc(source || '')}">${esc(source || '')}</td>`
+    + `<td class="tm-platform">${esc(platformName || platformNameOf(platform))}</td>`;
+  tbody.appendChild(tr);
+  g = { source, platform, row: tr, cells: new Map(), results: [] };
+  testColumns.forEach(q => {
+    const td = document.createElement('td');
+    td.className = 'tm-cell';
+    td.dataset.quality = q;
+    tr.appendChild(td);
+    g.cells.set(q, { td, result: null });
   });
   groups.set(key, g);
   groupCount += 1;
   return g;
 }
 
-// Create one stable row per source × platform before any result arrives, so
-// concurrency only changes when a value is filled, never where it is displayed.
-function prepareGrid(sources, platforms) {
+// 一个音源占多行（每个平台一行），左侧音源单元格用 rowspan 合并，和 Excel 一样紧凑。
+function prepareGrid(sources, platforms, quality) {
   groups.clear();
-  sourceGroups.clear();
   groupCount = 0;
-  $('resultBody').innerHTML = '';
+  testSourceCount = sources.length;
+  testColumns = matrixQualityList(quality);
+  rebuildTestHead();
+  const tbody = $('resultBody');
+  tbody.innerHTML = '';
   sources.forEach(source => {
-    createSourceHead(source);
-    platforms.forEach(code => createGroup(source, code, platformNameOf(code)));
+    platforms.forEach((code, index) => {
+      const tr = document.createElement('tr');
+      tr.dataset.source = source || '';
+      tr.dataset.platform = code || '';
+      const sourceCell = index === 0
+        ? `<td class="tm-source" rowspan="${platforms.length}" title="${esc(source || '')}">${esc(source || '')}</td>`
+        : '';
+      const cells = testColumns.map(q => `<td class="tm-cell" data-quality="${esc(q)}"></td>`).join('');
+      tr.innerHTML = `${sourceCell}<td class="tm-platform">${esc(platformNameOf(code))}</td>${cells}`;
+      tbody.appendChild(tr);
+      const g = { source, platform: code, row: tr, cells: new Map(), results: [] };
+      testColumns.forEach(q => {
+        g.cells.set(q, { td: tr.querySelector(`td[data-quality="${q}"]`), result: null });
+      });
+      groups.set((source || '') + '\u0000' + (code || ''), g);
+      groupCount += 1;
+    });
   });
   if (!groupCount) {
-    sourceGroups.clear();
-    $('resultBody').innerHTML = '<tr><td colspan="4" class="empty">没有可测试的音源或平台。</td></tr>';
+    tbody.innerHTML = `<tr><td colspan="${testColumns.length + 2}" class="empty">没有可测试的音源或平台。</td></tr>`;
   }
-  updateTestToggles();
+  updateTestCounts();
 }
 
 function addResult(r) {
   const key = (r.source || '') + '\u0000' + (r.platform || '');
   let g = groups.get(key);
-  if (!g) g = createGroup(r.source, r.platform, r.platformName || platformNameOf(r.platform));
-
-  const idx = g.results.push(r) - 1;
+  if (!g) g = ensureTestRow(r.source, r.platform, r.platformName || platformNameOf(r.platform));
   rememberTestResult(r);
-  const chip = document.createElement('button');
-  chip.type = 'button';
-  const skipped = Boolean(r.skipped);
-  const failed = !skipped && !r.degraded && !r.ok;
-  const reason = testFailureLabel(r);
-  chip.className = 'qchip ' + (skipped ? 'warn' : (r.degraded ? 'warn' : (r.ok ? 'ok' : 'bad')));
-  chip.dataset.idx = String(idx);
-  chip.dataset.quality = r.quality || '';
-  const shortLabel = q => (qualityMeta().label || {})[q] || q;
-  const skipLabel = reason || (/搜索/.test(r.error || '') ? '无匹配' : '跳过');
-  const baseLabel = r.quality
-    ? shortLabel(r.quality)
-    : (failed && reason ? reason : (/搜索/.test(r.error || '') ? '无结果' : '加载失败'));
-  const qualityLabel = skipped
-    ? (r.quality ? shortLabel(r.quality) + ' · ' : '') + skipLabel
-    : baseLabel + (failed && reason && r.quality ? ' · ' + reason : '');
-  // The small chips stay compact: quality + a short failure category. Measured
-  // bitrate and the full hint remain available in the tooltip and detail panel.
-  chip.textContent = qualityLabel + (r.degraded ? ' ↓' : '');
-  chip.title = [
-    reason,
-    r.format,
-    r.kbps ? `${r.kbps} kbps` : '',
-    r.actualQuality ? `实际 ${shortLabel(r.actualQuality)}` : '',
-    r.error,
-    r.hint,
-  ].filter(Boolean).join(' · ');
-  g.chips.push(chip);
+  g.results.push(r);
+  const cell = g.cells.get(r.quality);
+  if (cell) {
+    cell.result = r;
+    renderTestCell(cell, r);
+  }
+  updateTestCounts();
+}
 
-  g.chips.sort((a, b) => {
-    const qa = a.dataset.quality || '';
-    const qb = b.dataset.quality || '';
-    return qualityRank(qa) - qualityRank(qb) || qa.localeCompare(qb);
+function updateTestCounts() {
+  const count = $('testResultCount');
+  if (!count) return;
+  if (!groupCount) { count.textContent = ''; return; }
+  count.textContent = `${testSourceCount} 个音源 · ${groupCount} 行（音源×平台） · ${testColumns.length} 个音质 · 点击单元格看详情`;
+}
+
+const testResultBody = $('resultBody');
+if (testResultBody) {
+  testResultBody.addEventListener('click', e => {
+    const td = e.target.closest('td.tm-cell');
+    if (td) openTestCell(td);
   });
-  g.chipsWrap.innerHTML = '';
-  g.chips.forEach(item => g.chipsWrap.appendChild(item));
-  updatePass(g);
 }
 
 function startTest() {
@@ -3799,7 +3879,7 @@ function startTest() {
   stream.addEventListener('plan', e => {
     if (!isCurrent()) return;
     const p = JSON.parse(e.data);
-    prepareGrid(p.sources, p.platforms);
+    prepareGrid(p.sources, p.platforms, p.quality);
     total = Number(p.planned) || p.sources.length * p.platforms.length * (p.quality === 'all' ? (state.qualities.length || 4) : 1);
     const qualityHint = p.quality === 'all' ? `全部音质（最多 ${p.qualityCount || state.qualities.length} 档）` : (qualityMeta().label || {})[p.quality] || p.quality;
     $('statusLine').textContent = `计划：${p.sources.length} 个音源 × ${p.platforms.length} 个平台 × ${qualityHint} · 最多 ${total} 项 · 并发 ${p.concurrency || 6}`;
@@ -3807,8 +3887,11 @@ function startTest() {
   stream.addEventListener('search', e => {
     if (!isCurrent()) return;
     const p = JSON.parse(e.data);
+    testSearches.set(p.platform, p);
+    renderTestMeta();
     const keyword = p.keyword || (p.platform === 'wy' ? $('testKeywordWy').value : $('testKeyword').value);
-    $('statusLine').textContent = `搜索「${keyword}」→ ${p.platformName} ${p.found ? '✓' : '无结果'}`;
+    const hit = p.found && p.item ? ` ${p.item.name || ''}${p.item.singer ? ' / ' + p.item.singer : ''}`.trimEnd() : '';
+    $('statusLine').textContent = `搜索「${keyword}」→ ${p.platformName} ${p.found ? '✓' + hit : '无结果'}`;
   });
   stream.addEventListener('result', e => {
     if (!isCurrent()) return;
@@ -3857,7 +3940,7 @@ const cmdkList = $('cmdkList');
 const CMDK_ITEMS = [
   { label: '音源管理', hint: '导入 / 在线音源 / 停用', run: () => switchTab('manage') },
   { label: '音源测试', hint: '按音源、平台、音质测试', run: () => switchTab('test') },
-  { label: '音质封禁', hint: '按音源×平台×音质封禁与后台探测', run: () => switchTab('switch') },
+  { label: '取链顺序', hint: '音质列与列尾单元格', run: () => switchTab('switch') },
   { label: '客户端日志', hint: '请求、耗时、失败分析', run: () => switchTab('logs') },
   { label: '检查音源更新', hint: '拉取脚本更新提示', run: () => { switchTab('manage'); $('checkAllUpdates').click(); } },
   { label: '停用不可用音源', hint: '按最近测试结果清理', run: () => { switchTab('manage'); $('ghPruneBtn').click(); } },
@@ -3954,7 +4037,7 @@ $('switchList').addEventListener('click', async event => {
   const resetBtn = event.target.closest('button[data-ract="reset"]');
   if (resetBtn) {
     const name = resetBtn.getAttribute('data-name');
-    if (!name || !confirm('清空「' + name + '」所有平台、所有音质的失败与封禁记录？')) return;
+    if (!name || !confirm('清空「' + name + '」所有平台、所有音质的列尾记录与失败计数？')) return;
     resetBtn.disabled = true;
     try {
       await api('/api/cells/reset', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ source: name }) });
@@ -3968,7 +4051,7 @@ $('switchList').addEventListener('click', async event => {
   if (platformReset) {
     const source = platformReset.getAttribute('data-source');
     const platform = platformReset.getAttribute('data-platform');
-    if (!source || !platform || !confirm(`只清空「${source}」在 ${platformNameOf(platform)} 平台的失败与封禁记录？`)) return;
+    if (!source || !platform || !confirm(`只清空「${source}」在 ${platformNameOf(platform)} 平台的列尾记录？`)) return;
     platformReset.disabled = true;
     try {
       await api('/api/cells/reset', {
@@ -3991,12 +4074,19 @@ $('switchList').addEventListener('click', async event => {
     && (probeOne
       ? item.quality === probeOne.getAttribute('data-quality') && item.platform === probeOne.getAttribute('data-platform')
       : true));
-  if (!pairs.length) { toast('该音源没有需要探测的组合'); return; }
+  const cellList = ((state.qualityBans || {}).cells || []).filter(item => item.source === source
+    && (probeOne
+      ? item.quality === probeOne.getAttribute('data-quality') && item.platform === probeOne.getAttribute('data-platform')
+      : true));
+  const targets = new Map();
+  for (const item of cellList) targets.set(`${item.quality}|${item.platform}`, item);
+  for (const item of pairs) targets.set(`${item.quality}|${item.platform}`, item);
+  if (!targets.size) { toast('该音源没有需要探测的单元格'); return; }
   const trigger = probeOne || probeSource;
   trigger.disabled = true;
   let recovered = 0;
   try {
-    for (const item of pairs) {
+    for (const item of targets.values()) {
       const data = await api('/api/quality-bans/probe', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -4004,7 +4094,7 @@ $('switchList').addEventListener('click', async event => {
       });
       if (data.result && data.result.ok) recovered += 1;
     }
-    toast(recovered ? `探测完成，${recovered} 个平台×音质组合已解封` : '探测完成，仍未恢复，继续封禁');
+    toast(recovered ? `探测完成，${recovered} 个单元格当前可用（列尾顺序未变）` : '探测完成，暂未恢复，仍在列尾');
     await loadState();
   } catch (e) { toast(e.message, true); }
   finally { trigger.disabled = false; }
