@@ -108,7 +108,7 @@ const saveSettings = patch => {
 	if (patch.minScore !== undefined) raw.minScore = numberIn(patch.minScore, 0, 200, DEFAULTS.minScore)
 	writeState(raw)
 	startScheduler()
-	return readState()
+	return status().settings
 }
 
 const mapLimit = async (items, limit, worker) => {
@@ -389,9 +389,14 @@ const scanUnlocked = async () => {
 		targets.push({ fullName: item.fullName, branch: item.defaultBranch || null })
 	}
 	if (settings.refreshTracked) {
-		for (const item of recorded) {
-			if (!item || !item.fullName || seen.has(item.fullName)) continue
-			if (!item.originCount) continue
+		// 已记录仓库按“最久没查过”排序，每轮最多检查 repoLimit 个，
+		// 避免登记的仓库越攒越多、定时任务越跑越久。
+		const stats = repoStats()
+		const due = recorded
+			.filter(item => item && item.fullName && !seen.has(item.fullName) && item.originCount)
+			.sort((a, b) => (Number((stats[a.fullName] || {}).lastScanAt) || 0) - (Number((stats[b.fullName] || {}).lastScanAt) || 0))
+			.slice(0, settings.repoLimit)
+		for (const item of due) {
 			seen.add(item.fullName)
 			targets.push({ fullName: item.fullName, branch: item.defaultBranch || null })
 		}
