@@ -12,6 +12,7 @@ const tester = require('./tester')
 const autoPipeline = require('./auto-pipeline')
 const testResults = require('./test-results')
 const github = require('./github')
+const githubAuto = require('./github-auto')
 const logs = require('./logs')
 const runtimeHealth = require('../provider/lx/runtime-health')
 const qualityHealth = require('../provider/lx/quality-health')
@@ -311,6 +312,44 @@ on('POST', '/api/github/pull', async ({ req, res }) => {
 on('POST', '/api/github/auto', async ({ req, res }) => {
 	const body = await readJson(req)
 	return json(res, 200, Object.assign({ ok: true, status: github.setAuto(body) }))
+})
+
+// ---- 自动音源检索（新版页面）----
+// 定时点由页面自定义；扫描/批量重新拉取都是后台任务，页面轮询 state 看进度。
+on('GET', '/api/github/auto/state', ({ res }) =>
+	json(res, 200, Object.assign({ ok: true }, githubAuto.status()))
+)
+
+on('POST', '/api/github/auto/settings', async ({ req, res }) => {
+	const body = await readJson(req)
+	const settings = githubAuto.saveSettings(body || {})
+	return json(res, 200, { ok: true, settings, nextRunAt: githubAuto.status().nextRunAt })
+})
+
+on('POST', '/api/github/auto/scan', async ({ res }) => {
+	// 后台跑，立刻返回；页面用 /state 轮询进度。
+	githubAuto.scan().catch(() => {})
+	return json(res, 200, { ok: true, started: true, progress: githubAuto.status().progress })
+})
+
+on('POST', '/api/github/auto/refresh', async ({ req, res }) => {
+	const body = await readJson(req)
+	const repos = Array.isArray(body.repos) ? body.repos : (body.repo ? [body.repo] : [])
+	githubAuto.refresh(repos).catch(() => {})
+	return json(res, 200, { ok: true, started: true, progress: githubAuto.status().progress })
+})
+
+on('POST', '/api/github/auto/stop', ({ res }) => {
+	const result = githubAuto.stop()
+	return json(res, 200, Object.assign({ ok: true }, result, { progress: githubAuto.status().progress }))
+})
+
+on('POST', '/api/github/auto/remove', async ({ req, res }) => {
+	const body = await readJson(req)
+	const repos = Array.isArray(body.repos) ? body.repos : (body.repo ? [body.repo] : [])
+	if (!repos.length) return json(res, 400, { ok: false, error: '请选择要删除的仓库' })
+	const result = githubAuto.removeRepos(repos)
+	return json(res, 200, Object.assign({ ok: true }, result))
 })
 
 // ---- 音源管理 ----
@@ -713,6 +752,7 @@ const start = () =>
 			qualityProbe.start()
 			try { autoPipeline.start() } catch (error) {}
 			try { github.startAutoPull() } catch (error) {}
+			try { githubAuto.startScheduler() } catch (error) {}
 			console.log(`LX admin UI running @ http://${adminConfig.bind}:${adminConfig.port}`)
 			resolve(server)
 		})

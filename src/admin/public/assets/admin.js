@@ -761,11 +761,11 @@ function closeImportModal() {
 
 function openOnlineModal() {
   $('onlineModalMask').hidden = false;
-  ghRefreshSync().catch(() => {});
+  ghaLoad();
 }
 
 function closeOnlineModal() {
-  ghStopHarvestWatch();
+  ghaStopPoll();
   $('onlineModalMask').hidden = true;
 }
 
@@ -786,7 +786,7 @@ function renderImportResults(results) {
   }
 }
 
-// ---- 在线音源（GitHub） ----
+// ---- 在线音源（GitHub 自动检索） ----
 // 音质中文名与排序档位由后端 /api/state 的 qualityMeta 统一下发（单一来源），
 // 前端不再各自硬编码一份，避免与 provider/lx/quality.js 的 QUALITY_RANK 漂移。
 const qualityMeta = () => (state && state.qualityMeta) || { rank: {}, label: {}, order: [] };
@@ -797,936 +797,296 @@ const qualityRank = q => {
   return rank === undefined ? 900 : rank;
 };
 
-function ghStatus(text, isErr, id) {
-  const el = $(id || 'ghDiscoverStatus');
+let ghaData = null;
+let ghaTimer = null;
+let ghaSelected = new Set();
+
+const ghaPhaseLabel = {
+  discover: '检索仓库',
+  analyze: '分析仓库',
+  refresh: '检查更新',
+  test: '并发测试音源',
+  done: '完成',
+  error: '出错',
+};
+
+function ghaStopPoll() {
+  if (ghaTimer) clearInterval(ghaTimer);
+  ghaTimer = null;
+}
+
+function ghaStatus(text, isErr, id) {
+  const el = $(id || 'ghaRepoStatus');
   if (!el) return;
   el.textContent = text;
   el.classList.toggle('err', Boolean(isErr));
 }
 
-function qualityBadges(platforms) {
-  const meta = qualityMeta();
-  const labelOf = meta.label || {};
-  const rankOf = meta.rank || {};
-  const best = {};
-  Object.values(platforms || {}).forEach(list => (list || []).forEach(q => {
-    const hasLabel = Object.prototype.hasOwnProperty.call(labelOf, q);
-    if (!hasLabel) return;
-    const label = labelOf[q];
-    const rank = Object.prototype.hasOwnProperty.call(rankOf, q) ? rankOf[q] : 6;
-    if (!best[label] || rank > best[label]) best[label] = rank;
-  }));
-  const labels = Object.keys(best).sort((a, b) => best[b] - best[a]);
-  if (!labels.length) return '<span class="badge">未声明音质</span>';
-  return labels.map(label => `<span class="badge on">${esc(label)}</span>`).join(' ');
+function ghaFillForm(settings) {
+  if (!settings) return;
+  $('ghaEnabled').checked = Boolean(settings.enabled);
+  $('ghaTimes').value = (settings.times || []).join(', ');
+  $('ghaConcurrency').value = settings.concurrency || 4;
+  $('ghaRepoLimit').value = settings.repoLimit || 10;
+  $('ghaScriptLimit').value = settings.scriptLimit || 6;
+  $('ghaRefreshTracked').checked = settings.refreshTracked !== false;
 }
 
-function renderGithubRepos(data) {
-  const wrap = $('ghResults');
+function ghaRenderStateLine(settings, nextRunAt) {
+  const line = $('ghaStateLine');
+  if (!line) return;
+  const times = (settings && settings.times) || [];
+  if (settings && settings.enabled) {
+    line.textContent = `定时已开启：每天 ${times.join(' / ')}${nextRunAt ? `，下次 ${fmtTime(nextRunAt)}` : ''}。到点会自动检索、分析、测试并导入可用音源。`;
+    line.classList.remove('err');
+  }
+  else {
+    line.textContent = '定时已关闭，只能手动点“立即检索”。';
+  }
+}
+
+function ghaRenderProgress(p) {
+  const wrap = $('ghaProgress');
   if (!wrap) return;
-  const items = (data && Array.isArray(data.items)) ? data.items : [];
-  ghLastDiscoverItems = items;
-  const analyzeBtn = $('ghAnalyzeResultsBtn');
-  if (analyzeBtn) analyzeBtn.disabled = !items.length;
-  if (!items.length) {
-    wrap.innerHTML = '<div class="empty">没有检索到仓库。可以稍后再试，或在上方手动输入 owner/repo。</div>';
+  if (!p || (!p.running && !p.finishedAt)) {
+    wrap.hidden = true;
     return;
   }
-  wrap.innerHTML = `<div class="gh-list">${items.map(item => `
-    <div class="gh-item" data-repo="${esc(item.fullName)}">
-      <h3>${esc(item.fullName)}</h3>
-      <p class="gh-desc">${esc(item.description || '无描述')}</p>
-      <div class="gh-facts">
-        <span>★ ${item.stars}</span>
-        <span>关键词命中 ${item.hits}</span>
-        <span>评分 ${item.score}</span>
-        <span>更新 ${item.updatedAt ? fmtTime(new Date(item.updatedAt).getTime()) : '-'}</span>
-        <a href="${esc(safeHttpUrl(item.htmlUrl))}" target="_blank" rel="noopener">GitHub ↗</a>
-        <button class="btn ghost small" data-repo-analyze="${esc(item.fullName)}">只分析这个</button>
-      </div>
-    </div>`).join('')}</div>`;
-  wrap.querySelectorAll('button[data-repo-analyze]').forEach(btn => {
-    btn.onclick = () => ghAnalyzeRepo(btn.getAttribute('data-repo-analyze'), btn);
-  });
-  ghUpdateAnalysisControls(ghLastAnalysisJob);
+  wrap.hidden = false;
+  const phase = ghaPhaseLabel[p.phase] || (p.running ? '运行中' : '完成');
+  const total = Number(p.total) || 0;
+  const index = Number(p.index) || 0;
+  const percent = !p.running && p.phase === 'done' ? 100 : (total ? Math.min(100, Math.round(index / total * 100)) : 12);
+  $('ghaBarFill').style.width = percent + '%';
+  $('ghaBarFill').classList.toggle('done', !p.running);
+  const c = p.counters || {};
+  const bits = [];
+  if (c.imported) bits.push(`导入 ${c.imported}`);
+  if (c.usable) bits.push(`可用 ${c.usable}`);
+  if (c.disabled) bits.push(`停用 ${c.disabled}`);
+  if (c.updated) bits.push(`更新 ${c.updated}`);
+  if (c.failed) bits.push(`失败 ${c.failed}`);
+  const detail = bits.length ? `｜${bits.join(' · ')}` : '';
+  $('ghaProgressText').textContent = `${phase}${total ? ` ${index}/${total}` : ''}${p.current ? ` · ${p.current}` : ''}${detail}`;
+  $('ghaStopBtn').hidden = !p.running;
+  $('ghaScanBtn').disabled = Boolean(p.running);
+  ghaRenderImported(p);
 }
 
-async function ghDiscover() {
-  const btn = $('ghDiscoverBtn');
-  if (btn && btn.disabled) return;
-  if (btn) btn.disabled = true;
-  const analyzeBtn = $('ghAnalyzeResultsBtn');
-  if (analyzeBtn) analyzeBtn.disabled = true;
-  ghLastDiscoverItems = [];
-  ghStatus('正在用一组候选关键词检索 GitHub…', false, 'ghDiscoverStatus');
-  $('ghResults').innerHTML = '';
-  const searchStartedAt = Date.now();
-  try {
-    const data = await api('/api/github/discover', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ limit: 20, autoImport: true }),
-    });
-    renderGithubRepos(data);
-    ghShowRate(data.rate, data.mirrors);
-    const errs = (data.errors || []).length;
-    const cacheText = data.cached ? '；命中 15 分钟检索缓存，未消耗接口额度' : '';
-    const stale = data.stale ? '当前展示的是上次缓存结果：' + (data.note || '接口暂时不可用') : '';
-    ghStatus(`检索完成：命中 ${data.total || 0} 个仓库，展示 ${(data.items || []).length} 个${errs ? `（${errs} 组关键词受限）` : ''}${cacheText}。正在自动分析并导入可用脚本…${stale}`, false, 'ghDiscoverStatus');
-    ghWatchHarvest(searchStartedAt);
-  } catch (e) {
-    ghStatus(e.message, true, 'ghDiscoverStatus');
-  } finally {
-    if (btn) btn.disabled = false;
-  }
+function ghaRenderImported(p) {
+  const box = $('ghaImported');
+  if (!box) return;
+  const imported = (p && p.imported) || [];
+  if (!imported.length) { box.innerHTML = ''; return; }
+  box.innerHTML = `<div class="gha-imported-title">本轮导入记录</div>` + imported.slice().reverse().map(item => `
+    <div class="gha-imported-item ${item.usable ? 'on' : 'off'}">
+      <span class="badge ${item.usable ? 'on' : ''}">${item.usable ? '可用' : '已停用'}</span>
+      <span class="gha-imported-name">${esc(item.name)}</span>
+      <span class="gha-imported-repo">${esc(item.repo || '')}</span>
+      <span class="gha-imported-facts">${item.passed || 0}/${item.total || 0}${item.degraded ? ` · 降级 ${item.degraded}` : ''}</span>
+    </div>`).join('');
 }
 
-let ghHarvestTimer = null;
-
-function ghStopHarvestWatch() {
-  if (ghHarvestTimer) clearInterval(ghHarvestTimer);
-  ghHarvestTimer = null;
+function ghaSyncButtons() {
+  const count = ghaSelected.size;
+  const refreshBtn = $('ghaRefreshBtn');
+  const removeBtn = $('ghaRemoveBtn');
+  if (refreshBtn) refreshBtn.disabled = !count || (ghaData && ghaData.progress && ghaData.progress.running);
+  if (removeBtn) removeBtn.disabled = !count;
 }
 
-// 检索后轮询 harvest：服务端会串行分析仓库、自动导入可用脚本，前端只读进度。
-// searchStartedAt 用来区分“本次检索触发的 harvest”和上一次残留的完成状态。
-function ghWatchHarvest(searchStartedAt) {
-  ghStopHarvestWatch();
-  const tick = async () => {
-    try {
-      const data = await api('/api/github/status');
-      const h = data.harvest || {};
-      if (h.running) {
-        const imported = (h.imported || []).length;
-        ghStatus(`自动处理中 ${h.repoIndex || 0}/${h.totalRepos || 0}${h.currentRepo ? `：${h.currentRepo}` : ''}｜已导入 ${imported} 个｜跳过 ${h.skipped || 0}`, false, 'ghDiscoverStatus');
-        return;
-      }
-      if ((h.finishedAt || 0) >= searchStartedAt) {
-        ghStopHarvestWatch();
-        const names = (h.imported || []).map(item => item.name).filter(Boolean);
-        const failed = (h.failed || []).length;
-        ghStatus(`自动处理完成：分析 ${h.totalRepos || 0} 个仓库，导入 ${names.length} 个${names.length ? `（${names.slice(0, 5).join('、')}${names.length > 5 ? ' 等' : ''}）` : ''}，跳过 ${h.skipped || 0} 个，失败 ${failed} 个。`, false, 'ghDiscoverStatus');
-        loadState().catch(() => {});
-        return;
-      }
-      // 15 秒还没开始，通常是自动导入被配置关掉了，退回手动流程。
-      if (Date.now() - searchStartedAt > 15000) {
-        ghStopHarvestWatch();
-        ghStatus('检索完成。自动导入未启动（可能被 LX_GITHUB_AUTO_IMPORT 关闭），可以手动分析或导入。', false, 'ghDiscoverStatus');
-      }
-    } catch (e) { /* 网络抖动时下一轮再试 */ }
-  };
-  setTimeout(tick, 1200);
-  ghHarvestTimer = setInterval(tick, 2000);
-}
-
-function ghRateSummary(rate, mirrors) {
-  if (!rate) return '';
-  const limit = Number(rate.limit) || 60;
-  const used = Number(rate.used) || 0;
-  const windowSec = Math.max(1, Math.round((Number(rate.windowMs) || 60000) / 1000));
-  const parts = [`本地请求预算已用 ${used}/${limit} 次（${windowSec} 秒窗口）`];
-  if (Number(rate.retryAfterMs) > 0) parts.push(`接口冷却约 ${Math.ceil(Number(rate.retryAfterMs) / 1000)} 秒`);
-  const baseList = Array.isArray(rate.bases) ? rate.bases : [];
-  const baseCount = baseList.length;
-  if (baseCount > 1) {
-    const available = Number(rate.available);
-    parts.push(`API 线路 ${Number.isFinite(available) ? available : baseCount}/${baseCount} 可用`);
-    if (Number(rate.cooling) > 0) parts.push(`${Number(rate.cooling)} 条冷却中`);
-  }
-  if (Number(mirrors) > 0) parts.push(`下载镜像 ${mirrors} 个`);
-  return parts.join('｜');
-}
-
-function ghShowRate(rate, mirrors) {
-  const el = $('ghRateStatus');
-  if (!el) return;
-  el.textContent = ghRateSummary(rate, mirrors) || 'GitHub API 状态未知';
-  el.classList.toggle('err', Number(rate && rate.retryAfterMs) > 0);
-}
-
-// 分析结果 → 脚本清单。只有用户勾选的脚本才会进入导入请求。
-let ghAnalysisData = null;
-let ghAnalysisBusy = false;
-let ghSelectedPaths = new Set();
-let ghShowInvalid = false;
-let ghLastDiscoverItems = [];
-let ghAnalysisBatchWatching = false;
-let ghLastAnalysisJob = null;
-let ghRegistryItems = [];
-
-function ghCanImport(item) {
-  return Boolean(item && item.valid && item.probe && item.probe.ok);
-}
-
-function ghTrackedName(item) {
-  return String((item && item.trackedName) || '').trim();
-}
-
-function ghSetAnalysisStatus(text, isErr) {
-  ghStatus(text, isErr, 'ghAnalysisStatus');
-}
-
-function ghRefreshSelectionState() {
-  const boxes = Array.from(document.querySelectorAll('#ghAnalysis [data-gh-select]'));
-  const enabled = boxes.filter(box => !box.disabled);
-  const selected = enabled.filter(box => box.checked).map(box => box.getAttribute('data-gh-select'));
-  ghSelectedPaths = new Set(selected);
-  const importBtn = $('ghImportSelectedBtn');
-  if (importBtn) {
-    importBtn.disabled = !selected.length;
-    importBtn.textContent = selected.length ? `导入选中（${selected.length}）` : '导入选中';
-  }
-  const allBtn = $('ghSelectAllBtn');
-  if (allBtn) {
-    allBtn.disabled = !enabled.length;
-    allBtn.textContent = enabled.length && enabled.every(box => box.checked) ? '取消全选' : '全选可用';
-  }
-  const clearBtn = $('ghAnalysisClearBtn');
-  if (clearBtn) clearBtn.disabled = !ghAnalysisData;
-}
-
-function renderGhAnalysis(data) {
-  ghAnalysisData = data;
-  ghSelectedPaths = new Set();
-  const wrap = $('ghAnalysis');
+function ghaRenderRepos() {
+  const wrap = $('ghaRepos');
   if (!wrap) return;
-  const items = (data && Array.isArray(data.items)) ? data.items : [];
-  const usable = items.filter(ghCanImport);
-  const importable = usable.filter(item => !ghTrackedName(item));
-  const tracked = usable.length - importable.length;
-  const bad = items.length - usable.length;
-  const total = Math.max(Number(data && data.candidateTotal) || 0, items.length);
-  const analyzedText = total > items.length ? `共 ${total} 个候选脚本｜已分析前 ${items.length} 个` : `共 ${items.length} 个脚本`;
-  // 默认只展示真正可用的脚本；没有可用脚本时先给 3 个错误示例，
-  // 其余不可用项折叠起来，避免一打开就是几十行红字。
-  const visibleItems = ghShowInvalid
-    ? items
-    : (usable.length ? usable : items.filter(item => !ghCanImport(item)).slice(0, 3));
-  const hiddenCount = Math.max(0, items.length - visibleItems.length);
-  const rows = visibleItems.map(item => {
-    const trackedName = ghTrackedName(item);
-    const ok = ghCanImport(item);
-    const name = (item.meta && item.meta.name) || item.path || '未命名脚本';
-    const version = (item.meta && item.meta.version) ? item.meta.version : '';
-    const score = Number(item.score) || 0;
-    const caps = ok ? qualityBadges(item.probe.platforms) : '<span class="badge mute">—</span>';
-    let state = '<span class="badge on">可用</span>';
-    let detail = '';
-    if (trackedName) {
-      state = '<span class="badge mute">已导入</span>';
-      detail = `<span class="gh-inline-mute">${esc(trackedName)}</span>`;
-    }
-    else if (!item.valid) {
-      state = '<span class="badge bad">不可用</span>';
-      detail = item.error ? `<span class="gh-inline-err">${esc(item.error)}</span>` : '';
-    }
-    else if (!ok) {
-      state = '<span class="badge warn">加载失败</span>';
-      detail = item.error ? `<span class="gh-inline-err">${esc(item.error)}</span>` : '';
-    }
-    const disabled = !ok || Boolean(trackedName);
-    const action = trackedName
-      ? '<span class="badge mute">已跟踪</span>'
-      : `<button class="btn ghost small" data-gh-import-one="${esc(item.path)}" ${disabled ? 'disabled' : ''}>导入</button>`;
-    return `<tr>
-      <td class="gh-check"><input type="checkbox" data-gh-select="${esc(item.path)}" aria-label="选择 ${esc(name)}" ${disabled ? 'disabled' : ''} /></td>
-      <td class="gh-script"><strong>${esc(name)}</strong><span class="src-file">${esc(version || '未声明版本')}</span></td>
-      <td class="gh-path" title="${esc(item.path)}">${esc(item.path)}</td>
-      <td class="gh-caps">${caps}</td>
-      <td class="num">${score}</td>
-      <td class="gh-state">${state}${detail}</td>
-      <td class="nowrap">${action}</td>
-    </tr>`;
-  }).join('');
-  if (!items.length) {
-    wrap.innerHTML = '<div class="empty">仓库里没有可识别的 .js 音源脚本。</div>';
-  } else {
-    const foot = hiddenCount
-      ? `<div class="gh-analysis-foot"><span>默认只显示可用脚本；已折叠 ${hiddenCount} 个不可用脚本。</span><button class="btn ghost small" id="ghToggleInvalid">显示不可用（${bad}）</button></div>`
-      : (bad && ghShowInvalid
-        ? '<div class="gh-analysis-foot"><span>已显示全部不可用脚本。</span><button class="btn ghost small" id="ghToggleInvalid">收起不可用</button></div>'
-        : '');
-    wrap.innerHTML = `<div class="gh-analysis-head">
-      <strong>${esc(data.repo || '')}</strong>
-      <span>分支 ${esc(data.branch || '—')}｜${analyzedText}｜可用 ${usable.length} 个${tracked ? `（已导入 ${tracked} 个）` : ''}${bad ? `｜不可用 ${bad} 个` : ''}</span>
-    </div>
-    <div class="table-wrap"><table class="res gh-analysis">
-      <thead><tr><th class="gh-check"></th><th>脚本</th><th>仓库路径</th><th>平台 / 音质</th><th class="num">评分</th><th>状态</th><th></th></tr></thead>
-      <tbody>${rows}</tbody>
-    </table></div>${foot}`;
-    const toggle = $('ghToggleInvalid');
-    if (toggle) {
-      toggle.onclick = () => {
-        ghShowInvalid = !ghShowInvalid;
-        renderGhAnalysis(ghAnalysisData);
-      };
-    }
-    wrap.querySelectorAll('[data-gh-select]').forEach(box => { box.onchange = ghRefreshSelectionState; });
-    wrap.querySelectorAll('button[data-gh-import-one]').forEach(btn => {
-      btn.onclick = () => ghImportPaths([btn.getAttribute('data-gh-import-one')], btn);
-    });
-  }
-  ghRefreshSelectionState();
-}
-
-async function ghAnalyzeRepo(repo, trigger) {
-  const raw = String(repo || '').trim();
-  if (!raw) {
-    ghSetAnalysisStatus('请先选择仓库，或手动输入 owner/repo。', true);
+  const rows = (ghaData && ghaData.repos) || [];
+  if (!rows.length) {
+    wrap.innerHTML = '<div class="empty">还没有记录任何仓库。点上面的“立即检索”，系统会把找到的仓库自动记录下来。</div>';
+    ghaStatus('共 0 个仓库。');
+    ghaSyncButtons();
     return;
   }
-  if (ghAnalysisBusy) return;
-  ghAnalysisBusy = true;
-  const label = trigger ? trigger.textContent : '';
-  if (trigger) {
-    trigger.disabled = true;
-    trigger.textContent = '分析中…';
+  wrap.innerHTML = `<div class="table-wrap" tabindex="0" role="region" aria-label="已记录仓库，可滚动">
+    <table class="res gha-table">
+      <thead><tr>
+        <th class="gha-check"><input type="checkbox" id="ghaAllBox" aria-label="全选仓库" /></th>
+        <th>仓库</th>
+        <th>脚本</th>
+        <th>已导入</th>
+        <th>最后检索</th>
+        <th>最后更新</th>
+        <th class="gha-actions">操作</th>
+      </tr></thead>
+      <tbody>${rows.map(item => `
+        <tr>
+          <td class="gha-check"><input type="checkbox" data-gha-repo="${esc(item.fullName)}" ${ghaSelected.has(item.fullName) ? 'checked' : ''} aria-label="选择 ${esc(item.fullName)}" /></td>
+          <td>
+            <a href="${esc(safeHttpUrl(item.htmlUrl) || '#')}" target="_blank" rel="noopener">${esc(item.fullName)}</a>
+            <div class="gha-repo-sub">★ ${item.stars || 0}${item.description ? ` · ${esc(String(item.description).slice(0, 60))}` : ''}</div>
+          </td>
+          <td>${item.usableScripts || 0}/${item.scripts || 0}</td>
+          <td>${item.originCount || 0}</td>
+          <td>${fmtTime(item.lastScanAt)}</td>
+          <td>${fmtTime(item.lastRefreshAt || item.lastPullAt)}</td>
+          <td class="gha-actions">
+            <button class="btn ghost small" data-gha-refresh="${esc(item.fullName)}">重新拉取</button>
+            <button class="btn danger small" data-gha-remove="${esc(item.fullName)}">删除</button>
+          </td>
+        </tr>`).join('')}</tbody>
+    </table></div>`;
+  const all = $('ghaAllBox');
+  if (all) {
+    all.checked = rows.length > 0 && rows.every(item => ghaSelected.has(item.fullName));
+    all.onchange = () => {
+      ghaSelected = all.checked ? new Set(rows.map(item => item.fullName)) : new Set();
+      ghaRenderRepos();
+    };
   }
-  ghSetAnalysisStatus(`正在读取 ${raw} 的仓库文件并逐个探测脚本能力…`, false);
-  const startedAt = Date.now();
-  const progressTimer = setInterval(() => {
-    if (!ghAnalysisBusy) return;
-    const seconds = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
-    ghSetAnalysisStatus(`正在读取 ${raw} 的仓库文件并探测脚本能力… 已等待 ${seconds} 秒；仓库较大或 GitHub 直连慢时会久一点。`, false);
-  }, 3000);
-  try {
-    const data = await api('/api/github/analyze', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ repo: raw }),
-    });
-    if (!data || !Array.isArray(data.items)) throw new Error('分析接口没有返回脚本清单');
-    ghShowInvalid = false;
-    renderGhAnalysis(data);
-    const stale = data.stale ? `（${data.warn || '接口暂时不可用'}，这是上次保存的分析结果）` : '';
-    const usable = data.items.filter(ghCanImport).length;
-    const total = Math.max(Number(data.candidateTotal) || 0, data.items.length);
-    const coverage = total > data.items.length ? `共 ${total} 个候选脚本，已分析前 ${data.items.length} 个，可用 ${usable} 个` : `共 ${data.items.length} 个脚本，可用 ${usable} 个`;
-    const next = usable ? '请勾选可用脚本后导入。' : '没有可用脚本；这条仓库记录可以直接移除。';
-    ghSetAnalysisStatus(`分析完成：${data.repo || raw} ${coverage}。${next}${stale}`, Boolean(data.stale));
-    if (data.stale) toast(data.warn || '当前展示缓存分析结果', true);
-    await loadRepoRegistry();
-  } catch (e) {
-    ghSetAnalysisStatus(e.message, true);
-  } finally {
-    clearInterval(progressTimer);
-    ghAnalysisBusy = false;
-    if (trigger) {
-      trigger.disabled = false;
-      trigger.textContent = label || '分析脚本';
-    }
-  }
-}
-
-async function ghImportPaths(paths, trigger) {
-  if (!ghAnalysisData || !ghAnalysisData.repo) {
-    ghSetAnalysisStatus('请先分析一个仓库。', true);
-    return;
-  }
-  const unique = Array.from(new Set((paths || []).filter(Boolean)));
-  if (!unique.length) return;
-  if (trigger && trigger.disabled) return;
-  const label = trigger ? trigger.textContent : '';
-  if (trigger) {
-    trigger.disabled = true;
-    trigger.textContent = '导入中…';
-  }
-  const selectedItems = unique.map(filePath => {
-    const item = (ghAnalysisData.items || []).find(entry => entry.path === filePath) || { path: filePath };
-    const meta = item.meta || {};
-    return { path: filePath, label: meta.name || undefined };
+  wrap.querySelectorAll('input[data-gha-repo]').forEach(box => {
+    box.onchange = () => {
+      const name = box.getAttribute('data-gha-repo');
+      if (box.checked) ghaSelected.add(name);
+      else ghaSelected.delete(name);
+      const allBox = $('ghaAllBox');
+      if (allBox) allBox.checked = rows.every(item => ghaSelected.has(item.fullName));
+      ghaSyncButtons();
+    };
   });
-  ghSetAnalysisStatus(`正在导入 ${unique.length} 个脚本…`, false);
+  wrap.querySelectorAll('button[data-gha-refresh]').forEach(btn => {
+    btn.onclick = () => ghaRefresh([btn.getAttribute('data-gha-refresh')]);
+  });
+  wrap.querySelectorAll('button[data-gha-remove]').forEach(btn => {
+    btn.onclick = () => ghaRemove([btn.getAttribute('data-gha-remove')]);
+  });
+  const usable = rows.reduce((sum, item) => sum + (item.originCount || 0), 0);
+  ghaStatus(`共 ${rows.length} 个仓库，已导入 ${usable} 个音源。`);
+  ghaSyncButtons();
+}
+
+async function ghaLoad() {
   try {
-    const data = await api('/api/github/import', {
+    const data = await api('/api/github/auto/state');
+    ghaData = data;
+    ghaFillForm(data.settings);
+    ghaRenderStateLine(data.settings, data.nextRunAt);
+    ghaRenderRepos();
+    ghaRenderProgress(data.progress);
+    if (data.progress && data.progress.running) ghaStartPoll();
+  } catch (e) {
+    ghaStatus('读取状态失败：' + e.message, true, 'ghaStateLine');
+  }
+}
+
+function ghaStartPoll() {
+  if (ghaTimer) return;
+  ghaTimer = setInterval(async () => {
+    let data;
+    try { data = await api('/api/github/auto/state'); }
+    catch (e) { return; }
+    ghaData = data;
+    ghaRenderProgress(data.progress);
+    if (!data.progress.running) {
+      ghaStopPoll();
+      ghaRenderRepos();
+      ghaRenderStateLine(data.settings, data.nextRunAt);
+      const c = (data.progress.counters || {});
+      toast(`检索完成：导入 ${c.imported || 0}，可用 ${c.usable || 0}，停用 ${c.disabled || 0}，失败 ${c.failed || 0}`);
+    }
+  }, 2500);
+}
+
+async function ghaSave() {
+  const times = $('ghaTimes').value.split(/[,，\s]+/).map(v => v.trim()).filter(Boolean);
+  const bad = times.find(v => !/^\d{1,2}:\d{2}$/.test(v));
+  if (bad) { toast(`时间格式不对：${bad}（用 HH:MM，例如 03:00）`, true); return; }
+  $('ghaSaveBtn').disabled = true;
+  try {
+    const data = await api('/api/github/auto/settings', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        repo: ghAnalysisData.repo,
-        branch: ghAnalysisData.branch || undefined,
-        items: selectedItems,
-        dedupeHash: true,
+        enabled: $('ghaEnabled').checked,
+        times,
+        concurrency: Number($('ghaConcurrency').value),
+        repoLimit: Number($('ghaRepoLimit').value),
+        scriptLimit: Number($('ghaScriptLimit').value),
+        refreshTracked: $('ghaRefreshTracked').checked,
       }),
     });
-    const imported = data.imported || [];
-    const failed = data.failed || [];
-    for (const saved of imported) {
-      const item = (ghAnalysisData.items || []).find(entry => entry.path === saved.path);
-      if (item) {
-        item.tracked = true;
-        item.trackedName = saved.name;
-      }
-    }
-    renderGhAnalysis(ghAnalysisData);
-    const names = imported.map(item => item.name + (item.version ? ` ${item.version}` : '')).join('、');
-    let text = imported.length ? `导入完成：成功 ${imported.length} 个${names ? `（${names}）` : ''}` : '没有导入任何脚本';
-    if (failed.length) text += `；${failed.length} 个失败：${failed.slice(0, 2).map(item => (item.path || '') + ' ' + (item.error || '')).join('；')}`;
-    ghSetAnalysisStatus(text, !imported.length);
-    if (imported.length) {
-      toast(`已导入 ${imported.length} 个音源`);
-      await loadState().catch(() => {});
-      await loadRepoRegistry().catch(() => {});
-      await ghRefreshSync().catch(() => {});
-    } else if (failed.length) {
-      toast(failed[0].error || '导入失败', true);
-    }
-  } catch (e) {
-    ghSetAnalysisStatus(e.message, true);
-    toast(e.message, true);
-  } finally {
-    if (trigger && trigger.id === 'ghImportSelectedBtn') {
-      ghRefreshSelectionState();
-    } else if (trigger) {
-      trigger.disabled = false;
-      trigger.textContent = label || '导入';
-    }
-  }
+    ghaFillForm(data.settings);
+    ghaRenderStateLine(data.settings, data.nextRunAt);
+    toast('设置已保存');
+  } catch (e) { toast(e.message, true); }
+  finally { $('ghaSaveBtn').disabled = false; }
 }
 
-function ghImportSelected() {
-  return ghImportPaths(Array.from(ghSelectedPaths), $('ghImportSelectedBtn'));
-}
-
-function ghClearAnalysis() {
-  ghAnalysisData = null;
-  ghSelectedPaths = new Set();
-  ghShowInvalid = false;
-  const wrap = $('ghAnalysis');
-  if (wrap) wrap.innerHTML = '';
-  ghSetAnalysisStatus('已清空。可以点「分析全部结果」或「分析未分析」批量分析。', false);
-  ghRefreshSelectionState();
-}
-
-const ghHasAnalysis = item => Boolean(item && item.analysis && Array.isArray(item.analysis.items));
-const ghAnalysisFailed = item => Boolean(item && item.analysisError && !ghHasAnalysis(item));
-const ghPendingAnalysisItems = () => ghRegistryItems.filter(item => !ghHasAnalysis(item) && !ghAnalysisFailed(item));
-const ghCleanableAnalysisItems = () => ghRegistryItems.filter(item => !ghHasAnalysis(item));
-const ghMissingAnalysisCount = () => ghPendingAnalysisItems().length;
-const ghCleanableAnalysisCount = () => ghCleanableAnalysisItems().length;
-
-function ghUpdateAnalysisControls(job) {
-  const running = Boolean(job && job.running);
-  const missing = ghMissingAnalysisCount();
-  const cleanable = ghCleanableAnalysisCount();
-  const analyzeBtn = $('ghAnalyzeMissingBtn');
-  if (analyzeBtn) {
-    analyzeBtn.disabled = running || !missing;
-    analyzeBtn.textContent = running
-      ? `分析中 ${Number(job.repoIndex) || 0}/${Number(job.totalRepos) || 0}`
-      : (missing ? `分析未分析（${missing}）` : '没有待分析记录');
-  }
-  const cleanBtn = $('ghCleanUnanalyzedBtn');
-  if (cleanBtn) {
-    cleanBtn.disabled = running || !cleanable;
-    cleanBtn.textContent = cleanable ? `清理未分析（${cleanable}）` : '清理未分析';
-  }
-  const stopBtn = $('ghStopAnalysisBtn');
-  if (stopBtn) stopBtn.hidden = !running;
-  const resultsBtn = $('ghAnalyzeResultsBtn');
-  if (resultsBtn) resultsBtn.disabled = running || !ghLastDiscoverItems.length;
-}
-
-function ghRenderAnalysisBatch(job) {
-  if (job) ghLastAnalysisJob = job;
-  const el = $('ghAnalysisBatchStatus');
-  if (el) {
-    if (!job) el.textContent = '';
-    else if (job.running) {
-      const done = (job.analyzed || []).length;
-      const failed = (job.failed || []).length;
-      const current = job.currentRepo || '准备中';
-      el.textContent = `批量分析中 ${Number(job.repoIndex) || 0}/${Number(job.totalRepos) || 0}：${current}｜完成 ${done} 个${failed ? `，失败 ${failed} 个` : ''}`;
-      el.classList.remove('err');
-    }
-    else if (job.finishedAt && job.totalRepos) {
-      const done = (job.analyzed || []).length;
-      const failed = (job.failed || []).length;
-      const status = job.cancelled ? '已停止' : '完成';
-      el.textContent = `批量分析${status}：完成 ${done}/${job.totalRepos} 个${failed ? `，失败 ${failed} 个` : ''}。`;
-      el.classList.toggle('err', failed > 0);
-    }
-    else if (job.message) {
-      el.textContent = job.message;
-      el.classList.remove('err');
-    }
-  }
-  ghUpdateAnalysisControls(job);
-}
-
-async function ghStartBatchAnalysis(options) {
-  const payload = options || {};
+async function ghaScan() {
+  $('ghaScanBtn').disabled = true;
+  ghaStatus('已开始检索，后台执行中…', false, 'ghaStateLine');
   try {
-    const data = await api('/api/github/repos/analyze-all', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload.onlyMissing ? { onlyMissing: true } : { repos: payload.repos || [] }),
-    });
-    const job = (data && data.analysis) || (data && data.status && data.status.analysis) || null;
-    ghRenderAnalysisBatch(job);
-    const text = data.message || (data.started === false ? '没有开始新的分析任务' : '已开始批量分析');
-    ghStatus(text, false, 'ghAnalysisBatchStatus');
-    if (data.started !== false) {
-      toast(text);
-      ensureAnalysisBatchWatch();
-    }
-  } catch (e) {
-    ghStatus(e.message, true, 'ghAnalysisBatchStatus');
-    toast(e.message, true);
-  }
-}
-
-async function ghStopBatchAnalysis() {
-  try {
-    const data = await api('/api/github/repos/analyze-all/stop', {
+    await api('/api/github/auto/scan', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: '{}',
     });
-    const job = (data && data.analysis) || (data && data.status && data.status.analysis) || null;
-    ghRenderAnalysisBatch(job);
-    ghStatus(data.message || '已请求停止', false, 'ghAnalysisBatchStatus');
-    if (job && job.running) ensureAnalysisBatchWatch();
+    ghaStartPoll();
   } catch (e) {
-    ghStatus(e.message, true, 'ghAnalysisBatchStatus');
+    $('ghaScanBtn').disabled = false;
+    toast(e.message, true);
   }
 }
 
-async function ghCleanUnanalyzed() {
-  const count = ghCleanableAnalysisCount();
-  if (!count) return;
-  if (typeof window !== 'undefined' && typeof window.confirm === 'function'
-    && !window.confirm(`将移除 ${count} 条未分析/分析失败仓库记录；不会删除已保存的音源文件。继续？`)) return;
-  const btn = $('ghCleanUnanalyzedBtn');
-  const label = btn ? btn.textContent : '';
-  if (btn) { btn.disabled = true; btn.textContent = '清理中…'; }
+async function ghaRefresh(repos) {
+  const list = repos || Array.from(ghaSelected);
+  if (!list.length) { toast('先勾选仓库', true); return; }
+  if (!confirm(`重新拉取 ${list.length} 个仓库？会检查已跟踪脚本的更新，并导入仓库里新出现的可用音源。`)) return;
   try {
-    const data = await api('/api/github/repos/remove-unanalyzed', {
+    await api('/api/github/auto/refresh', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ repos: list }),
+    });
+    ghaStatus(`正在重新拉取 ${list.length} 个仓库…`);
+    ghaStartPoll();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function ghaRemove(repos) {
+  const list = repos || Array.from(ghaSelected);
+  if (!list.length) { toast('先勾选仓库', true); return; }
+  if (!confirm(`删除 ${list.length} 条仓库记录？只删记录，不删除已经导入的音源。`)) return;
+  try {
+    const data = await api('/api/github/auto/remove', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ repos: list }),
+    });
+    list.forEach(name => ghaSelected.delete(name));
+    toast(`已删除 ${data.removed} 条记录`);
+    await ghaLoad();
+  } catch (e) { toast(e.message, true); }
+}
+
+$('ghaSaveBtn').onclick = ghaSave;
+$('ghaScanBtn').onclick = ghaScan;
+$('ghaStopBtn').onclick = async () => {
+  try {
+    const data = await api('/api/github/auto/stop', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: '{}',
     });
-    const removed = Array.isArray(data.removed) ? data.removed.length : 0;
-    toast(`已清理 ${removed} 条未分析记录`);
-    await loadRepoRegistry();
-    ghStatus(`已清理 ${removed} 条未分析记录；已保存的音源不受影响。`, false, 'ghAnalysisBatchStatus');
-  } catch (e) {
-    toast(e.message, true);
-    ghStatus(e.message, true, 'ghAnalysisBatchStatus');
-  } finally {
-    if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = label || '清理未分析'; }
-  }
-}
-
-async function ensureAnalysisBatchWatch() {
-  if (ghAnalysisBatchWatching) return;
-  ghAnalysisBatchWatching = true;
-  watchAnalysisBatch()
-    .catch(() => {})
-    .finally(() => { ghAnalysisBatchWatching = false; });
-}
-
-async function watchAnalysisBatch() {
-  const deadline = Date.now() + 15 * 60 * 1000;
-  let last = ghLastAnalysisJob;
-  while (Date.now() < deadline) {
-    let data;
-    try { data = await api('/api/github/status'); } catch (e) { return; }
-    const job = data && data.analysis ? data.analysis : null;
-    if (job) {
-      last = job;
-      ghRenderAnalysisBatch(job);
-    }
-    if (!job || !job.running) {
-      if (job && job.finishedAt && job.totalRepos) {
-        await loadRepoRegistry();
-        ghRenderAnalysisBatch(job);
-        const done = (job.analyzed || []).length;
-        const failed = (job.failed || []).length;
-        toast(`批量分析${job.cancelled ? '已停止' : '完成'}：${done}/${job.totalRepos} 个${failed ? `，失败 ${failed} 个` : ''}`, failed > 0);
-      }
-      return;
-    }
-    await new Promise(resolve => setTimeout(resolve, 2200));
-  }
-  if (last && last.running) {
-    ghStatus('批量分析仍在后台运行，可以稍后刷新查看。', false, 'ghAnalysisBatchStatus');
-  }
-}
-
-async function ghPullRepo(repo, btn) {
-  if (!repo || (btn && btn.disabled)) return;
-  const originText = btn ? btn.textContent : '';
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = '检查中…';
-  }
-  ghStatus(`正在检查 ${repo} 已跟踪音源的上游版本…`, false, 'ghPullStatus');
-  try {
-    const data = await api('/api/github/repos/pull', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ repo }),
-    });
-    if (data.skipped === true || (data.skipped && typeof data.skipped === 'object' && !Array.isArray(data.skipped))) {
-      ghStatus(data.message || '已有拉取任务正在运行，请稍候…', false, 'ghPullStatus');
-      return;
-    }
-    if (data.mode === 'analyze') {
-      // 未导入的仓库不再整仓导入；直接展示脚本清单让用户选择。
-      ghShowInvalid = false;
-      renderGhAnalysis(data);
-      ghSetAnalysisStatus(`该仓库尚未导入过，已返回 ${(data.items || []).length} 个脚本。请勾选后导入。`, false);
-      ghStatus('未导入的仓库只做分析，不自动保存。', false, 'ghPullStatus');
-      await loadRepoRegistry();
-      return;
-    }
-    const updated = data.updated || [];
-    const failed = data.failed || [];
-    const text = updated.length
-      ? `${repo}：更新 ${updated.length} 个音源${updated.map(item => item.name + (item.version ? ` ${item.version}` : '')).join('、')}`
-      : `${repo}：已是最新（检查 ${data.checked || 0} 个）`;
-    ghStatus(text + (failed.length ? `；${failed.length} 个失败` : ''), false, 'ghPullStatus');
-    toast(updated.length ? `已更新 ${updated.length} 个音源` : '没有需要更新的音源');
-    await loadState().catch(() => {});
-    await loadRepoRegistry();
-    await ghRefreshSync();
-  } catch (e) {
-    ghStatus(e.message, true, 'ghPullStatus');
-    toast(e.message, true);
-  } finally {
-    if (btn) {
-      btn.disabled = false;
-      btn.textContent = originText;
-    }
-  }
-}
-
-async function ghPull() {
-  const btn = $('ghPullBtn');
-  if (btn && btn.disabled) return;
-  if (btn) btn.disabled = true;
-  ghStatus('正在检查已保存仓库音源的上游版本…', false, 'ghPullStatus');
-  try {
-    const data = await api('/api/github/pull', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: '{}',
-    });
-    if (data.skipped) {
-      ghStatus(data.message || '已有拉取任务正在运行，请稍候…', false, 'ghPullStatus');
-      return;
-    }
-    const upd = data.updated || [];
-    const failed = data.failed || [];
-    ghStatus(upd.length
-      ? `已更新 ${upd.length} 个音源：${upd.map(item => item.name).join('、')}；${data.unchanged || 0} 个已是最新${failed.length ? `；${failed.length} 个失败` : ''}`
-      : `全部已是最新（检查 ${data.checked || 0} 个）${failed.length ? `；${failed.length} 个失败` : ''}`, false, 'ghPullStatus');
-    toast(upd.length ? `更新 ${upd.length} 个音源` : (failed.length ? '部分音源拉取失败' : '已是最新'));
-    await loadState();
-    await loadRepoRegistry();
-    await ghRefreshSync();
-  } catch (e) {
-    ghStatus(e.message, true, 'ghPullStatus');
-  } finally {
-    if (btn) btn.disabled = false;
-  }
-}
-
-let ghLastIntervalMs = 21600000;
-let harvestWatching = false;
-const ghIntervalLabel = ms => {
-  const minutes = Math.round(Number(ms) / 60000);
-  if (!Number.isFinite(minutes) || minutes <= 0) return '定时拉取';
-  if (minutes === 1440) return '每天';
-  return minutes % 60 === 0 ? `每 ${minutes / 60} 小时` : `每 ${minutes} 分钟`;
+    toast(data.message || '已请求停止');
+  } catch (e) { toast(e.message, true); }
 };
-const ensureGhIntervalOption = ms => {
-  const sel = $('ghPullInterval');
-  const value = String(ms);
-  if (!Array.from(sel.options).some(option => option.value === value)) {
-    const option = document.createElement('option');
-    option.value = value;
-    option.textContent = ghIntervalLabel(ms);
-    sel.appendChild(option);
-  }
-  return value;
+$('ghaSelectAllBtn').onclick = () => {
+  const rows = (ghaData && ghaData.repos) || [];
+  const allSelected = rows.length > 0 && rows.every(item => ghaSelected.has(item.fullName));
+  ghaSelected = allSelected ? new Set() : new Set(rows.map(item => item.fullName));
+  ghaRenderRepos();
 };
-async function ghRefreshSync() {
-  try {
-    const data = await api('/api/github/status');
-    const sel = $('ghPullInterval');
-    const enabled = Boolean(data.enabled);
-    const intervalMs = Number(data.intervalMs) || ghLastIntervalMs;
-    if (intervalMs > 0) ghLastIntervalMs = intervalMs;
-    $('ghAutoPull').checked = enabled;
-    if (enabled) {
-      sel.value = ensureGhIntervalOption(intervalMs);
-    } else {
-      sel.value = '0';
-    }
-    const last = data.lastRunAt ? fmtTime(data.lastRunAt) : '尚未拉取';
-    $('ghSyncHint').textContent = `已保存音源文件 ${data.tracked || 0} 个｜定时检查：${enabled ? '开启（' + ghIntervalLabel(intervalMs) + '）' : '已停止后续定时'}｜上次拉取：${last}`;
-    ghShowRate(data.rate, data.mirrors);
-    if (data.analysis) ghRenderAnalysisBatch(data.analysis);
-    if (data.harvest && (data.harvest.running || data.harvest.queued)) ensureHarvestWatch();
-    if (data.analysis && data.analysis.running) ensureAnalysisBatchWatch();
-  } catch (e) {}
-}
+$('ghaRefreshBtn').onclick = () => ghaRefresh();
+$('ghaRemoveBtn').onclick = () => ghaRemove();
 
-async function ghSaveAuto(enabled, intervalMs, doneText) {
-  try {
-    const body = enabled ? { enabled: true, intervalMs: Number(intervalMs) || ghLastIntervalMs } : { enabled: false };
-    await api('/api/github/auto', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    if (enabled) ghLastIntervalMs = body.intervalMs;
-    await ghRefreshSync();
-    toast(doneText || (enabled ? `定时拉取已开启（${ghIntervalLabel(body.intervalMs)}）` : '已停止后续定时拉取'));
-  } catch (e) {
-    toast(e.message, true);
-    await ghRefreshSync();
-  }
-}
-
-$('ghDiscoverBtn').onclick = ghDiscover;
-$('ghAnalyzeResultsBtn').onclick = () => {
-  if (!ghLastDiscoverItems.length) return;
-  ghStartBatchAnalysis({ repos: ghLastDiscoverItems.map(item => item.fullName) });
-};
-$('ghAnalyzeMissingBtn').onclick = () => ghStartBatchAnalysis({ onlyMissing: true });
-$('ghCleanUnanalyzedBtn').onclick = ghCleanUnanalyzed;
-$('ghStopAnalysisBtn').onclick = ghStopBatchAnalysis;
-$('ghPullBtn').onclick = ghPull;
-$('ghManualAnalyzeBtn').onclick = () => ghAnalyzeRepo($('ghManualRepo').value, $('ghManualAnalyzeBtn'));
-$('ghManualRepo').addEventListener('keydown', event => {
-  if (event.key === 'Enter') {
-    event.preventDefault();
-    ghAnalyzeRepo($('ghManualRepo').value, $('ghManualAnalyzeBtn'));
-  }
-});
-$('ghSelectAllBtn').onclick = () => {
-  const boxes = Array.from(document.querySelectorAll('#ghAnalysis [data-gh-select]')).filter(box => !box.disabled);
-  const allChecked = boxes.length > 0 && boxes.every(box => box.checked);
-  boxes.forEach(box => { box.checked = !allChecked; });
-  ghRefreshSelectionState();
-};
-$('ghImportSelectedBtn').onclick = ghImportSelected;
-$('ghAnalysisClearBtn').onclick = ghClearAnalysis;
-$('ghAutoPull').onchange = () => {
-  const enabled = $('ghAutoPull').checked;
-  const current = Number($('ghPullInterval').value);
-  const interval = enabled ? (current > 0 ? current : ghLastIntervalMs) : 0;
-  ghSaveAuto(enabled, interval);
-};
-$('ghPullInterval').onchange = () => {
-  const interval = Number($('ghPullInterval').value);
-  if (!interval) {
-    $('ghAutoPull').checked = false;
-    ghSaveAuto(false, 0);
-    return;
-  }
-  const wasEnabled = $('ghAutoPull').checked;
-  $('ghAutoPull').checked = true;
-  ghSaveAuto(true, interval, wasEnabled ? '拉取间隔已更新' : null);
-};
-ghRefreshSync();
-ghRefreshSelectionState();
-
-const fmtDay = ts => {
-  if (!ts) return '—';
-  const d = new Date(ts);
-  const p = n => String(n).padStart(2, '0');
-  return `${d.getMonth() + 1}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
-};
-
-async function loadRepoRegistry() {
-  try {
-    const data = await api('/api/github/repos');
-    renderRepoRegistry(data);
-  } catch (e) {}
-}
-
-function renderRepoRegistry(data) {
-  const list = (data && data.items) || [];
-  ghRegistryItems = list;
-  const hint = $('ghRegistryHint');
-  const wrap = $('ghRegistry');
-  if (!hint || !wrap) return;
-  const saved = list.filter(item => Number(item.originCount) > 0).length;
-  const sources = list.reduce((sum, item) => sum + (Number(item.originCount) || 0), 0);
-  const missing = list.filter(item => !ghHasAnalysis(item) && !ghAnalysisFailed(item)).length;
-  const failedCount = list.filter(item => ghAnalysisFailed(item)).length;
-  if (!list.length) {
-    hint.textContent = '已收录仓库：0 个。先在上方检索，或手动输入仓库地址后点「分析该仓库」。';
-    wrap.innerHTML = '';
-    ghUpdateAnalysisControls(ghLastAnalysisJob);
-    return;
-  }
-  hint.textContent = `已收录仓库：${list.length} 个，其中 ${saved} 个已导入过音源（共 ${sources} 个音源文件）${missing ? `｜未分析 ${missing} 个` : ''}${failedCount ? `｜分析失败 ${failedCount} 个` : ''}${!missing && !failedCount ? '｜全部已分析' : ''}。定时检查只更新已导入并登记来源的音源。`;
-  const rows = list.map(item => {
-    const analysis = item.analysis || null;
-    const failedAnalysis = ghAnalysisFailed(item);
-    const scripts = analysis ? (analysis.items || []) : [];
-    const usable = scripts.filter(s => s.valid && s.probe && s.probe.ok);
-    const best = usable.slice().sort((a, b) => (b.score || 0) - (a.score || 0))[0];
-    const failMessage = failedAnalysis ? String((item.analysisError && item.analysisError.message) || '分析失败') : '';
-    const caps = best
-      ? qualityBadges(best.probe.platforms)
-      : `<span class="badge bad"${failMessage ? ` title="${esc(failMessage)}"` : ''}>${failedAnalysis ? '分析失败' : (analysis ? '无可用脚本' : '未分析')}</span>`;
-    const analyzed = analysis ? `上次分析 ${fmtDay(analysis.at)}` : (failedAnalysis ? '分析失败（无 .js）' : '未分析');
-    const tracked = Number(item.originCount) || 0;
-    const lastPull = item.lastPullAt ? `｜上次检查 ${fmtDay(item.lastPullAt)}` : '';
-    const state = tracked
-      ? `已导入 ${tracked} 个音源${lastPull}`
-      : '尚未导入音源';
-    return `<tr>
-      <td><a href="${esc(safeHttpUrl(item.htmlUrl) || safeHttpUrl('https://github.com/' + item.fullName) || '#')}" target="_blank" rel="noopener">${esc(item.fullName)}</a>
-        <div class="src-file">★${item.stars || 0}｜${state}｜${analyzed}${analysis ? `｜${usable.length}/${scripts.length} 个可用` : ''}${failMessage ? `｜${esc(failMessage.slice(0, 80))}` : ''}</div></td>
-      <td>${caps}</td>
-      <td style="white-space:nowrap">
-        <button class="btn ghost small" data-reg-analyze="${esc(item.fullName)}">${failedAnalysis ? '重试' : (analysis ? '重新分析' : '分析')}</button>
-        ${tracked ? `<button class="btn ghost small" data-reg-pull="${esc(item.fullName)}">检查更新</button>` : ''}
-        <button class="btn ghost small" data-reg-remove="${esc(item.fullName)}" title="只移除仓库记录，不删除已保存音源">移除</button>
-      </td>
-    </tr>`;
-  }).join('');
-  wrap.innerHTML = `<div class="table-wrap"><table class="res gh-registry">
-    <thead><tr><th>仓库</th><th>上次分析的音质能力</th><th></th></tr></thead>
-    <tbody>${rows}</tbody>
-  </table></div>`;
-  wrap.querySelectorAll('button[data-reg-analyze]').forEach(btn => {
-    btn.onclick = () => ghAnalyzeRepo(btn.getAttribute('data-reg-analyze'), btn);
-  });
-  wrap.querySelectorAll('button[data-reg-pull]').forEach(btn => {
-    btn.onclick = () => ghPullRepo(btn.getAttribute('data-reg-pull'), btn);
-  });
-  wrap.querySelectorAll('button[data-reg-remove]').forEach(btn => {
-    btn.onclick = async () => {
-      if (btn.disabled) return;
-      const label = btn.textContent;
-      btn.disabled = true;
-      btn.textContent = '移除中…';
-      try {
-        const data = await api('/api/github/repos/remove', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ repo: btn.getAttribute('data-reg-remove') }),
-        });
-        toast(data && data.removed ? '已移除仓库记录；已保存的音源不受影响' : '记录已不存在，已刷新列表');
-        await loadRepoRegistry();
-      } catch (e) {
-        toast(e.message, true);
-        if (btn.isConnected) { btn.disabled = false; btn.textContent = label; }
-      }
-    };
-  });
-  ghUpdateAnalysisControls(ghLastAnalysisJob);
-}
-
-loadRepoRegistry();
-
-// 检索后后端会自动分析并导入，这里轮询状态把进度显示出来。
-// 页面刷新时 ghRefreshSync 会重新调用 ensureHarvestWatch，恢复后台任务的进度。
-function ensureHarvestWatch() {
-  if (harvestWatching) return;
-  harvestWatching = true;
-  watchHarvest()
-    .catch(() => {})
-    .finally(() => { harvestWatching = false; });
-}
-
-async function watchHarvest() {
-  const deadline = Date.now() + 8 * 60 * 1000;
-  let last = null;
-  while (Date.now() < deadline) {
-    let st;
-    try { st = await api('/api/github/status'); } catch (e) { return; }
-    const h = st.harvest || null;
-    last = h;
-    if (!h || !(h.running || h.queued)) {
-      if (h && h.finishedAt && (h.totalRepos || h.imported.length || h.failed.length)) {
-        const names = h.imported.map(item => item.name + (item.version ? ' ' + item.version : '')).join('、');
-        const failed = h.failed || [];
-        const doneText = `自动分析完成：导入 ${h.imported.length} 个音源${names ? '（' + names + '）' : ''}${failed.length ? `，${failed.length} 个失败` : ''}；已跳过 ${h.skipped || 0} 个重复/低质脚本`;
-        await loadState().catch(() => {});
-        await loadRepoRegistry();
-        await ghRefreshSync();
-        // ghRefreshSync 会写通用的定时拉取提示，完成摘要必须放在它之后，否则会被覆盖。
-        ghStatus(doneText);
-      }
-      return;
-    }
-    $('ghSyncHint').textContent = `自动分析中 ${h.repoIndex}/${h.totalRepos}：${h.currentRepo || ''}${h.currentScript ? ' · ' + h.currentScript : ''}｜已导入 ${h.imported.length} 个`;
-    await new Promise(resolve => setTimeout(resolve, 2500));
-  }
-  if (last && (last.running || last.queued)) {
-    $('ghSyncHint').textContent = '自动分析仍在后台运行，可稍后刷新页面查看结果。';
-  }
-}
-
-function renderDisabled() {
-  const card = $('disabledCard');
-  const list = state.disabled || [];
-  const jump = $('srcDisabledBtn');
-  if (jump) {
-    jump.style.display = list.length ? '' : 'none';
-    jump.textContent = showDisabled ? `隐藏已停用 ${list.length} 个` : `已停用 ${list.length} 个`;
-    jump.classList.toggle('primary', showDisabled);
-    jump.classList.toggle('ghost', !showDisabled);
-  }
-  card.hidden = !showDisabled || !list.length;
-  const title = card.querySelector('h2');
-  if (title) title.textContent = `已停用音源${list.length ? `（${list.length}）` : ''}`;
-  if (!list.length) { $('disabledList').innerHTML = ''; return; }
-  $('disabledList').innerHTML = `<div class="table-wrap"><table class="res">
-    <thead><tr><th>音源</th><th>大小</th><th>停用原因</th><th>停用时间</th><th></th></tr></thead>
-    <tbody>${list.map(item => {
-      const job = autoJobOf(item.name);
-      const reason = job && job.phase === 'quarantined' ? '自动体检未通过' : '手动停用 / 重复清理';
-      return `<tr>
-      <td>${esc(item.name)}</td>
-      <td>${fmtSize(item.size)}</td>
-      <td>${esc(reason)}</td>
-      <td>${fmtTime(item.mtime)}</td>
-      <td><button class="btn ghost small" data-enable="${esc(item.name)}">恢复</button>
-        <button class="btn danger small" data-remove-disabled="${esc(item.name)}">删除</button></td>
-    </tr>`;
-    }).join('')}</tbody>
-  </table></div>`;
-  $('disabledList').querySelectorAll('button[data-remove-disabled]').forEach(btn => {
-    btn.onclick = async () => {
-      const name = btn.getAttribute('data-remove-disabled');
-      if (!confirm('永久删除停用音源「' + name + '」？删除后无法恢复。')) return;
-      try {
-        await api('/api/sources/delete', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name, disabled: true }),
-        });
-        toast('已删除：' + name);
-        await loadState();
-      } catch (e) { toast(e.message, true); }
-    };
-  });
-  $('disabledList').querySelectorAll('button[data-enable]').forEach(btn => {
-    btn.onclick = async () => {
-      try {
-        await api('/api/sources/enable', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name: btn.getAttribute('data-enable') }),
-        });
-        toast('已恢复：' + btn.getAttribute('data-enable'));
-        await loadState();
-      } catch (e) { toast(e.message, true); }
-    };
-  });
-}
-
-// 统一入口：/api/github/discover 检索后由服务端自动分析、自动导入，前端只负责展示结果与拉取状态。
 $('ghPruneBtn').onclick = async () => {
   if (!confirm('把所有最近测试“全失败”的音源移到 .disabled/？可随时恢复。')) return;
   try {
@@ -1739,7 +1099,6 @@ $('ghPruneBtn').onclick = async () => {
     await loadState();
   } catch (e) { toast(e.message, true); }
 };
-
 // ---- 音源版本检查与直链更新 ----
 const updateModalMask = $('updateModalMask');
 

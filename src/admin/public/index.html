@@ -357,13 +357,13 @@ table.res.test-matrix{width:max-content;min-width:0;table-layout:auto}
   </div>
 </div>
 
-<!-- ===== 在线音源 ===== -->
+<!-- ===== 在线音源（GitHub 自动检索） ===== -->
 <div class="modal-mask" id="onlineModalMask" hidden>
   <div class="modal wide online-modal" role="dialog" aria-modal="true" aria-labelledby="onlineModalTitle">
     <div class="modal-head">
       <div>
         <h3 id="onlineModalTitle">在线音源</h3>
-        <p class="modal-sub">检索后自动分析并导入可用脚本；也可以手动分析单个仓库，或只导入勾选的脚本。</p>
+        <p class="modal-sub">按设定时间自动检索 GitHub 音源仓库：分析脚本、并发实测，只把能用的音源导入项目，并记录来源仓库。</p>
       </div>
       <button class="x" type="button" data-close="onlineModalMask" aria-label="关闭">×</button>
     </div>
@@ -371,68 +371,52 @@ table.res.test-matrix{width:max-content;min-width:0;table-layout:auto}
       <div class="gh-section">
         <div class="runtime-toolbar">
           <div>
-            <h3>1. 发现仓库</h3>
-            <p class="sub">检索只消耗少量 GitHub API 额度；也可以直接贴仓库地址，完全绕过搜索接口。</p>
+            <h3>1. 自动检索</h3>
+            <p class="sub">到点自动跑一轮：检索仓库 → 分析脚本 → 并发测试 → 导入可用音源。也可以随时手动点“立即检索”。</p>
           </div>
           <div class="row">
-            <button class="btn" id="ghAnalyzeResultsBtn" disabled>重新分析全部结果</button>
-            <button class="btn primary" id="ghDiscoverBtn">检索候选仓库</button>
+            <button class="btn danger small" id="ghaStopBtn" hidden>停止</button>
+            <button class="btn primary" id="ghaScanBtn">立即检索</button>
           </div>
         </div>
-        <div class="gh-manual">
-          <input id="ghManualRepo" type="text" autocomplete="off" spellcheck="false" placeholder="owner/repo 或 https://github.com/owner/repo" aria-label="手动输入 GitHub 仓库" />
-          <button class="btn" id="ghManualAnalyzeBtn">分析该仓库</button>
+        <div class="gha-settings">
+          <label class="check-label"><input type="checkbox" id="ghaEnabled" /> 定时自动检索</label>
+          <label class="gha-field">时间点
+            <input id="ghaTimes" type="text" autocomplete="off" spellcheck="false" placeholder="03:00, 15:00" aria-label="自动检索时间点，可填多个" />
+          </label>
+          <label class="gha-field">并发
+            <input id="ghaConcurrency" type="number" min="1" max="8" step="1" aria-label="并发测试数" />
+          </label>
+          <label class="gha-field">每轮仓库数
+            <input id="ghaRepoLimit" type="number" min="1" max="30" step="1" aria-label="每轮最多检索的仓库数" />
+          </label>
+          <label class="gha-field">每库脚本数
+            <input id="ghaScriptLimit" type="number" min="1" max="12" step="1" aria-label="每个仓库最多分析导入的脚本数" />
+          </label>
+          <label class="check-label"><input type="checkbox" id="ghaRefreshTracked" /> 同时检查已记录仓库的更新</label>
+          <button class="btn small" id="ghaSaveBtn">保存设置</button>
         </div>
-        <div class="status-line" id="ghDiscoverStatus" role="status" aria-live="polite">就绪。先检索候选，或在上面手动输入仓库地址。</div>
-        <div class="status-line gh-rate" id="ghRateStatus" role="status" aria-live="polite"></div>
-        <div id="ghResults"></div>
+        <div class="status-line" id="ghaStateLine" role="status" aria-live="polite">正在读取状态…</div>
+        <div class="gha-progress" id="ghaProgress" hidden>
+          <div class="gha-bar"><span id="ghaBarFill"></span></div>
+          <div class="gha-progress-text" id="ghaProgressText">—</div>
+        </div>
+        <div class="gha-imported" id="ghaImported"></div>
       </div>
       <div class="gh-section">
         <div class="runtime-toolbar">
           <div>
-            <h3>2. 脚本清单与导入</h3>
-            <p class="sub">检索会自动导入可用脚本；这里也可以手动勾选导入，已跟踪的脚本不会重复导入。</p>
+            <h3>2. 已记录仓库</h3>
+            <p class="sub">勾选后可以批量重新拉取：既检查已跟踪脚本有没有更新，也把仓库里新出现的可用脚本导进来。删除只移除记录，不删除已导入的音源。</p>
           </div>
           <div class="row">
-            <button class="btn ghost small" id="ghAnalysisClearBtn" disabled>清空</button>
-            <button class="btn small" id="ghSelectAllBtn" disabled>全选可用</button>
-            <button class="btn primary small" id="ghImportSelectedBtn" disabled>导入选中</button>
+            <button class="btn ghost small" id="ghaSelectAllBtn">全选</button>
+            <button class="btn small" id="ghaRefreshBtn" disabled>批量重新拉取</button>
+            <button class="btn danger small" id="ghaRemoveBtn" disabled>删除选中</button>
           </div>
         </div>
-        <div class="status-line" id="ghAnalysisStatus" role="status" aria-live="polite">先检索或手动输入仓库；结果会列在这里，可一键分析全部结果。</div>
-        <div id="ghAnalysis"></div>
-      </div>
-      <div class="gh-section">
-        <div class="runtime-toolbar">
-          <div>
-            <h3>3. 已收录仓库与更新</h3>
-            <p class="sub">未分析记录会随检索自动分析；也可以在这里补跑，不需要的未分析记录可以一次清理，只移除记录，不删除已保存音源。</p>
-          </div>
-          <div class="row">
-            <button class="btn primary small" id="ghAnalyzeMissingBtn" disabled>分析未分析</button>
-            <button class="btn ghost small" id="ghCleanUnanalyzedBtn" disabled>清理未分析</button>
-            <button class="btn danger small" id="ghStopAnalysisBtn" hidden>停止分析</button>
-          </div>
-        </div>
-        <div class="runtime-toolbar gh-secondary-toolbar">
-          <div></div>
-          <div class="row">
-            <button class="btn" id="ghPullBtn">更新全部已跟踪音源</button>
-            <label class="check-label"><input type="checkbox" id="ghAutoPull" /> 定时检查</label>
-            <select id="ghPullInterval" aria-label="定时检查频率">
-              <option value="0">停止后续定时检查</option>
-              <option value="3600000">每 1 小时</option>
-              <option value="21600000">每 6 小时</option>
-              <option value="43200000">每 12 小时</option>
-              <option value="86400000">每天</option>
-            </select>
-          </div>
-        </div>
-        <div class="status-line" id="ghPullStatus" role="status" aria-live="polite">就绪。已跟踪仓库可以单独检查上游更新。</div>
-        <div class="status-line" id="ghAnalysisBatchStatus" role="status" aria-live="polite"></div>
-        <div class="status-line" id="ghSyncHint" role="status" aria-live="polite"></div>
-        <div class="status-line" id="ghRegistryHint" role="status" aria-live="polite"></div>
-        <div id="ghRegistry"></div>
+        <div class="status-line" id="ghaRepoStatus" role="status" aria-live="polite"></div>
+        <div id="ghaRepos"></div>
       </div>
     </div>
   </div>

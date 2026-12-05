@@ -27,29 +27,23 @@ test('管理台保留原生静态资源并提供完整的标签页语义', () =>
 	assert.doesNotMatch(html, /<(?:script|link)[^>]+(?:src|href)="https?:\/\//)
 })
 
-test('在线音源提供手动仓库、批量分析和逐条勾选导入', () => {
-	for (const id of ['ghManualRepo', 'ghManualAnalyzeBtn', 'ghRateStatus', 'ghAnalysis', 'ghAnalysisStatus', 'ghSelectAllBtn', 'ghImportSelectedBtn', 'ghAnalysisClearBtn', 'ghAnalyzeResultsBtn', 'ghAnalyzeMissingBtn', 'ghCleanUnanalyzedBtn', 'ghStopAnalysisBtn']) {
+test('在线音源提供自动检索、时间设定、批量重新拉取和删除记录', () => {
+	for (const id of ['ghaScanBtn', 'ghaStopBtn', 'ghaEnabled', 'ghaTimes', 'ghaConcurrency', 'ghaRepoLimit', 'ghaScriptLimit', 'ghaRefreshTracked', 'ghaSaveBtn', 'ghaStateLine', 'ghaProgress', 'ghaRepos', 'ghaSelectAllBtn', 'ghaRefreshBtn', 'ghaRemoveBtn']) {
 		assert.ok(html.includes(`id="${id}"`), `缺少在线音源控件 ${id}`)
 	}
-	assert.match(html, /检索后自动分析并导入可用脚本/)
-	assert.match(html, /分析未分析/)
-	assert.match(html, /清理未分析/)
-	assert.match(script, /data-repo-analyze/)
-	assert.match(script, /data-gh-select/)
-	assert.match(script, /data-gh-import-one/)
-	assert.match(script, /function ghAnalyzeRepo/)
-	assert.match(script, /function ghStartBatchAnalysis/)
-	assert.match(script, /remove-unanalyzed/)
-	assert.match(script, /ghShowInvalid/)
-	assert.match(script, /function ghImportPaths/)
-	assert.match(script, /ghShowRate/)
-	assert.match(script, /candidateTotal/)
-	assert.match(script, /命中 15 分钟检索缓存/)
-	assert.match(html, /导入后自动解析能力并体检/)
-	assert.match(script, /function autoJobOf/)
-	assert.match(script, /function scheduleAutoRefresh/)
-	assert.match(script, /function ghWatchHarvest/)
-	assert.match(script, /autoImport: true/)
+	assert.match(html, /定时自动检索/)
+	assert.match(html, /立即检索/)
+	assert.match(html, /批量重新拉取/)
+	assert.match(html, /只移除记录，不删除已导入的音源/)
+	assert.match(script, /\/api\/github\/auto\/state/)
+	assert.match(script, /\/api\/github\/auto\/scan/)
+	assert.match(script, /\/api\/github\/auto\/refresh/)
+	assert.match(script, /\/api\/github\/auto\/settings/)
+	assert.match(script, /\/api\/github\/auto\/remove/)
+	assert.match(script, /function ghaRenderRepos/)
+	assert.match(script, /function ghaStartPoll/)
+	assert.match(script, /data-gha-repo/)
+	assert.match(script, /data-gha-refresh/)
 })
 
 test('音源卡片显示元数据提示，管理端口不再写死', () => {

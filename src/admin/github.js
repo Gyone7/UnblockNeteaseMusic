@@ -547,7 +547,9 @@ const analyzeRepo = async (options = {}) => {
 	const existedBefore = Boolean(findRepoKey(readRepoRegistry(), repo))
 	const skipIfMissing = Boolean(options.skipIfMissing)
 	const cacheKey = `analyze:${repo}:${options.branch ? encodeURIComponent(options.branch) : 'auto'}`
-	const cached = cacheGet(cacheKey)
+	// 定时检索/批量重新拉取必须看到仓库的最新内容；自动任务传 refresh:true
+	// 绕开 15 分钟缓存，普通点按仍然走缓存省额度。
+	const cached = options.refresh ? null : cacheGet(cacheKey)
 	if (cached) {
 		// A cached analysis of a newly-typed repo still needs to create its
 		// registry record; an existing record removed mid-flight must stay gone.
@@ -1234,6 +1236,7 @@ module.exports = {
 	storedAnalysis,
 	harvestSnapshot,
 	autoHarvest,
+	readOrigins,
 	__testing: {
 		fetchDownload,
 		probeContent,
