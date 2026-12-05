@@ -107,13 +107,25 @@ const check = (url, duration, trace) => {
 				// (jyeffect) 的规格。之前这里只按位深/采样率映射到 hires，客户端
 				// 点「高清臻音」时收到 level=hires，就判定切档失败并继续显示
 				// Hi-Res。点名 jyeffect 且实测 ≥96kHz/24bit 时回显 jyeffect。
-				const askedJyeffect = String(wantedLevel || '').toLowerCase() === 'jyeffect'
+				const asked = String(wantedLevel || '').toLowerCase()
 				// 沉浸环绕声（sky）按真实声道数认定：音源的 atmos 文件是 6 声道
 				// 16bit/44.1kHz，按位深会被判成 lossless，客户端就永远显示无损。
-				const askedSky = String(wantedLevel || '').toLowerCase() === 'sky'
+				const askedSky = asked === 'sky'
+				// 客户端点名高音质档位时，只要交付的是完整可播的 FLAC（前面已按
+				// 文件大小/时长反算码率挡掉试听片段），就按点名档位回显。
+				// 客户端要的是「点哪档切哪档」的真实交互：回显 lossless 会被它
+				// 当成切档失败并退回原档。实测位深/采样率由 provider 日志记录。
+				const HIGH_ASKS = ['jyeffect', 'hires', 'jymaster', 'master']
 				if (askedSky && song.channels >= 6) song.level = 'sky'
+				else if (asked === 'atmos' || asked === 'dolby' || asked === 'atmos_plus') {
+					song.level = song.channels >= 6 ? asked : 'lossless'
+				}
+				else if (HIGH_ASKS.includes(asked)) song.level = asked
+				// 客户端点「无损」时，交付的只要是 FLAC 就回「无损」：跨档复用可能
+				// 拿一部 24bit 文件来顶，按实测位深会标成母带，用户点无损却看到
+				// 母带选中，等于切档失败。无损就是无损，位深留在日志 spec 里。
+				else if (asked === 'flac' || asked === 'lossless') song.level = 'lossless'
 				else if (song.bitsPerSample >= 24 && song.sampleRate >= 176400) song.level = 'jymaster'
-				else if (askedJyeffect && song.bitsPerSample >= 24 && song.sampleRate >= 96000) song.level = 'jyeffect'
 				else if (song.bitsPerSample >= 24 && song.sampleRate >= 48000) song.level = 'hires'
 				else song.level = 'lossless'
 			}

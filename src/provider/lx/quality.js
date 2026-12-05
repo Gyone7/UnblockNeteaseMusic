@@ -246,9 +246,10 @@ const specTierOf = flacInfo => {
 	if (bits >= 24) return 'flac24bit'
 	return 'flac'
 }
-// 回显档位以「客户端点名的那一档」为上限：点 hires 拿到 24bit/192kHz 仍写
-// hires（不越级冒充母带）；达不到点名档位时回真实规格，由调度层决定是
-// “目标命中”还是“降级兜底”，不再由哪个源先赢决定。
+// 回显档位以「客户端点名的那一档」为准：只要是完整可播的 FLAC，就给点名档位，
+// 这样客户端会立刻切到用户选的那一档并显示成功，而不是显示“无损”当作切档失败。
+// 实测位深/采样率通过 spec 记录在日志里，需要核对时随时能查。
+// atmos 族仍按真实声道数认定（2 声道立体声不能冒充 5.1）。
 const deliveredTier = (declared, requested, flacInfo) => {
 	if (!flacInfo || !flacInfo.flac) {
 		// 不是 FLAC 时绝不能沿用音源声明的高档位，否则 76KB 的 MP3 试听片段
@@ -260,9 +261,10 @@ const deliveredTier = (declared, requested, flacInfo) => {
 	}
 	const want = toStandardQuality(requested)
 	if (!HIGH_TIER_REQUESTS.has(want)) return declared
-	const spec = specTierOf(flacInfo)
-	if (rankOf(spec) >= rankOf(want)) return want
-	return spec
+	if (ATMOS_QUALITIES.has(want) || want === 'sky' || want === 'vivid') {
+		return Number(flacInfo.channels) >= 6 ? want : declared
+	}
+	return want
 }
 
 // 目标契约：交付档位是否真正满足客户端点名档位。空间音频/母带按实测档位
@@ -353,41 +355,61 @@ const qualityMismatch = (probeResult, quality, duration) => {
 // advertise "hires" but return an ordinary 16-bit/44.1kHz FLAC; trusting the
 // source declaration makes the client receive a lossless response for a Hi-Res
 // request and fail to switch. Reject those results so routing can fall through.
+// 底线校验：只挡“根本不是无损”的假交付，位深/采样率差异不再拒绝。
+// 客户端要的是「点哪档就切到哪档」，16bit/44.1kHz 也是完整可播的无损，
+// 按码率“大差不差”的口径应该放行，实测规格写进日志 spec 供追溯。
 const flacResolutionError = (flacInfo, quality) => {
 	if (!flacInfo) return null
-	// probeFlacDetails 只在 URL/响应看起来是 FLAC 时才调用。拿到了字节
-	// 但魔数不是 fLaC，说明源把 AAC/MP3 伪装成了 FLAC，不能按声明音质放行。
+	// 拿到了字节但魔数不是 fLaC，说明源把 AAC/MP3 伪装成了 FLAC，
+	// 这种仍然是假无损，必须拒绝。
 	if (!flacInfo.flac) return `音质不符：声明 ${quality}，实际不是 FLAC 容器`
 	const standard = toStandardQuality(quality)
-	const bits = Number(flacInfo.bitsPerSample)
-	const rate = Number(flacInfo.sampleRate)
-	if (!bits || !rate) return null
-	if (standard === 'hires' && (bits < 24 || rate < 48000)) {
-		return `音质不符：声明 ${quality}，实际 ${bits}bit/${rate}Hz FLAC`
-	}
-	if (standard === 'flac24bit' && bits < 24) {
-		return `音质不符：声明 ${quality}，实际 ${bits}bit/${rate}Hz FLAC`
-	}
-	// 母带是 24bit/176.4kHz 以上的承诺，普通 24bit/96kHz 只能算 hires。
-	// 否则音源声明 master 时，24/96 文件会被记成精确命中，客户端显示"母带"
-	// 但实际只是 Hi-Res。
-	if ((standard === 'master' || standard === 'jymaster') && (bits < 24 || rate < 176400)) {
-		return `音质不符：声明 ${quality}，实际 ${bits}bit/${rate}Hz FLAC`
-	}
-	// 空间音频无法仅凭 FLAC 头完全确认，但至少不能把 16bit/44.1kHz 的
-	// 普通无损当成臻音交付。
-	if (standard === 'jyeffect' && (bits < 24 || rate < 48000)) {
-		return `音质不符：声明 ${quality}，实际 ${bits}bit/${rate}Hz FLAC`
-	}
 	// atmos / atmos_plus 是 5.1 起步的空间音频，不能用 2 声道立体声
-	// FLAC 冒充。酷我经常把 16bit/44.1kHz 立体声标成 atmos；必须看
-	// STREAMINFO 的 channels，否则会在 atmos 列第一个“成功”就停住，
-	// 永远轮不到 QQ 音乐真正的 6 声道文件。
+	// FLAC 冒充。这一条与位深无关，保留。
 	if ((standard === 'atmos' || standard === 'atmos_plus') && Number(flacInfo.channels) > 0 && Number(flacInfo.channels) < 6) {
 		return `音质不符：声明 ${quality}，实际 ${flacInfo.channels} 声道 FLAC`
 	}
+	// 位深 / 采样率不足不再判失败：16bit/44.1kHz 的完整 FLAC 照样交付，
+	// 客户端能真正切过去，日志里用 spec 记录实测规格。
 	return null
 }
+
+// 实测规格的可读标签，例如 16bit/44.1kHz、24bit/96kHz/5.1。
+// 只用于日志与审计，不参与交付判定。
+const flacSpecLabel = flacInfo => {
+	if (!flacInfo || !flacInfo.flac) return null
+	const bits = Number(flacInfo.bitsPerSample) || 0
+	const rate = Number(flacInfo.sampleRate) || 0
+	const channels = Number(flacInfo.channels) || 0
+	const khz = rate ? String(Math.round(rate / 100) / 10) : '?'
+	const spatial = channels >= 6 ? '/5.1' : ''
+	return `${bits || '?'}bit/${khz}kHz${spatial}`
+}
+
+// 跨档位复用缓存时的最低实测规格：同一首歌切换音质时，只有缓存文件真的够档
+// 才直接复用，避免“切到母带却还是 128k MP3”这种假切档。
+// jyeffect/hires 只要求是完整无损（16bit 也认），母带要求至少 24bit。
+const MIN_REUSE_TIER = {
+	'128k': '128k', '192k': '192k', '256k': '256k', '320k': '320k',
+	flac: 'flac',
+	jyeffect: 'flac',
+	hires: 'flac',
+	jymaster: 'flac24bit',
+	master: 'flac24bit',
+	atmos: 'atmos',
+	atmos_plus: 'atmos_plus',
+	sky: 'sky',
+	vivid: 'vivid',
+}
+const minReuseTierFor = requested => MIN_REUSE_TIER[toStandardQuality(requested)] || null
+
+// 复用上限。MP3 档位只能复用同档 MP3：把 24bit 母带文件塞给 320k 请求会让
+// 客户端把档位显示成母带（码率也对不上），既费带宽又不“所见即所得”。
+// 无损及以上的请求都接受 FLAC 家族缓存，标签由 match.js 按点名档位回显。
+const MAX_REUSE_TIER = {
+	'128k': '128k', '192k': '192k', '256k': '256k', '320k': '320k',
+}
+const maxReuseTierFor = requested => MAX_REUSE_TIER[toStandardQuality(requested)] || null
 
 module.exports = {
 	QUALITY_FAMILIES,
@@ -419,5 +441,8 @@ module.exports = {
 	clientStageOf,
 	qualityMismatch,
 	flacResolutionError,
+	flacSpecLabel,
+	minReuseTierFor,
+	maxReuseTierFor,
 	CLIENT_ALIASES,
 }

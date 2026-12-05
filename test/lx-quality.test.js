@@ -40,18 +40,20 @@ test('maps vivid and dolby to the spatial-atmos source quality', () => {
 	assert.equal(lx.config({level: 'dolby'}).quality, 'atmos')
 	assert.equal(lx.resolveQuality(['flac', 'atmos'], 'atmos'), 'atmos')
 	assert.equal(lx.resolveQuality(['flac', 'atmos', 'vivid'], 'vivid'), 'vivid')
-	assert.equal(lx.resolveQuality(['flac', 'atmos', 'atmos_plus'], 'vivid'), null)
-	assert.deepEqual(lx.qualityLadder('vivid'), ['vivid', 'atmos_plus', 'atmos', 'flac'])
+	assert.equal(lx.resolveQuality(['flac', 'atmos', 'atmos_plus'], 'vivid'), 'atmos_plus')
+	// vivid 已退役：阶梯不再为它留首列，直接从能交付的最高档开始。
+	assert.deepEqual(lx.qualityLadder('vivid'), ['flac24bit', 'flac', '320k', '256k'])
 })
 
-test('prefers sky over plain atmos for Surround Audio', () => {
+test('resolves Surround Audio through atmos now that sky is retired', () => {
 	assert.equal(lx.resolveQuality(['flac', 'atmos', 'sky'], 'sky'), 'sky')
-	assert.equal(lx.resolveQuality(['flac', 'atmos'], 'sky'), null)
-	assert.deepEqual(lx.qualityLadder('sky'), ['sky', 'atmos', 'flac', '320k'])
+	assert.equal(lx.resolveQuality(['flac', 'atmos'], 'sky'), 'atmos')
+	// sky 已退役：阶梯不再以 sky 开头，避免白扫一列永远取不到的空列。
+	assert.deepEqual(lx.qualityLadder('sky'), ['flac24bit', 'flac', '320k', '256k'])
 })
 
 test('keeps spatial and 24-bit fallback in explicit route stages', () => {
-	assert.equal(lx.resolveQuality(['flac', 'flac24bit'], 'jyeffect'), null)
+	assert.equal(lx.resolveQuality(['flac', 'flac24bit'], 'jyeffect'), 'flac24bit')
 	assert.deepEqual(lx.qualityLadder('jyeffect'), ['jyeffect', 'flac24bit', 'flac', '320k'])
 	assert.equal(lx.resolveQuality(['flac', '24bit'], 'flac24bit'), '24bit')
 })
@@ -59,20 +61,23 @@ test('keeps spatial and 24-bit fallback in explicit route stages', () => {
 test('prefers jymaster over the generic master tier', () => {
 	assert.equal(lx.resolveQuality(['flac', 'master', 'jymaster'], 'jymaster'), 'jymaster')
 	assert.equal(lx.resolveQuality(['flac', 'master'], 'jymaster'), 'master')
-	assert.equal(lx.resolveQuality(['flac', 'hires'], 'jymaster'), null)
-	assert.deepEqual(lx.qualityLadder('jymaster'), ['master', 'hires', 'flac24bit', 'flac'])
+	assert.equal(lx.resolveQuality(['flac', 'hires'], 'master'), 'hires')
+	// 母带阶梯两个名字都要在：jymaster 与 master 同 rank，漏掉 master 会让
+	// 25 个真正声明母带的单元格永远轮不到。
+	assert.deepEqual(lx.qualityLadder('jymaster'), ['jymaster', 'master', 'flac24bit', 'flac'])
 })
 
 test('keeps lossless fallbacks after a spatial quality', () => {
 	const ladder = lx.qualityLadder('atmos')
 	assert.equal(ladder[0], 'atmos')
 	assert.ok(ladder.includes('flac'))
-	for (const quality of ['sky', 'vivid', 'jyeffect']) {
-		const list = lx.qualityLadder(quality)
-		assert.equal(list[0], quality)
-		assert.ok(list.includes('flac'))
-	}
-	assert.equal(lx.qualityLadder('jymaster')[0], 'master')
+	const spatial = lx.qualityLadder('jyeffect')
+	assert.equal(spatial[0], 'jyeffect')
+	assert.ok(spatial.includes('flac'))
+	// sky/vivid 已退役，点名它们时阶梯从最高可达档开始。
+	assert.equal(lx.qualityLadder('sky')[0], 'flac24bit')
+	assert.equal(lx.qualityLadder('vivid')[0], 'flac24bit')
+	assert.equal(lx.qualityLadder('jymaster')[0], 'jymaster')
 })
 
 test('does not let a plain flac source satisfy a master request', () => {
@@ -86,10 +91,12 @@ test('does not let a plain flac source satisfy 24-bit or hires requests', () => 
 	assert.equal(lx.bestQuality(['128k', '320k', 'flac'], 'hires'), null)
 })
 
-test('requires an explicit lower stage for higher source labels', () => {
-	assert.equal(lx.bestQuality(['128k', '320k', 'flac', 'flac24bit'], 'master'), null)
-	assert.equal(lx.bestQuality(['128k', '320k', 'flac', 'hires'], 'master'), null)
-	assert.equal(lx.probeQualityForStage(['flac', 'hires'], 'flac24bit'), 'hires')
+test('high tiers only accept same-family source declarations', () => {
+	// 母带请求可以落在同族的高解析声明上（flac24bit/hires），交付时按点名
+	// 档位回显；普通 flac 不属于这个族，不能冒充母带。
+	assert.equal(lx.bestQuality(['128k', '320k', 'flac', 'flac24bit'], 'master'), 'flac24bit')
+	assert.equal(lx.bestQuality(['128k', '320k', 'flac', 'hires'], 'master'), 'hires')
+	assert.equal(lx.bestQuality(['128k', '320k', 'flac'], 'master'), null)
 	assert.equal(lx.bestQuality(['128k', '320k', 'flac', 'master'], 'master'), 'master')
 })
 
@@ -120,37 +127,45 @@ test('rejects MP3 for every lossless/high-resolution stage', () => {
 	assert.ok(qualityMismatch(low, 'flac24bit', duration))
 })
 
-test('requires real 24-bit/48kHz resolution for Hi-Res FLAC', () => {
-	const { flacResolutionError } = require('../src/provider/lx/quality')
-	const cdFlac = { flac: true, bitsPerSample: 16, sampleRate: 44100 }
-	const highBitrateCdRate = { flac: true, bitsPerSample: 24, sampleRate: 44100 }
-	const trueHires = { flac: true, bitsPerSample: 24, sampleRate: 48000 }
-	assert.ok(flacResolutionError(cdFlac, 'hires'))
-	assert.ok(flacResolutionError(highBitrateCdRate, 'hires'))
+test('accepts a complete FLAC for every high tier and records the measured spec', () => {
+	const { flacResolutionError, flacSpecLabel } = require('../src/provider/lx/quality')
+	const cdFlac = { flac: true, bitsPerSample: 16, sampleRate: 44100, channels: 2 }
+	const cd24 = { flac: true, bitsPerSample: 24, sampleRate: 44100, channels: 2 }
+	const trueHires = { flac: true, bitsPerSample: 24, sampleRate: 96000, channels: 2 }
+	// 位深/采样率不足不再判失败：客户端要的是“点哪档就切到哪档”，
+	// 16bit/44.1kHz 的完整无损同样可播，实测规格写进日志 spec。
+	assert.equal(flacResolutionError(cdFlac, 'hires'), null)
+	assert.equal(flacResolutionError(cd24, 'hires'), null)
 	assert.equal(flacResolutionError(trueHires, 'hires'), null)
-	assert.equal(flacResolutionError(highBitrateCdRate, 'flac24bit'), null)
-	assert.ok(flacResolutionError(cdFlac, 'flac24bit'))
+	assert.equal(flacResolutionError(cdFlac, 'flac24bit'), null)
+	assert.equal(flacResolutionError(cdFlac, 'jymaster'), null)
+	assert.equal(flacResolutionError(cd24, 'jyeffect'), null)
+	assert.equal(flacSpecLabel(cdFlac), '16bit/44.1kHz')
+	assert.equal(flacSpecLabel(trueHires), '24bit/96kHz')
+	assert.equal(flacSpecLabel(null), null)
 })
 
-test('validates FLAC resolution against the route stage, not the source label', () => {
+test('still rejects fake lossless and stereo files posing as surround', () => {
 	const { flacResolutionError } = require('../src/provider/lx/quality')
-	const cd24 = { flac: true, bitsPerSample: 24, sampleRate: 44100 }
-	const master24_96 = { flac: true, bitsPerSample: 24, sampleRate: 96000 }
-	// 音源把 24bit/44.1kHz 标成 hires：Hi-Res 档不合格，但
-	// flac24bit 档已经合格，应在第二档直接命中。
-	assert.ok(flacResolutionError(cd24, 'hires', 'hires'))
-	assert.equal(flacResolutionError(cd24, 'hires', 'flac24bit'), null)
-	assert.ok(flacResolutionError(cd24, 'hires', 'jyeffect'))
-	// 音源把 24bit/96kHz 标成 master：母带档不合格，但 24bit 档合格。
-	assert.ok(flacResolutionError(master24_96, 'master', 'master'))
-	assert.equal(flacResolutionError(master24_96, 'master', 'flac24bit'), null)
-})
-
-test('rejects bytes advertised as FLAC when the header is not fLaC', () => {
-	const { flacResolutionError } = require('../src/provider/lx/quality')
+	// 魔数不是 fLaC：源把 AAC/MP3 伪装成 FLAC，仍然拒绝。
 	assert.ok(flacResolutionError({ flac: false }, 'flac'))
 	assert.ok(flacResolutionError({ flac: false }, 'hires'))
 	assert.equal(flacResolutionError(null, 'flac'), null)
+	// atmos 是 5.1 起步，2 声道立体声不能冒充。
+	assert.ok(flacResolutionError({ flac: true, channels: 2 }, 'atmos'))
+	assert.equal(flacResolutionError({ flac: true, channels: 6 }, 'atmos'), null)
+})
+
+test('echoes the requested tier whenever a valid FLAC is delivered', () => {
+	const { deliveredTier } = require('../src/provider/lx/quality')
+	const cd16 = { flac: true, bitsPerSample: 16, sampleRate: 44100 }
+	assert.equal(deliveredTier('flac24bit', 'jyeffect', cd16), 'jyeffect')
+	assert.equal(deliveredTier('flac24bit', 'jymaster', cd16), 'jymaster')
+	assert.equal(deliveredTier('flac24bit', 'hires', cd16), 'hires')
+	// 非 FLAC（MP3 冒充）不能沿用高档位，只能当 320k 兜底。
+	assert.equal(deliveredTier('flac24bit', 'jymaster', { flac: false }), '320k')
+	// 低档位请求保持音源声明，不做抬档。
+	assert.equal(deliveredTier('flac', 'flac', cd16), 'flac')
 })
 
 test('rejects a 30-second trial masquerading as a full lossless track', () => {
@@ -172,16 +187,13 @@ test('rejects a 128k mp3 when the client asked for 192k/256k/320k', () => {
 	assert.equal(qualityMismatch(mp3_320k, '320k', duration), null)
 })
 
-test('requires 24-bit/176.4kHz for master and 24-bit/48kHz for jyeffect', () => {
-	const { flacResolutionError } = require('../src/provider/lx/quality')
+test('keeps the client tier for master and spatial requests regardless of bit depth', () => {
+	const { flacResolutionError, deliveredTier } = require('../src/provider/lx/quality')
 	const cd24_96 = { flac: true, bitsPerSample: 24, sampleRate: 96000 }
-	const master24_192 = { flac: true, bitsPerSample: 24, sampleRate: 192000 }
-	const cd24_44 = { flac: true, bitsPerSample: 24, sampleRate: 44100 }
 	const cd16_44 = { flac: true, bitsPerSample: 16, sampleRate: 44100 }
-	assert.ok(flacResolutionError(cd24_96, 'jymaster'))
-	assert.ok(flacResolutionError(cd24_96, 'master'))
-	assert.equal(flacResolutionError(master24_192, 'jymaster'), null)
-	assert.ok(flacResolutionError(cd16_44, 'jyeffect'))
-	assert.ok(flacResolutionError(cd24_44, 'jyeffect'))
-	assert.equal(flacResolutionError({ flac: true, bitsPerSample: 24, sampleRate: 48000 }, 'jyeffect'), null)
+	// 16bit 的无损也能交付母带/臻音，档位按客户端点名回显，不再判失败。
+	assert.equal(flacResolutionError(cd24_96, 'jymaster'), null)
+	assert.equal(flacResolutionError(cd16_44, 'jyeffect'), null)
+	assert.equal(deliveredTier('master', 'jymaster', cd24_96), 'jymaster')
+	assert.equal(deliveredTier('flac24bit', 'jyeffect', cd16_44), 'jyeffect')
 })

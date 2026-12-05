@@ -12,7 +12,7 @@ const { PLATFORM_NAMES, config } = require('./config')
 const searchers = require('./searchers')
 const { singerOf, pickItem, pickCandidates } = require('./match')
 const { queryVariants, pickForKeyword } = require('./query')
-const { qualityLadder, resolveQuality, bestQuality, toStandardQuality, musicInfoFor, qualitySatisfies, qualityMeets, rankOf, isRetiredQuality } = require('./quality')
+const { qualityLadder, resolveQuality, bestQuality, toStandardQuality, musicInfoFor, qualitySatisfies, qualityMeets, rankOf, isRetiredQuality, minReuseTierFor, maxReuseTierFor } = require('./quality')
 const { resolveSourceFile, resolveSourceFiles, runtimeCache } = require('./source-runtime')
 const { probe } = require('./probe')
 const { sourceContext, attempt, ensureReady, withTimeout } = require('./attempt')
@@ -136,6 +136,40 @@ const check = async (info, trace) => {
 			else urlCache.remove(info, quality)
 		}
 		else urlCache.remove(info, quality)
+	}
+
+	// 同一首歌在播放中切换音质：缓存按请求档位分键，exact 查找必然 miss。
+	// 这里按歌曲身份找一条实测规格够档的缓存直接交付，切档从 4 秒变成秒级；
+	// 规格不够的不复用（母带至少 24bit、无损请求至少完整 FLAC）。
+	if (!cached && quality && quality !== 'all') {
+		const reuseFloor = minReuseTierFor(quality)
+		const reuseCap = maxReuseTierFor(quality)
+		const reused = urlCache.best(info, { minSpecTier: reuseFloor, maxSpecTier: reuseCap })
+		if (reused) {
+			const probeResult = await probe(reused.url, { deadline })
+			if (probeResult.ok) {
+				urlCache.set(info, quality, Object.assign({}, reused, { quality }))
+				emitMatch(Object.assign(summaryLog(), {
+					source: reused.source,
+					platform: reused.platform,
+					platformName: PLATFORM_NAMES[reused.platform] || reused.platform,
+					quality,
+					spec: reused.spec || null,
+					requestedQuality: quality,
+					degraded: false,
+					matched: reused.track || null,
+					ok: true,
+					cached: true,
+					fallback: 'cross-quality-cache',
+					error: null,
+					ms: Date.now() - startedAt,
+				}))
+				return reused.url
+			}
+			// 网络抖动时保留旧 URL 作兜底，明确 4xx/5xx 才移除。
+			if (!probeResult.status || probeResult.status >= 500) cachedFallback = cachedFallback || reused
+			else urlCache.removeKey(reused.key)
+		}
 	}
 
 	const files = resolveSourceFiles()
@@ -349,6 +383,9 @@ const check = async (info, trace) => {
 				source: context.name,
 				platform: usedPlatform,
 				quality: deliveredQuality,
+				// FLAC 实测规格（16bit/44.1kHz 之类）：交付档位按客户端点名档位
+				// 回显，这里保留真实测量值供后台核对。
+				spec: result.spec || null,
 				ok: Boolean(result.url),
 				error: result.url ? null : (result.error || '取链失败'),
 				ms: attemptMs,
@@ -365,6 +402,9 @@ const check = async (info, trace) => {
 					sourceFile: context.file,
 					platform: usedPlatform,
 					quality: deliveredQuality,
+					// 实测规格与规格档位：供同歌跨档位复用与后台核对。
+					spec: result.spec || null,
+					specTier: result.specTier || null,
 					track: result.track || null,
 					probe: result.probe || null,
 				})
@@ -373,6 +413,7 @@ const check = async (info, trace) => {
 					source: context.name,
 					platform: usedPlatform,
 					quality: deliveredQuality,
+					spec: result.spec || null,
 					track: result.track || null,
 					ms: Date.now() - startedAt,
 				}
@@ -720,6 +761,8 @@ const check = async (info, trace) => {
 			platform: winner.platform,
 			platformName: PLATFORM_NAMES[winner.platform] || winner.platform,
 			quality: winner.quality,
+			// 实测规格：交付档位按客户端点名档位回显，位深/采样率真实值记在这里。
+			spec: winner.spec || null,
 			requestedQuality: quality || null,
 			degraded,
 			matched: winner.track || null,

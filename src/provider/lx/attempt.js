@@ -2,7 +2,7 @@
 const path = require('path')
 const config = require('../../config')
 const { getRuntime, waitReady } = require('./source-runtime')
-const { resolveQuality, bestQuality, qualityMismatch, flacResolutionError, musicInfoFor, rankOf, toStandardQuality, acceptsForStage, deliveredTier } = require('./quality')
+const { resolveQuality, bestQuality, qualityMismatch, flacResolutionError, flacSpecLabel, musicInfoFor, rankOf, toStandardQuality, acceptsForStage, deliveredTier, specTierOf } = require('./quality')
 const { probe, probeLog, probeFlacDetails } = require('./probe')
 
 // 给单个音源调用（搜索/取链）加硬超时，防止某个音源的慢接口把整首歌的
@@ -231,25 +231,10 @@ const attempt = async (context, platform, quality, info, getItems, tried, deadli
 						continue
 					}
 					if (isFlac) deliveredQuality = deliveredTier(actual, targetQuality || quality, flacInfo)
-					// 点名「高清臻音」时只认真 24bit/96kHz：音源声明 hires/flac24bit
-					// 但实测只有 44.1/48kHz 的，不能在这一档算成功（否则 24bit 普通
-					// 无损会把真 96k 的源挡住）。这里让它落到更低一档再按实际档位交付。
-					if (String(quality || '').toLowerCase() === 'jyeffect' && !allowFallback) {
-						const bits = Number(flacInfo && flacInfo.bitsPerSample) || 0
-						const rate = Number(flacInfo && flacInfo.sampleRate) || 0
-						if (deliveredQuality !== 'jyeffect') {
-							lastError = {
-								error: `音质不符：请求 jyeffect，实测 ${bits || '?'}bit/${rate || '?'}Hz，未达 96kHz/24bit`,
-								platform,
-								quality: actual,
-								probe: Object.assign(probeLog(probeResult), flacInfo || {}),
-								track: trackOf(item),
-							}
-							continue
-						}
-					}
-					// 沉浸环绕声同理：只有真实 6 声道才算，2 声道 24bit 不能冒充 5.1。
+					// 实测规格只记录、不拦截：客户端点名 jyeffect/母带时，16bit/44.1k
+					// 的完整 FLAC 也照常交付（回显点名档位），位深差异留在 spec 里。
 					if (String(quality || '').toLowerCase() === 'sky' && !allowFallback) {
+						// 沉浸环绕声（已退役，仅为兼容旧请求）：只有真实 6 声道才算。
 						const channels = Number(flacInfo && flacInfo.channels) || 0
 						if (deliveredQuality !== 'sky') {
 							lastError = {
@@ -271,6 +256,10 @@ const attempt = async (context, platform, quality, info, getItems, tried, deadli
 				url,
 				platform,
 				quality: deliveredQuality,
+				// 实测规格（如 16bit/44.1kHz）：交付档位按点名档位回显后可据此核对，
+				// 只用于日志与审计，不参与交付判定。
+				spec: flacSpecLabel(flacInfo),
+				specTier: flacInfo && flacInfo.flac ? specTierOf(flacInfo) : null,
 				probe: probeLog(probeResult),
 				track: trackOf(item),
 			}
