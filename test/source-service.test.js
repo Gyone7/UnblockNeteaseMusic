@@ -10,9 +10,9 @@ const path = require('node:path')
 const modules = [
 	'../src/admin/source-service',
 	'../src/admin/sources',
+	'../src/admin/test-results',
 	'../src/provider/lx/runtime-health',
-	'../src/provider/lx/platform-health',
-	'../src/provider/lx/cell-health',
+	'../src/provider/lx/quality-health',
 	'../src/provider/lx/url-cache',
 	'../src/routing-config',
 ].map(require.resolve)
@@ -33,12 +33,12 @@ const setup = () => {
 	modules.forEach(file => delete require.cache[file])
 	const service = require('../src/admin/source-service')
 	const sources = require('../src/admin/sources')
+	const testResults = require('../src/admin/test-results')
 	const runtime = require('../src/provider/lx/runtime-health')
-	const platform = require('../src/provider/lx/platform-health')
-	const cells = require('../src/provider/lx/cell-health')
+	const quality = require('../src/provider/lx/quality-health')
 	const routing = require('../src/routing-config')
 	const importSource = (name, content = uniqueScript(name)) => service.importSource(name, content)
-	return { dir, previous, service, sources, runtime, platform, cells, routing, importSource }
+	return { dir, previous, service, sources, testResults, runtime, quality, routing, importSource }
 }
 
 const teardown = async ctx => {
@@ -66,13 +66,28 @@ const seedState = (ctx, name) => {
 	ctx.sources.recordHealth(name, { passed: 4, degraded: 1, total: 5 })
 	ctx.sources.recordCapabilities(name, { platforms: ['wy'], qualities: ['flac'] })
 	ctx.runtime.recordFailure(name, { error: 'seed failure', ms: 20 })
-	for (let i = 0; i < ctx.platform.CONFIG.failureThreshold; i += 1) {
-		ctx.platform.recordAttempt('wy', { source: name, ok: false, error: 'seed failure', ms: 20 })
-	}
-	ctx.cells.record(name, 'wy', 'flac', { ok: false, error: 'seed failure', status: 500, ms: 20 })
+	ctx.quality.recordFailure(name, 'kg', 'flac', { error: 'seed failure', status: 500, ms: 20 })
+	ctx.quality.recordFailure(name, 'kg', 'flac', { error: 'seed failure', status: 500, ms: 20 })
+	ctx.quality.recordFailure(name, 'kg', 'flac', { error: 'seed failure', status: 500, ms: 20 })
 	ctx.routing.update({
 		sources: { [name]: { mode: 'prefer', weight: 2.5 } },
 		blocked: [...ctx.routing.exportPolicy().blocked, `${name}|kg`],
+	})
+}
+
+const seedTestReport = (ctx, name, displayName) => {
+	ctx.testResults.begin()
+	ctx.testResults.record('plan', {
+		sources: [displayName || name],
+		sourceFiles: [name],
+		platforms: ['kg'],
+	})
+	ctx.testResults.record('result', {
+		source: displayName || name,
+		sourceFile: name,
+		platform: 'kg',
+		quality: 'flac',
+		ok: true,
 	})
 }
 
@@ -81,16 +96,15 @@ const assertCleared = async (ctx, name) => {
 	assert.equal(ctx.sources.healthOf(name), null)
 	assert.equal(ctx.sources.capabilitiesOf(name), null)
 	assert.equal(ctx.runtime.snapshot()[name], undefined)
-	assert.equal(ctx.platform.snapshotOne('wy', { source: name }).failures, 0)
-	assert.equal(Object.keys(ctx.cells.snapshot()).some(key => key.startsWith(name + '|')), false)
+	assert.equal(ctx.quality.getEntry(name, 'kg', 'flac'), null)
+	assert.deepEqual(ctx.quality.snapshot().pairs.filter(item => item.source === name), [])
 	assert.equal(ctx.routing.sourcePolicy(name).mode, 'auto')
 	assert.equal(ctx.routing.blockedCell(name, 'kg'), false)
 	const persisted = {
 		'.health.json': data => data[name],
 		'.capabilities.json': data => data[name],
 		'.runtime-health.json': data => data.sources[name],
-		'.platform-health.json': data => Object.keys(data.cells).filter(key => key.startsWith(name + '\u0000')).length,
-		'.cell-health.json': data => Object.keys(data.cells).filter(key => key.startsWith(name + '|')).length,
+		'.quality-health.json': data => Object.values(data.pairs || {}).filter(item => item.source === name).length,
 	}
 	for (const [file, select] of Object.entries(persisted)) {
 		let value
@@ -126,64 +140,57 @@ test('更新已有音源同时清除旧取链缓存和运行时实例', withCont
 	assert.equal(sourceRuntime.runtimeCache.has(runtimeKey), false)
 }))
 
-test('首个音源导入自动写入 .active 并返回 autoActivated=true', withContext(ctx => {
+test('导入音源不再写 .active，也不返回 autoActivated', withContext(ctx => {
 	const result = ctx.importSource('first.js')
-	assert.deepEqual(result, { name: 'first.js', created: true, updated: false, autoActivated: true })
-	assert.equal(fs.readFileSync(path.join(ctx.dir, '.active'), 'utf8').trim(), 'first.js')
-	assert.equal(ctx.sources.getActiveName(), 'first.js')
+	assert.deepEqual(result, { name: 'first.js', created: true, updated: false })
+	assert.equal(fs.existsSync(path.join(ctx.dir, '.active')), false)
 	assert.equal(ctx.sources.resolveEntry('first.js').name, 'first.js')
 }))
 
-test('后续导入不会覆盖当前音源', withContext(ctx => {
+test('后续导入不会覆盖任何音源', withContext(ctx => {
 	ctx.importSource('first.js')
 	const result = ctx.importSource('second.js')
-	assert.equal(result.autoActivated, false)
-	assert.equal(fs.readFileSync(path.join(ctx.dir, '.active'), 'utf8').trim(), 'first.js')
-	assert.equal(ctx.sources.getActiveName(), 'first.js')
+	assert.equal(result.autoActivated, undefined)
+	assert.equal(fs.existsSync(path.join(ctx.dir, '.active')), false)
 	assert.deepEqual(ctx.sources.entries().map(entry => entry.name).sort(), ['first.js', 'second.js'])
 }))
 
-test('更新已有音源清空 capabilities/runtime/platform/cell 并保留 .active', withContext(ctx => {
+test('更新已有音源清空 capabilities/runtime/quality ban', withContext(ctx => {
 	ctx.importSource('active.js')
 	seedState(ctx, 'active.js')
 	assert.ok(ctx.runtime.snapshotOne('active.js').failures > 0)
-	assert.ok(ctx.platform.snapshotOne('wy', { source: 'active.js' }).failures > 0)
-	assert.ok(Object.keys(ctx.cells.snapshot()).length > 0)
+	assert.equal(ctx.quality.isBanned('active.js', 'kg', 'flac'), true)
 
 	const result = ctx.importSource('active.js', uniqueScript('updated'))
-	assert.deepEqual(result, { name: 'active.js', created: false, updated: true, autoActivated: false })
-	assert.equal(fs.readFileSync(path.join(ctx.dir, '.active'), 'utf8').trim(), 'active.js')
+	assert.deepEqual(result, { name: 'active.js', created: false, updated: true })
+	assert.equal(fs.existsSync(path.join(ctx.dir, '.active')), false)
 	assert.equal(ctx.sources.capabilitiesOf('active.js'), null)
 	assert.equal(ctx.runtime.snapshot()['active.js'], undefined)
-	assert.equal(ctx.platform.snapshotOne('wy', { source: 'active.js' }).failures, 0)
-	assert.deepEqual(ctx.cells.snapshot(), {})
+	assert.equal(ctx.quality.isBanned('active.js', 'kg', 'flac'), false)
+	assert.deepEqual(ctx.quality.snapshot().pairs.filter(item => item.source === 'active.js'), [])
 	assert.equal(ctx.sources.healthOf('active.js').passed, 4, '更新不应丢失手动测试结果')
 	assert.match(fs.readFileSync(path.join(ctx.dir, 'active.js'), 'utf8'), /updated/)
 }))
 
-test('重命名迁移 health/capabilities/runtime/platform/cell/routingConfig 策略和 blocked', withContext(ctx => {
+test('重命名迁移 health/capabilities/runtime/quality ban/routingConfig 策略和 blocked', withContext(ctx => {
 	ctx.importSource('old.js')
 	seedState(ctx, 'old.js')
 	const health = ctx.sources.healthOf('old.js')
 	const capabilities = ctx.sources.capabilitiesOf('old.js')
 	const runtime = ctx.runtime.snapshotOne('old.js')
-	const platform = ctx.platform.snapshotOne('wy', { source: 'old.js' })
-	const cell = ctx.cells.snapshotOne('old.js', 'wy', 'flac')
+	const quality = ctx.quality.getEntry('old.js', 'kg', 'flac')
 
 	assert.equal(ctx.service.renameSource('old.js', 'new.js'), 'new.js')
 	assert.equal(ctx.sources.resolveEntry('old.js'), null)
-	assert.equal(ctx.sources.getActiveName(), 'new.js')
-	assert.equal(fs.readFileSync(path.join(ctx.dir, '.active'), 'utf8').trim(), 'new.js')
+	assert.equal(fs.existsSync(path.join(ctx.dir, '.active')), false)
 	assert.deepEqual(ctx.sources.healthOf('new.js'), health)
 	assert.equal(ctx.sources.healthOf('old.js'), null)
 	assert.deepEqual(ctx.sources.capabilitiesOf('new.js'), capabilities)
 	assert.equal(ctx.sources.capabilitiesOf('old.js'), null)
 	assert.deepEqual(ctx.runtime.snapshotOne('new.js'), Object.assign({}, runtime, { name: 'new.js' }))
 	assert.equal(ctx.runtime.snapshot()['old.js'], undefined)
-	assert.equal(ctx.platform.snapshotOne('wy', { source: 'new.js' }).failures, platform.failures)
-	assert.equal(ctx.platform.snapshotOne('wy', { source: 'old.js' }).failures, 0)
-	assert.deepEqual(ctx.cells.snapshotOne('new.js', 'wy', 'flac'), Object.assign({}, cell, { source: 'new.js' }))
-	assert.deepEqual(ctx.cells.snapshot(), { 'new.js|wy|flac': Object.assign({}, cell, { source: 'new.js' }) })
+	assert.deepEqual(ctx.quality.getEntry('new.js', 'kg', 'flac'), Object.assign({}, quality, { source: 'new.js' }))
+	assert.equal(ctx.quality.getEntry('old.js', 'kg', 'flac'), null)
 	assert.deepEqual(ctx.routing.sourcePolicy('new.js'), { mode: 'prefer', weight: 2.5 })
 	assert.equal(ctx.routing.sourcePolicy('old.js').mode, 'auto')
 	assert.equal(ctx.routing.blockedCell('new.js', 'kg'), true)
@@ -192,51 +199,54 @@ test('重命名迁移 health/capabilities/runtime/platform/cell/routingConfig �
 
 test('重命名迁移 GitHub 来源，避免后续更新丢失音源', withContext(ctx => {
 	ctx.importSource('old.js')
+	seedTestReport(ctx, 'old.js', '旧名')
 	const origin = { repo: 'owner/repo', branch: 'main', path: 'source.js', sha: 'abc' }
 	fs.writeFileSync(path.join(ctx.dir, '.github-origin.json'), JSON.stringify({ 'old.js': origin }))
 
 	assert.equal(ctx.service.renameSource('old.js', 'new.js'), 'new.js')
+	assert.equal(ctx.testResults.snapshot().results[0].sourceFile, 'new.js')
 	const persisted = readJson(path.join(ctx.dir, '.github-origin.json'))
 	assert.deepEqual(persisted, { 'new.js': origin })
 }))
 
-test('删除当前音源清理全部相关状态并切换 fallback', withContext(async ctx => {
+test('删除音源清理全部相关状态，其余音源继续参与路由', withContext(async ctx => {
 	ctx.importSource('active.js')
 	ctx.importSource('fallback.js')
 	seedState(ctx, 'active.js')
+	seedTestReport(ctx, 'active.js', '当前音源')
 
 	assert.equal(ctx.service.removeSource('active.js'), 'active.js')
 	assert.equal(ctx.sources.resolveEntry('active.js'), null)
 	assert.equal(ctx.sources.resolveEntry('fallback.js').name, 'fallback.js')
-	assert.equal(ctx.sources.activeEntry().name, 'fallback.js')
+	assert.equal(ctx.testResults.snapshot().results.some(item => item.sourceFile === 'active.js'), false)
 	await assertCleared(ctx, 'active.js')
-	assert.equal(ctx.sources.getActiveName(), 'fallback.js', '删除当前音源后应持久化 fallback 标记')
+	assert.equal(fs.existsSync(path.join(ctx.dir, '.active')), false)
 }))
 
 test('停用移出路由并清理运行状态，恢复后重新参与', withContext(ctx => {
 	ctx.importSource('active.js')
 	ctx.importSource('fallback.js')
 	seedState(ctx, 'active.js')
+	seedTestReport(ctx, 'active.js', '当前音源')
 
 	assert.equal(ctx.service.disableSource('active.js'), 'active.js')
 	assert.equal(ctx.sources.resolveEntry('active.js'), null)
-	assert.equal(ctx.sources.getActiveName(), 'fallback.js')
 	assert.deepEqual(ctx.sources.listDisabled().map(entry => entry.name), ['active.js'])
+	assert.equal(ctx.testResults.snapshot().results.some(item => item.sourceFile === 'active.js'), false)
 	assert.equal(fs.existsSync(path.join(ctx.sources.disabledDir(), 'active.js')), true)
 	assert.equal(ctx.runtime.snapshot()['active.js'], undefined)
-	assert.deepEqual(ctx.cells.snapshot(), {})
+	assert.deepEqual(ctx.quality.snapshot().pairs.filter(item => item.source === 'active.js'), [])
 	assert.equal(ctx.sources.healthOf('active.js'), null)
 	assert.equal(ctx.sources.capabilitiesOf('active.js'), null)
 
 	assert.equal(ctx.service.enableSource('active.js'), 'active.js')
 	assert.equal(ctx.sources.resolveEntry('active.js').name, 'active.js')
 	assert.deepEqual(ctx.sources.listDisabled(), [])
-	assert.equal(ctx.sources.getActiveName(), 'fallback.js', '恢复不应抢走当前音源')
 	assert.deepEqual(ctx.routing.sourcePolicy('active.js'), { mode: 'prefer', weight: 2.5 }, '停用/恢复保留用户策略')
 	ctx.runtime.recordSuccess('active.js', { ms: 1 })
-	ctx.cells.record('active.js', 'wy', 'flac', { ok: true, ms: 1 })
+	ctx.quality.recordSuccess('active.js', 'kg', 'flac')
 	assert.ok(ctx.runtime.snapshotOne('active.js').successes > 0)
-	assert.ok(ctx.cells.snapshotOne('active.js', 'wy', 'flac').successes > 0)
+	assert.equal(ctx.quality.getEntry('active.js', 'kg', 'flac').consecutiveFailures, 0)
 }))
 
 test('停用音源可通过 removeDisabled 删除', withContext(async ctx => {
@@ -268,11 +278,11 @@ test('批量删除和批量停用部分失败不影响成功项', withContext(ct
 	assert.match(removed.failed[0].error, /not found/)
 	assert.equal(ctx.sources.resolveEntry('one.js'), null)
 	assert.equal(ctx.sources.resolveEntry('two.js'), null)
-	assert.equal(ctx.sources.activeEntry().name, 'three.js')
+	assert.equal(ctx.sources.resolveEntry('three.js').name, 'three.js')
 	assert.equal(ctx.sources.healthOf('one.js'), null)
 	assert.equal(ctx.sources.healthOf('two.js'), null)
 	assert.deepEqual(ctx.runtime.snapshot(), {})
-	assert.deepEqual(ctx.cells.snapshot(), {})
+	assert.deepEqual(ctx.quality.snapshot().pairs, [])
 
 	ctx.importSource('four.js')
 	seedState(ctx, 'three.js')
@@ -284,10 +294,9 @@ test('批量删除和批量停用部分失败不影响成功项', withContext(ct
 	assert.match(disabled.failed[0].error, /not found/)
 	assert.deepEqual(ctx.sources.listDisabled().map(entry => entry.name).sort(), ['four.js', 'three.js'])
 	assert.deepEqual(ctx.sources.entries(), [])
-	assert.equal(ctx.sources.getActiveName(), null)
 	assert.equal(ctx.sources.healthOf('three.js'), null)
 	assert.equal(ctx.sources.healthOf('four.js'), null)
-	assert.deepEqual(ctx.cells.snapshot(), {})
+	assert.deepEqual(ctx.quality.snapshot().pairs, [])
 }))
 
 test('去重清理被移动音源的运行状态并保留保留项', withContext(async ctx => {
@@ -314,7 +323,7 @@ test('去重清理被移动音源的运行状态并保留保留项', withContext
 	assert.deepEqual(ctx.sources.healthOf('keep.js'), keptHealth)
 	assert.ok(ctx.sources.capabilitiesOf('keep.js'))
 	assert.ok(ctx.runtime.snapshotOne('keep.js').failures > 0)
-	assert.ok(ctx.cells.snapshotOne('keep.js', 'wy', 'flac').failures > 0)
+	assert.equal(ctx.quality.isBanned('keep.js', 'kg', 'flac'), true)
 	assert.equal(ctx.routing.blockedCell('keep.js', 'kg'), true)
 	await assertCleared(ctx, 'moved.js')
 }))

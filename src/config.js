@@ -5,7 +5,7 @@
 //   - 运行时用 `docker compose up -d -e XXX=...` 重启即生效，不需要改代码。
 //
 // 命名沿用现有前缀，避免破坏部署脚本：
-//   LX_ADMIN_* / LX_SWITCH_* / LX_CIRCUIT_* / LX_PLATFORM_* / LX_URL_CACHE_* / LX_LOG_* …
+//   LX_ADMIN_* / LX_SWITCH_* / LX_CIRCUIT_* / LX_URL_CACHE_* / LX_LOG_* …
 const path = require('path')
 const routingConfig = require('./routing-config')
 
@@ -54,6 +54,17 @@ const config = {
 		get bind() { return stringEnv('LX_ADMIN_BIND', '0.0.0.0') },
 		get maxImportBytes() { return numberEnv('LX_ADMIN_MAX_IMPORT_BYTES', 8 * 1024 * 1024, {min: 1024 * 1024, max: 64 * 1024 * 1024, integer: true}) },
 		get bodyMaxBytes() { return numberEnv('LX_ADMIN_BODY_MAX_BYTES', 9 * 1024 * 1024, {min: 1024 * 1024, max: 128 * 1024 * 1024, integer: true}) },
+		// 导入后的自动流水线：解析能力 → 快速体检 → 连续两轮零通过隔离。
+		// 默认全开；任何一个环节想回到手动，单独关掉对应变量即可。
+		get autoPipeline() { return boolEnv('LX_ADMIN_AUTO_PIPELINE', true) },
+		get autoInspect() { return boolEnv('LX_ADMIN_AUTO_INSPECT', true) },
+		get autoHealthCheck() { return boolEnv('LX_ADMIN_AUTO_HEALTH_CHECK', true) },
+		get autoQuarantine() { return boolEnv('LX_ADMIN_AUTO_QUARANTINE', true) },
+		get autoDedupe() { return boolEnv('LX_ADMIN_AUTO_DEDUPE', true) },
+		get autoRetryMs() { return numberEnv('LX_ADMIN_AUTO_RETRY_MS', 5 * 60 * 1000, {min: 30000}) },
+		get autoInspectTimeoutMs() { return numberEnv('LX_ADMIN_AUTO_INSPECT_TIMEOUT_MS', 12000, {min: 1000, max: 120000, integer: true}) },
+		get autoHealthTimeoutMs() { return numberEnv('LX_ADMIN_AUTO_HEALTH_TIMEOUT_MS', 20000, {min: 3000, max: 120000, integer: true}) },
+		get autoHealthSourceTimeoutMs() { return numberEnv('LX_ADMIN_AUTO_HEALTH_SOURCE_TIMEOUT_MS', 9000, {min: 2000, max: 60000, integer: true}) },
 	},
 
 	// LX 音源脚本初始化（加载 / 执行 / inited 事件）的最长等待。
@@ -80,8 +91,6 @@ const config = {
 
 	sources: {
 		get dir() { return stringEnv('LX_SOURCES_DIR', path.resolve(process.cwd(), 'sources')) },
-		get failover() { return boolEnv('LX_FAILOVER', true) },
-		get failoverLimit() { return numberEnv('LX_FAILOVER_SOURCES', 2, {min: 0, max: 10, integer: true}) },
 		// 取消“启用单个音源”后，所有音源一起参与路由；这个上限只防止无限膨胀。
 		get allLimit() { return numberEnv('LX_ALL_SOURCES_LIMIT', 16, {min: 1, max: 64, integer: true}) },
 		get log() { return boolEnv('LX_SOURCE_LOG', false) },
@@ -99,16 +108,12 @@ const config = {
 	},
 
 	circuit: {
+		// 默认关闭音源整体熔断：单曲多次失败不应该把全部音源锁死。
+		// 需要保留熔断保护时显式设置 LX_CIRCUIT_ENABLED=true。
+		get enabled() { return boolEnv('LX_CIRCUIT_ENABLED', false) },
 		get failures() { return routingNumber('cooldowns.runtimeFailures', 'LX_CIRCUIT_FAILURES', 3, {min: 1, integer: true}) },
 		get cooldownMs() { return routingNumber('cooldowns.runtimeBaseMs', 'LX_CIRCUIT_COOLDOWN_MS', 5 * 60 * 1000, {min: 1000}) },
 		get maxCooldownMs() { return routingNumber('cooldowns.runtimeMaxMs', 'LX_CIRCUIT_MAX_COOLDOWN_MS', 30 * 60 * 1000, {min: 1000}) },
-		get activeBias() { return numberEnv('LX_ACTIVE_SOURCE_BIAS', 0.08, {min: 0, max: 1}) },
-	},
-
-	platform: {
-		get failures() { return routingNumber('cooldowns.platformFailures', 'LX_PLATFORM_FAILURES', 6, {min: 2, integer: true}) },
-		get cooldownMs() { return routingNumber('cooldowns.platformCooldownMs', 'LX_PLATFORM_COOLDOWN_MS', 90 * 1000, {min: 1000}) },
-		get priorWeight() { return numberEnv('LX_PLATFORM_PRIOR_WEIGHT', 2, {min: 1}) },
 	},
 
 	switch: {
@@ -123,14 +128,7 @@ const config = {
 		get timeoutMs() { return routingNumber('budgets.timeoutMs', 'LX_SWITCH_TIMEOUT_MS', 20000, {min: 1000, max: 120000, integer: true}) },
 		get requestTimeoutMs() { return numberEnv('LX_SWITCH_REQUEST_TIMEOUT_MS', 8000, {min: 1000, max: 120000, integer: true}) },
 		get candidates() { return routingNumber('budgets.candidates', 'LX_SWITCH_CANDIDATES', 2, {min: 1, max: 3, integer: true}) },
-		get cellRouting() { return boolEnv('LX_CELL_ROUTING', true) },
 		get cellInflight() { return routingNumber('budgets.cellInflight', 'LX_CELL_INFLIGHT', 2, {min: 1, max: 8, integer: true}) },
-		get cellFailures() { return routingNumber('cooldowns.cellFailures', 'LX_CELL_FAILURES', 3, {min: 1, max: 20, integer: true}) },
-		get cellCooldownMs() { return routingNumber('cooldowns.cellCooldownMs', 'LX_CELL_COOLDOWN_MS', 60000, {min: 1000}) },
-		get cellBlockedCooldownMs() { return routingNumber('cooldowns.cellBlockedMs', 'LX_CELL_BLOCKED_COOLDOWN_MS', 300000, {min: 1000}) },
-		get cellBlockedMaxCooldownMs() { return routingNumber('cooldowns.cellBlockedMaxMs', 'LX_CELL_BLOCKED_MAX_COOLDOWN_MS', 900000, {min: 1000}) },
-		get cellRateMax() { return routingNumber('cooldowns.cellRateMax', 'LX_CELL_RATE_MAX', 8, {min: 1, max: 60, integer: true}) },
-		get cellRateWindowMs() { return routingNumber('cooldowns.cellRateWindowMs', 'LX_CELL_RATE_WINDOW_MS', 60000, {min: 1000}) },
 		// Parallel attempts inside one quality stage. 1 = strictly sequential.
 		get hedge() { return numberEnv('LX_SWITCH_HEDGE', 3, {min: 1, max: 6, integer: true}) },
 		// Warm the platform searches in parallel before the first attempt needs them.
@@ -174,11 +172,34 @@ const config = {
 	},
 
 	// GitHub 音源检索（管理台“在线音源”）。
-	github: {
+		github: {
 		get apiBase() { return stringEnv('LX_GITHUB_API_BASE', 'https://api.github.com') },
 		get token() { return stringEnv('LX_GITHUB_TOKEN', null) },
 		get timeoutMs() { return numberEnv('LX_GITHUB_TIMEOUT_MS', 15000, {min: 1000, max: 60000, integer: true}) },
 		get maxDownloadBytes() { return numberEnv('LX_GITHUB_MAX_DOWNLOAD_BYTES', 32 * 1024 * 1024, {min: 1024 * 1024, max: 128 * 1024 * 1024, integer: true}) },
+		// GitHub API 官方额度很低（搜索接口更低）；这里做本地滑动窗口限流，
+		// 避免一次点击把额度打满后只能等冷却。下载镜像可填多个前缀，
+		// 支持 `https://ghproxy.net/` 这种前缀，也支持 `{url}` 占位模板。
+		get rateLimitPerMinute() { return numberEnv('LX_GITHUB_RATE_LIMIT', 60, {min: 1, max: 600, integer: true}) },
+		get rateWindowMs() { return numberEnv('LX_GITHUB_RATE_WINDOW_MS', 60000, {min: 1000, max: 300000, integer: true}) },
+		get mirrors() {
+			return listEnv('LX_GITHUB_MIRRORS', '')
+				.map(item => item.trim())
+				.filter(item => /^https?:\/\//i.test(item))
+				.slice(0, 8)
+		},
+		// 搜索/元数据接口的镜像基址（按顺序回退）。可填 GitHub API 反代，
+		// 也可以填 `https://ghproxy.net/{url}` 这种模板；直连始终排第一。
+		// 默认带一个公共反代：官方搜索接口额度耗尽时仍能检索公开仓库；
+		// token 不会发给非同源镜像，设置该变量即可完全覆盖默认值。
+		get apiMirrors() {
+			const flag = process.env.LX_GITHUB_API_MIRRORS
+			if (flag && /^(off|none|false|0)$/i.test(flag.trim())) return []
+			return listEnv('LX_GITHUB_API_MIRRORS', 'https://gh-proxy.com/https://api.github.com')
+				.map(item => item.trim())
+				.filter(item => /^https?:\/\//i.test(item))
+				.slice(0, 8)
+		},
 		// 检索到仓库后自动分析并自动导入可用脚本（不需要再手工点“导入”）。
 		get autoImport() { return boolEnv('LX_GITHUB_AUTO_IMPORT', true) },
 		get autoAnalyzeRepos() { return numberEnv('LX_GITHUB_AUTO_REPOS', 6, {min: 1, max: 20, integer: true}) },
@@ -189,7 +210,8 @@ const config = {
 
 	// 音源脚本自身的行为（第三方相关，保持独立）
 	vip: {
-		get mode() { return stringEnv('ENABLE_LOCAL_VIP', null) },		// 保持数字数组：vip.js 用 includes(Number(profile.userId)) 判断归属，
+		get mode() { return stringEnv('ENABLE_LOCAL_VIP', null) },
+		// 保持数字数组：vip.js 用 includes(Number(profile.userId)) 判断归属，
 		// 若返回字符串会把本人也挡在允许列表外。
 		get uids() {
 			return listEnv('LOCAL_VIP_UID', '')
@@ -197,6 +219,12 @@ const config = {
 				.filter(item => !isNaN(item))
 		},
 		get debug() { return boolEnv('LOCAL_VIP_DEBUG', false) },
+		// 客户端音质菜单按 privilege.flag 的能力位渲染；打开后清掉 Hi-Res
+		// 对应的 1<<12，只隐藏 Hi-Res，不影响 Master/空间音频等其它档位。
+		get hideHires() { return boolEnv('LX_HIDE_HIRES', false) },
+		// 客户端 NPU（AI 超分）打开后，选母带会先用 lossless 取原始音频再本地
+		// 超分，代理永远看不到 jymaster 请求。默认关掉它，让客户端发真母带。
+		get disableNpu() { return boolEnv('LX_DISABLE_NPU', true) },
 	},
 }
 

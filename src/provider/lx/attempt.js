@@ -2,7 +2,7 @@
 const path = require('path')
 const config = require('../../config')
 const { getRuntime, waitReady } = require('./source-runtime')
-const { resolveQuality, bestQuality, qualityMismatch, flacResolutionError, musicInfoFor, rankOf, toStandardQuality, acceptsForStage } = require('./quality')
+const { resolveQuality, bestQuality, qualityMismatch, flacResolutionError, musicInfoFor, rankOf, toStandardQuality, acceptsForStage, deliveredTier } = require('./quality')
 const { probe, probeLog, probeFlacDetails } = require('./probe')
 
 // 给单个音源调用（搜索/取链）加硬超时，防止某个音源的慢接口把整首歌的
@@ -52,7 +52,11 @@ const ensureReady = async (context, options) => {
 			throw error
 		}
 	}
-	return withTimeout(context.ready, remainingMs(deadline), '音源初始化')
+	// `ready` only signals that the source has registered its request handler and
+	// emitted `inited`; it does not resolve with the runtime object. Return the
+	// cached instance explicitly so callers can read `instance.sources`.
+	await withTimeout(context.ready, remainingMs(deadline), '音源初始化')
+	return context.instance
 }
 
 const musicInfoKey = item => String((item && (item.songmid || item.songId || item.id || item.hash || item.name)) || '')
@@ -71,7 +75,15 @@ const attempt = async (context, platform, quality, info, getItems, tried, deadli
 	// resolveQuality 允许同族近似（jyeffect->flac24bit、hires->master），
 	// 但非最后一档只接受精确档位或更高档；否则低档源会在高档阶段抢先成功，
 	// 真正点名该档位的源永远没机会，客户端表现为"切换不过去/跳错档"。
-	if (actual && !acceptsForStage(actual, quality, allowFallback)) {
+	// 例外：客户端点名「高清臻音」时，只声明 hires/flac24bit 的源也要取一次链，
+	// 由后面按 STREAMINFO 实测是否为 96kHz/24bit——真 96k 才算 jyeffect，
+	// 不够就继续往下走，既不假交付也不会让真源被这条规则挡住。
+	const requestedQuality = String(quality || '').toLowerCase()
+	const provisionalSpatial = (requestedQuality === 'jyeffect'
+			&& ['hires', 'flac24bit', '24bit'].includes(toStandardQuality(actual)))
+		|| (requestedQuality === 'sky'
+			&& ['atmos', 'atmos_plus'].includes(toStandardQuality(actual)))
+	if (actual && !acceptsForStage(actual, quality, allowFallback) && !provisionalSpatial) {
 		actual = null
 	}
 	if (!actual) {
@@ -112,6 +124,7 @@ const attempt = async (context, platform, quality, info, getItems, tried, deadli
 		tried.add(key)
 		triedAny = true
 		try {
+			let deliveredQuality = actual
 			const url = await withTimeout(
 				instance.getMusicUrl(platform, musicInfoFor(platform, item, actual), actual),
 				operationTimeout(deadline, requestTimeout),
@@ -137,31 +150,75 @@ const attempt = async (context, platform, quality, info, getItems, tried, deadli
 				lastError = { error: mismatch, platform, quality: actual, probe: probeLog(probeResult), track: trackOf(item) }
 				continue
 			}
-			// A FLAC container alone is not enough for hires/24-bit. Some sources
-			// advertise hires but serve 16bit/44.1kHz FLAC; the client sees a
-			// lossless response for a Hi-Res request and the switch fails.
-			if (['hires', 'flac24bit'].includes(toStandardQuality(actual))
-				&& (/flac/i.test(probeResult.type || '') || /\.flac(?:[?#]|$)/i.test(url) || /[?&](?:q|quality|format)=flac(?:[&#]|$)/i.test(url))) {
+			// A FLAC container alone is not enough for hires/24-bit/master. Some
+			// sources advertise a high tier but serve 16bit/44.1kHz or 24bit/96kHz
+			// FLAC; verify STREAMINFO before accepting. Include jyeffect because a
+			// plain lossless FLAC is not spatial audio either.
+			const resolutionChecked = ['flac', 'hires', 'flac24bit', 'jyeffect', 'master', 'jymaster', 'atmos', 'atmos_plus']
+			if (resolutionChecked.includes(toStandardQuality(actual))) {
+				// 酷狗/酷我等直链既不写 .flac 后缀，也常把 content-type 标成
+				// audio/mpeg，仅凭 URL 判断会漏掉真 FLAC，交付档位就永远按
+				// 音源声明回显（24bit/96kHz 的真臻音被写成 Hi-Res）。这里统一
+				// 读一次 STREAMINFO：是 FLAC 就按实测规格校验并回填档位，不是
+				// 就退回原来的“看起来像 FLAC”判断，避免误伤高码率 MP3 降级。
+				const looksFlac = /flac/i.test(probeResult.type || '')
+					|| /\.flac(?:[?#]|$)/i.test(url)
+					|| /[?&](?:q|quality|format)=flac(?:[&#]|$)/i.test(url)
 				const flacInfo = await probeFlacDetails(url, deadline)
-				const resolutionError = flacResolutionError(flacInfo, actual)
-				if (resolutionError) {
-					lastError = {
-						error: resolutionError,
-						platform,
-						quality: actual,
-						probe: Object.assign(probeLog(probeResult), flacInfo || {}),
-						track: trackOf(item),
+				const isFlac = Boolean(flacInfo && flacInfo.flac)
+				if (isFlac || looksFlac) {
+					const resolutionError = flacResolutionError(flacInfo, actual)
+					if (resolutionError) {
+						lastError = {
+							error: resolutionError,
+							platform,
+							quality: actual,
+							probe: Object.assign(probeLog(probeResult), flacInfo || {}),
+							track: trackOf(item),
+						}
+						continue
 					}
-					continue
+					if (isFlac) deliveredQuality = deliveredTier(actual, quality, flacInfo)
+					// 点名「高清臻音」时只认真 24bit/96kHz：音源声明 hires/flac24bit
+					// 但实测只有 44.1/48kHz 的，不能在这一档算成功（否则 24bit 普通
+					// 无损会把真 96k 的源挡住）。这里让它落到更低一档再按实际档位交付。
+					if (String(quality || '').toLowerCase() === 'jyeffect' && !allowFallback) {
+						const bits = Number(flacInfo && flacInfo.bitsPerSample) || 0
+						const rate = Number(flacInfo && flacInfo.sampleRate) || 0
+						if (deliveredQuality !== 'jyeffect') {
+							lastError = {
+								error: `音质不符：请求 jyeffect，实测 ${bits || '?'}bit/${rate || '?'}Hz，未达 96kHz/24bit`,
+								platform,
+								quality: actual,
+								probe: Object.assign(probeLog(probeResult), flacInfo || {}),
+								track: trackOf(item),
+							}
+							continue
+						}
+					}
+					// 沉浸环绕声同理：只有真实 6 声道才算，2 声道 24bit 不能冒充 5.1。
+					if (String(quality || '').toLowerCase() === 'sky' && !allowFallback) {
+						const channels = Number(flacInfo && flacInfo.channels) || 0
+						if (deliveredQuality !== 'sky') {
+							lastError = {
+								error: `音质不符：请求 sky，实测 ${channels || '?'} 声道，未达 5.1（6 声道）`,
+								platform,
+								quality: actual,
+								probe: Object.assign(probeLog(probeResult), flacInfo || {}),
+								track: trackOf(item),
+							}
+							continue
+						}
+					}
 				}
 			}
 			if (config.switch.matchLog) {
-				console.log(`[match] ${platform} ${actual} | 命中: ${item.name} / ${item.singer} / ${item.albumName || '-'} / ${item.interval || '-'}s | 目标: ${info.name} / ${(info.album && info.album.name) || '-'}`)
+				console.log(`[match] ${platform} ${deliveredQuality} | 命中: ${item.name} / ${item.singer} / ${item.albumName || '-'} / ${item.interval || '-'}s | 目标: ${info.name} / ${(info.album && info.album.name) || '-'}`)
 			}
 			return {
 				url,
 				platform,
-				quality: actual,
+				quality: deliveredQuality,
 				probe: probeLog(probeResult),
 				track: trackOf(item),
 			}

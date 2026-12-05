@@ -67,6 +67,8 @@ hook.target.path = new Set([
 	'/api/delivery/cashier/pc/vip/icon',
 	'/api/music-vip-membership/front/vip/info',
 	'/api/vipauth/app/auth/query',
+	'/api/dai/distribute/getModelInfoList',
+	'/api/rtrs/abt/front/expinfo/list',
 	'/api/nuser/account/get',
 	'/api/w/nuser/account/get',
 	'/batch',
@@ -147,7 +149,7 @@ const domainList = [
 // Keep only request parameters that are useful for debugging; never persist
 // cookies, headers or account material.
 const LOG_PARAM_KEYS = new Set([
-	'id', 'ids', 'br', 'e_r', 'level', 'encodeType', 'pid', 'trackIds',
+	'id', 'ids', 'br', 'e_r', 'level', 'encodeType', 'immerseType', 'pid', 'trackIds',
 	'op', 'limit', 'offset', 'type', 'quality', 'songId', 'albumId', 'artistId',
 	'resourceType', 'resourceTypeList', 'resourceIdList',
 ])
@@ -413,7 +415,7 @@ hook.request.before = ctx => {
 	}
 	else if ((hook.target.host.has(url.hostname)) && (url.path.startsWith('/weapi/') || url.path.startsWith('/api/'))) {
 		req.headers['X-Real-IP'] = '118.88.88.88'
-		ctx.netease = {web: true, path: url.path.replace(/^\/weapi\//, '/api/').replace(/\?.+$/, '').replace(/\/\d*$/, '')}
+		ctx.netease = {web: true, path: url.path.replace(/^\/weapi\//, '/api/').replace(/\?.+$/, '').replace(/\/\d*$/, ''), param: webParamOf(url.query)}
 		ctx.vipFallback = Boolean(vip.mode() && vip.isFallbackPath(ctx.netease.path))
 		startRequestLog(ctx, ctx.netease)
 	}
@@ -497,6 +499,7 @@ hook.request.after = ctx => {
 			finishRequestLog(ctx)
 		})
 		.catch(error => {
+			ctx.error = error
 			if (ctx.vipFallback && hook.request.fallback(ctx)) return
 			if (ctx.log) logs.update(ctx.log.rid, {
 				matchState: 'parse-error',
@@ -629,12 +632,14 @@ const computeHash = task => request('GET', task.url).then(response => crypto.md5
 // would otherwise be delivered as "playable" without ever asking the LX
 // source. Compare the requested and origin quality before accepting it.
 const LEVEL_QUALITY = {
-	standard: '128k', higher: '192k', exhigh: '320k', lossless: 'flac',
+	standard: '128k', higher: '192k', exhigh: '320k', hq: '320k', lossless: 'flac',
 	hires: 'hires', jyeffect: 'jyeffect', sky: 'sky', vivid: 'vivid',
 	dolby: 'atmos', atmos: 'atmos', atmos_plus: 'atmos_plus',
 	jymaster: 'jymaster', master: 'jymaster',
-	surround: 'sky', spatial: 'jyeffect', audio_vivid: 'vivid',
-	audiovivid: 'vivid', sq: 'flac', 'hi-res': 'hires', hi_res: 'hires',
+	surround: 'sky', spatial: 'jyeffect', 'spatial audio': 'jyeffect',
+	spatial_audio: 'jyeffect', spatialaudio: 'jyeffect',
+	spatial_effect: 'jyeffect', 'spatial-audio': 'jyeffect',
+	audio_vivid: 'vivid', audiovivid: 'vivid', sq: 'flac', 'hi-res': 'hires', hi_res: 'hires',
 	// 音源实际返回/声明的档位，用于判断原曲是否已经足够，避免把
 	// flac24bit 当成未知档位而误判。
 	'32k': '32k', '64k': '64k', '128k': '128k', '192k': '192k',
@@ -648,6 +653,70 @@ const QUALITY_RANK = {
 	hires: 9, master: 10, jymaster: 10,
 }
 const qualityFromLevel = level => LEVEL_QUALITY[String(level || '').toLowerCase()] || null
+// 客户端回显的音质档位必须使用客户端自己的 level 名（jymaster/jyeffect/...），
+// 不能把音源内部的 master/flac 直接写回去：新版客户端只认这些字符串，不认识就
+// 会继续显示切换前的档位。请求什么档位，就把响应里的 level 固定成什么档位。
+const CLIENT_LEVEL_ALIASES = {
+	master: 'jymaster',
+	spatial: 'jyeffect',
+	'spatial audio': 'jyeffect',
+	spatial_audio: 'jyeffect',
+	spatialaudio: 'jyeffect',
+	spatial_effect: 'jyeffect',
+	'spatial-audio': 'jyeffect',
+	surround: 'sky',
+	'hi-res': 'hires',
+	hi_res: 'hires',
+	sq: 'lossless',
+	hq: 'exhigh',
+	audio_vivid: 'vivid',
+	audiovivid: 'vivid',
+}
+const CLIENT_LEVELS = new Set([
+	'standard', 'higher', 'exhigh', 'lossless', 'hires',
+	'jyeffect', 'dolby', 'atmos', 'jymaster', 'sky', 'vivid',
+])
+const clientLevelOf = param => {
+	const value = String((param && param.level) || '').trim().toLowerCase()
+	if (!value) return null
+	if (CLIENT_LEVEL_ALIASES[value]) return CLIENT_LEVEL_ALIASES[value]
+	return CLIENT_LEVELS.has(value) ? value : null
+}
+// 明文 /api、/weapi 请求的音质参数全在 query string 里，不像 eapi 有解密后的
+// params 对象。以前 web 分支只记 path，level/br 被丢掉，导致网页端和任何走
+// 明文接口的取链一律按默认档处理，客户端切档完全没反应。
+const WEB_PARAM_KEYS = ['id', 'ids', 'br', 'level', 'encodeType', 'immerseType', 'e_r', 'resourceType', 'resourceTypeList']
+const webParamOf = query => {
+	const parsed = query ? querystring.parse(query) : {}
+	const param = {}
+	WEB_PARAM_KEYS.forEach(key => {
+		if (parsed[key] !== undefined) param[key] = parsed[key]
+	})
+	return param
+}
+const SOURCE_LEVEL_ALIASES = {
+	master: 'jymaster',
+	flac: 'lossless',
+	flac24bit: 'hires',
+	'24bit': 'hires',
+	'320k': 'exhigh',
+	'256k': 'higher',
+	'192k': 'higher',
+	'128k': 'standard',
+}
+const responseLevelOf = (param, song, br) => {
+	const requestedLevel = clientLevelOf(param)
+	const requestedQuality = requestedQualityOf(param)
+	const source = String((song && song.level) || '').trim().toLowerCase()
+	const sourceLevel = SOURCE_LEVEL_ALIASES[source]
+		|| (CLIENT_LEVELS.has(source) ? source : null)
+		|| vip.audioLevel(br)
+	// 只有实际交付档位满足请求档位时才回显请求档位。降级时返回实际档位，
+	// 避免客户端把 128k MP3 / 16bit FLAC 标成 higher/jyeffect 并写进自己的缓存。
+	if (requestedLevel && requestedQuality && qualitySatisfies(actualQualityOf(song), requestedQuality))
+		return requestedLevel
+	return sourceLevel || requestedLevel
+}
 const actualQualityOf = item => {
 	const declared = qualityFromLevel(item.level)
 	if (declared) return declared
@@ -747,7 +816,10 @@ const tryMatch = ctx => {
 				// 新版客户端按 level / encodeType 判断拿到的音质，缺失时会当成
 				// 无法识别的音频而拒绝播放。
 				item.encodeType = item.type
-				item.level = song.level || vip.audioLevel(item.br)
+				// 客户端靠响应中的 level 更新“当前音质”。只有源实际达到请求档位时
+				// 才回显请求值；发生降级时回显实际档位，避免把 128k 标成 higher、
+				// 把普通 FLAC 标成 hires，让客户端误以为切换成功。
+				item.level = responseLevelOf(param, song, item.br)
 				if (ctx.log && ctx.log.rid) logs.update(ctx.log.rid, { delivery: 'source' })
 				return song
 			})
@@ -784,6 +856,9 @@ const tryMatch = ctx => {
 						// 换源没命中，但网易原曲仍然可播（通常只是音质低于请求档位）。
 						// 回退原曲而不是把整条请求判失败：客户端至少能听到歌，日志里
 						// 明确标成“网易原曲（降级）”，不计入换源失败率。
+						// level 仍按实际可达档位回显：原曲是 128k 时不能标成 higher，
+						// 否则客户端会认为切换成功，实际播放的仍是标准音质。
+						item.level = responseLevelOf(param, item, item.br)
 						logs.update(ctx.log.rid, {
 							matchState: 'not-needed',
 							directReason: 'quality-degraded',
@@ -860,6 +935,6 @@ const tryMatch = ctx => {
 	return Promise.all(tasks).catch(() => {})
 }
 
-hook._internal = {blockTrial, qualityFromLevel, actualQualityOf, requestedQualityOf, needsSource, isFlacUrl, rememberVipFallback, recallVipFallback}
+hook._internal = {blockTrial, qualityFromLevel, clientLevelOf, responseLevelOf, actualQualityOf, requestedQualityOf, needsSource, isFlacUrl, rememberVipFallback, recallVipFallback, webParamOf}
 
 module.exports = hook

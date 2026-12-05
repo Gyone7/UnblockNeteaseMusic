@@ -1,6 +1,32 @@
 const request = require('../../../request')
 const { zzcSign } = require('../sign')
 const { decodeName, formatSingerName, toNumber } = require('../utils')
+const { typeEntry } = require('../size')
+
+// QQ 搜索返回的 file 节点已经带各档大小，无需再调 CgiGetTrackInfo。
+// 档位对应关系与参考项目 tx/quality_detail.js 一致：
+// size_128mp3 / size_320mp3 / size_flac / size_hires，
+// size_new[1] = atmos，size_new[2] = atmos_plus，size_new[0] = master。
+const parseTypes = file => {
+	const types = []
+	const _types = {}
+	const push = (quality, bytes) => {
+		const entry = typeEntry(bytes)
+		if (!entry) return
+		types.push(Object.assign({ type: quality }, entry))
+		_types[quality] = entry
+	}
+	if (!file) return { types, _types }
+	push('128k', file.size_128mp3)
+	push('320k', file.size_320mp3)
+	push('flac', file.size_flac)
+	push('hires', file.size_hires)
+	const extra = Array.isArray(file.size_new) ? file.size_new : []
+	push('atmos', extra[1])
+	push('atmos_plus', extra[2])
+	push('master', extra[0])
+	return { types, _types }
+}
 
 const makeSearchId = () => {
 	let guid = ''
@@ -58,6 +84,7 @@ const search = async (keyword, page = 1, limit = 50) => {
 	const result = []
 	raw.forEach(item => {
 		if (!item || !item.mid) return
+		const { types, _types } = parseTypes(item.file)
 		result.push({
 			source: 'tx',
 			name: decodeName((item.title || item.name || '') + (item.title_extra || '')),
@@ -68,9 +95,11 @@ const search = async (keyword, page = 1, limit = 50) => {
 			songId: item.id,
 			strMediaMid: item.file && item.file.media_mid,
 			albumMid: item.album && item.album.mid,
+			types,
+			_types,
 		})
 	})
 	return result
 }
 
-module.exports = { search }
+module.exports = { search, parseTypes }

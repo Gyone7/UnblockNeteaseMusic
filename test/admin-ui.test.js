@@ -27,8 +27,40 @@ test('管理台保留原生静态资源并提供完整的标签页语义', () =>
 	assert.doesNotMatch(html, /<(?:script|link)[^>]+(?:src|href)="https?:\/\//)
 })
 
+test('在线音源提供手动仓库、批量分析和逐条勾选导入', () => {
+	for (const id of ['ghManualRepo', 'ghManualAnalyzeBtn', 'ghRateStatus', 'ghAnalysis', 'ghAnalysisStatus', 'ghSelectAllBtn', 'ghImportSelectedBtn', 'ghAnalysisClearBtn', 'ghAnalyzeResultsBtn', 'ghAnalyzeMissingBtn', 'ghCleanUnanalyzedBtn', 'ghStopAnalysisBtn']) {
+		assert.ok(html.includes(`id="${id}"`), `缺少在线音源控件 ${id}`)
+	}
+	assert.match(html, /检索后自动分析并导入可用脚本/)
+	assert.match(html, /分析未分析/)
+	assert.match(html, /清理未分析/)
+	assert.match(script, /data-repo-analyze/)
+	assert.match(script, /data-gh-select/)
+	assert.match(script, /data-gh-import-one/)
+	assert.match(script, /function ghAnalyzeRepo/)
+	assert.match(script, /function ghStartBatchAnalysis/)
+	assert.match(script, /remove-unanalyzed/)
+	assert.match(script, /ghShowInvalid/)
+	assert.match(script, /function ghImportPaths/)
+	assert.match(script, /ghShowRate/)
+	assert.match(script, /candidateTotal/)
+	assert.match(script, /命中 15 分钟检索缓存/)
+	assert.match(html, /导入后自动解析能力并体检/)
+	assert.match(script, /function autoJobOf/)
+	assert.match(script, /function scheduleAutoRefresh/)
+	assert.match(script, /function ghWatchHarvest/)
+	assert.match(script, /autoImport: true/)
+})
+
+test('音源卡片显示元数据提示，管理端口不再写死', () => {
+	assert.match(script, /const warnings = sourceMetaWarnings\(s\);/)
+	assert.match(script, /if \(warnings\) badges\.push\(warnings\);/)
+	assert.match(script, /adminPort\.textContent = String\(state\.adminPort/)
+	assert.match(script, /proxyPort\.textContent = String\(state\.proxyPort/)
+})
+
 test('测试表单、进度和日志详情具有可访问名称与状态语义', () => {
-	for (const id of ['testSource', 'testPlatform', 'testQuality', 'testKeyword', 'testKeywordWy', 'testSkipCooling']) {
+	for (const id of ['testSource', 'testPlatform', 'testQuality', 'testKeyword', 'testKeywordWy']) {
 		assert.match(html, new RegExp(`for="${id}"`))
 	}
 	assert.match(html, /id="testProgress"[^>]*role="progressbar"[^>]*aria-valuemin="0"[^>]*aria-valuemax="100"/)
@@ -70,6 +102,8 @@ test('测试详情直链只接受 HTTP(S) 协议', () => {
 		$: element,
 		esc: value => String(value),
 		fmtSize: () => '',
+		qualityMeta: () => ({ label: {}, rank: {} }),
+		testFailureLabel: () => '',
 		modalResult: null,
 		modalMask: { hidden: true },
 	}
@@ -88,6 +122,46 @@ test('测试详情直链只接受 HTTP(S) 协议', () => {
 	assert.equal(elements.get('mOpen').style.display, '')
 	assert.equal(elements.get('mOpen').href, 'https://example.com/audio.flac')
 	assert.equal(sandbox.modalResult.url, 'https://example.com/audio.flac')
+})
+
+test('测试结果状态与详情暴露失败分类和可执行建议', () => {
+	const elements = new Map()
+	const element = id => {
+		if (!elements.has(id)) elements.set(id, { style: {}, textContent: '', className: '', innerHTML: '', href: '' })
+		return elements.get(id)
+	}
+	const sandbox = {
+		URL,
+		$: element,
+		esc: value => String(value),
+		fmtSize: () => '',
+		qualityMeta: () => ({ label: { '128k': '128k' }, rank: {} }),
+		modalResult: null,
+		modalMask: { hidden: true },
+	}
+	vm.runInNewContext([
+		extract('function safeHttpUrl(value) {', '\n\nfunction sourceCapabilitiesHtml'),
+		extract('const testFailureLabels = {', '\nfunction testResultState'),
+		extract('function testResultState(r) {', '\ntry {'),
+		extract('function openModal(r) {', '\n\nfunction closeModal'),
+		'globalThis.stateOf = testResultState',
+		'globalThis.open = openModal',
+	].join('\n'), sandbox)
+
+	assert.equal(sandbox.stateOf({ skipped: true, failureKind: 'unsupported' }).text, '不支持')
+	assert.equal(sandbox.stateOf({ skipped: true, failureKind: 'rate-limit' }).text, '限流')
+	assert.equal(sandbox.stateOf({ ok: false, failureKind: 'timeout' }).text, '超时')
+	assert.equal(sandbox.stateOf({ ok: true }).text, '通过')
+
+	sandbox.open({
+		quality: '128k', skipped: true, failureKind: 'rate-limit',
+		error: '请求过于频繁：每60秒最多50次', hint: '音源限流，稍后重试', retryable: true,
+	})
+	assert.match(elements.get('mStatus').textContent, /跳过 · 限流/)
+	assert.match(elements.get('mBody').innerHTML, /原因分类/)
+	assert.match(elements.get('mBody').innerHTML, /处理建议/)
+	assert.match(elements.get('mBody').innerHTML, /可重试/)
+	assert.equal(elements.get('mOpen').style.display, 'none')
 })
 
 test('多层弹层隔离焦点且只恢复最上层关闭时的焦点', () => {
@@ -175,27 +249,52 @@ test('官方更新提示提供直链更新按钮', () => {
 	assert.equal(sandbox.updateModalItem.canAuto, true)
 })
 
-test('平台顺序保存会忽略过期响应', async () => {
-	let codes = ['wy', 'kg']
-	const requests = []
-	const box = { querySelectorAll: () => codes.map(code => ({ dataset: { code } })) }
-	const sandbox = {
-		$: () => box,
-		state: { platformOrder: [] },
-		toast() {},
-		renderSwitch() {},
-		api: (url, options) => new Promise(resolve => requests.push({ order: JSON.parse(options.body).order, resolve })),
-	}
-	vm.runInNewContext(extract('let platformOrderSaveSeq = 0;', '\n\n// ---- 客户端请求日志'), sandbox)
+test('音源删除/更新会触发测试结果重新加载，新增音源不误清历史结果', () => {
+	const sandbox = { Map }
+	vm.runInNewContext([
+		extract('function sourceStateMap(sources) {', 'async function loadState()'),
+		'globalThis.sourceStateMap = sourceStateMap',
+		'globalThis.testSourcesChanged = testSourcesChanged',
+	].join('\n'), sandbox)
+	const before = sandbox.sourceStateMap([
+		{ name: 'a.js', size: 10, mtime: 100 },
+		{ name: 'b.js', size: 20, mtime: 200 },
+	])
+	assert.equal(sandbox.testSourcesChanged(null, before), false)
+	const added = sandbox.sourceStateMap([
+		{ name: 'a.js', size: 10, mtime: 100 },
+		{ name: 'b.js', size: 20, mtime: 200 },
+		{ name: 'c.js', size: 30, mtime: 300 },
+	])
+	assert.equal(sandbox.testSourcesChanged(before, added), false)
+	const removed = sandbox.sourceStateMap([{ name: 'a.js', size: 10, mtime: 100 }])
+	assert.equal(sandbox.testSourcesChanged(added, removed), true)
+	const updated = sandbox.sourceStateMap([
+		{ name: 'a.js', size: 10, mtime: 101 },
+		{ name: 'b.js', size: 20, mtime: 200 },
+	])
+	assert.equal(sandbox.testSourcesChanged(before, updated), true)
+})
 
-	const first = sandbox.savePlatformOrder()
-	codes = ['kg', 'wy']
-	const second = sandbox.savePlatformOrder()
-	requests[1].resolve({ order: ['kg', 'wy'] })
-	await second
-	requests[0].resolve({ order: ['wy', 'kg'] })
-	await first
-	assert.deepEqual(Array.from(sandbox.state.platformOrder), ['kg', 'wy'])
+test('管理台不再显示平台排序、取链策略或冷却开关', () => {
+	assert.doesNotMatch(html, /platformRouting/)
+	assert.doesNotMatch(html, /取链策略/)
+	assert.doesNotMatch(html, /平台顺序/)
+	assert.doesNotMatch(html, /testSkipCooling/)
+	assert.doesNotMatch(html, /冷却|半开|熔断/)
+	assert.match(html, /音质封禁/)
+	assert.match(html, /音源×平台×音质/)
+	assert.match(script, /data-rreset-platform/)
+	assert.match(script, /data-platform="\${esc\(platform\)}"/)
+})
+
+test('取链路由页提供路由概览和可展开的封禁详情', () => {
+	assert.match(html, /runtimeStats/)
+	assert.match(html, /runtimeExpandAllBtn/)
+	assert.match(script, /rt-platform-badges/)
+	assert.match(script, /data-rtoggle/)
+	assert.match(script, /rt-detail/)
+	assert.match(script, /data-rprobe-pair/)
 })
 
 test('测试结果音源摘要支持 Enter 和空格展开', () => {
@@ -252,40 +351,17 @@ test('测试结果音源摘要支持 Enter 和空格展开', () => {
 	assert.equal(prevented, 2)
 })
 
-test('平台顺序支持 Alt 加方向键调整并保存', () => {
-	const handlers = new Map()
-	const moves = []
-	let saves = 0
-	const previous = { classList: { contains: () => false } }
-	const next = { classList: { contains: () => false }, nextSibling: null }
-	const item = {
-		dataset: { code: 'wy' },
-		previousElementSibling: previous,
-		nextElementSibling: next,
-		getAttribute: () => 'true',
-		addEventListener(name, handler) { handlers.set(name, handler) },
-		focus() {},
-	}
-	const box = {
-		dataset: {},
-		querySelectorAll(selector) { return selector.includes('[draggable]') ? [item] : [item, previous, next] },
-		addEventListener() {},
-		insertBefore(...args) { moves.push(args) },
-	}
-	const sandbox = {
-		refreshPlatformOrderLabels() {},
-		savePlatformOrder() { saves += 1 },
-	}
-	vm.runInNewContext(extract('function initPlatformDrag(box) {', '\n\nlet platformOrderSaveSeq'), sandbox)
-	sandbox.initPlatformDrag(box)
+test('管理台不再显示平台顺序拖拽标识', () => {
+	assert.doesNotMatch(html, /platform-item|platform-routing/)
+	assert.doesNotMatch(html, /拖动调整|第 . 顺位/)
+})
 
-	let prevented = 0
-	handlers.get('keydown')({ key: 'ArrowLeft', altKey: false, preventDefault() { prevented += 1 } })
-	assert.equal(moves.length, 0)
-	assert.equal(saves, 0)
-
-	handlers.get('keydown')({ key: 'ArrowLeft', altKey: true, preventDefault() { prevented += 1 } })
-	assert.deepEqual(moves, [[item, previous]])
-	assert.equal(saves, 1)
-	assert.equal(prevented, 1)
+test('筛选变更会清空批量勾选，测试中修改条件会停止旧任务', () => {
+	assert.match(script, /function clearPickedSources\(\)/)
+	assert.match(script, /clearPickedSources\(\)/)
+	assert.match(script, /测试条件已更改，已停止上一轮测试/)
+	assert.match(script, /发现条件变化就停掉旧任务/)
+	assert.match(script, /function revealImportedSources\(/)
+	assert.match(script, /revealImportedSources\(results\)/)
+	assert.match(script, /revealImportedSources\(data\.results \|\| \[\]\)/)
 })

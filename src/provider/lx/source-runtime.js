@@ -1,4 +1,4 @@
-// 已激活音源文件发现与 LX 运行时实例缓存（按 mtime 失效、LRU 上限）。
+// 音源文件发现与 LX 运行时实例缓存（按 mtime 失效、LRU 上限）。
 const fs = require('fs')
 const path = require('path')
 const config = require('../../config')
@@ -9,8 +9,8 @@ const { createRuntime } = require('./runtime')
 // Keep the third-party source's own logging quiet unless explicitly enabled.
 const silent = { log() {}, info() {}, warn() {}, error() {}, debug() {}, trace() {} }
 
-// 所有音源一起参与路由：不再依赖 .active 的“启用某个音源”设定。
-// .active 仅保留为“首选/测试对象”的兼容提示，缺省时自动取运行时评分最高者。
+// 所有音源一起参与路由：不再有“当前默认音源”或 .active 标记。
+// resolveSourceFile 仅作为单音源兼容接口，返回运行时评分最高者。
 const listSourceNames = () => {
 	const dir = config.sources.dir
 	let names = []
@@ -31,18 +31,8 @@ const rankSources = () => {
 }
 
 const resolveSourceFile = () => {
-	const dir = config.sources.dir
-	const marker = path.join(dir, '.active')
-	try {
-		const name = fs.readFileSync(marker, 'utf8').trim()
-		if (name) {
-			const candidate = path.join(dir, name)
-			if (fs.existsSync(candidate)) return candidate
-		}
-	}
-	catch (error) {}
 	const first = rankSources()[0]
-	return first ? path.join(dir, first.name) : null
+	return first ? path.join(config.sources.dir, first.name) : null
 }
 
 const resolveSourceFiles = () => {

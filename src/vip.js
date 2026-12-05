@@ -5,8 +5,8 @@
 // 用户一选择高音质，客户端在发请求之前就弹出「开通会员」。
 //
 // ENABLE_LOCAL_VIP 让代理把这两处都按付费会员来回答：
-//   true / cvip -> 黑胶 VIP（vipType 11）
-//   svip        -> SVIP（vipType 100）
+//   true / cvip -> 黑胶 VIP（vipType 11，最高无损）
+//   svip        -> 黑胶 SVIP（vipType 100，解锁母带；实测客户端认 100 才发 jymaster）
 // LOCAL_VIP_UID 可选，只对列出的用户 id 生效。
 
 const appConfig = require('./config')
@@ -27,6 +27,21 @@ const VIP_ICON_PATHS = ['/api/delivery/cashier/pc/vip/icon']
 // 让音质/下载入口变灰；它和 vip/info、nuser/account 是同一层启动依赖。
 const VIP_AUTH_PATHS = ['/api/vipauth/app/auth/query']
 
+// 桌面客户端 3.x 的 NPU（AI 超分）开关一旦打开，用户选「超清母带 / 臻音」时
+// 客户端不会发 level=jymaster，而是先用 level=lossless 取原始音频，再在本地
+// 用模型超分，最后把响应里的 level 改回 jymaster。后果：后台日志永远看不到
+// 母带请求，代理也没机会按母带路由，实际播的是无损超分出来的假母带。
+//
+// 下面两个接口决定 NPU 是否启用，把它们改成「不支持」，客户端才会发真实的
+// level=jymaster。客户端对两者都有容错：modelList 为空或 modelOffline=true 走
+// NpuInit_Delivery_Undercover / NoSupport 直接返回；abtest 分组不是 "c" 时走
+// NpuInit_Blacklist 直接返回。
+const NPU_DELIVERY_PATHS = ['/api/dai/distribute/getModelInfoList']
+const ABTEST_PATHS = ['/api/rtrs/abt/front/expinfo/list']
+// 实验名固定；分组改成 t1 命中客户端的黑名单分支。
+const NPU_ABTEST_EXP = 'PH-PC-NPU-Switch'
+const NPU_ABTEST_GROUP = 't1'
+
 const BATCH_PATHS = new Set(['/batch', '/api/batch'])
 const isFallbackPath = path => BATCH_PATHS.has(path)
 	|| VIP_INFO_PATHS.includes(path)
@@ -34,15 +49,20 @@ const isFallbackPath = path => BATCH_PATHS.has(path)
 	|| VIP_ICON_PATHS.includes(path)
 	|| VIP_AUTH_PATHS.includes(path)
 	|| USER_DETAIL_PATHS.some(pattern => pattern.test(path))
+	|| NPU_DELIVERY_PATHS.includes(path)
+	|| ABTEST_PATHS.includes(path)
 const YEAR = 366 * 24 * 60 * 60 * 1000
 const VIP_LEVEL = 7
 // 客户端音质菜单直接读 privilege.flag 的能力位：
-// hires(12) / dolby(14) / jymaster(16) / jyeffect(17)。
-// 客户端不再下发沉浸环绕音 sky(18) 和全景声 vivid(21)，避免菜单里继续
-// 出现这两个选项；旧客户端如果仍缓存了这两个值，播放链路会按 atmos 兜底。
+// hires(12) / dolby(14) / jymaster(16) / jyeffect(17) / sky(18)。
+// sky(沉浸环绕声) 可以由音源里真实的 6 声道 atmos 文件交付，所以放出来；
+// vivid(全景声, bit21) 仍然清掉——没有任何音源能给 7.1/Audio Vivid，
+// 强行放出来只能拿 5.1 冒充，属于假交付。
 const TRY_FLAG_BIT = 1 << 10
-const QUALITY_FLAG_BITS = (1 << 12) | (1 << 14) | (1 << 16) | (1 << 17)
-const REMOVED_QUALITY_BITS = (1 << 18) | (1 << 21)
+const HIRES_FLAG_BIT = 1 << 12
+const SKY_FLAG_BIT = 1 << 18
+const QUALITY_FLAG_BITS = HIRES_FLAG_BIT | (1 << 14) | (1 << 16) | (1 << 17) | SKY_FLAG_BIT
+const REMOVED_QUALITY_BITS = (1 << 21)
 // 头像旁的 SVIP 标：redplus.rights 为 true 且 redVipLevel >= 8 时客户端画 SVIP 标，
 // 小于 8 会画成普通黑胶等级标。
 const SVIP_BADGE_LEVEL = 8
@@ -53,7 +73,7 @@ let ownerUid = 0
 
 const LEVELS = [
 	'standard', 'higher', 'exhigh', 'lossless', 'hires',
-	'jyeffect', 'dolby', 'atmos', 'jymaster',
+	'jyeffect', 'dolby', 'atmos', 'sky', 'jymaster',
 ]
 
 // 客户端音质菜单和歌曲列表角标都按 privilege 的 maxbr 生成；
@@ -67,6 +87,7 @@ const LEVEL_BITRATE = {
 	dolby: 2999000,
 	jyeffect: 3999000,
 	jymaster: 4999000,
+	sky: 5999000,
 	atmos: 6999000,
 }
 
@@ -103,8 +124,9 @@ const patchEntitlement = (info, level, allowed) => {
 	const data = info && info.data
 	if (!data) return false
 	if (allowed.length && !allowed.includes(Number(data.userId))) return false
-	// 配了 LOCAL_VIP_UID 时，vip/info 就能确认本人 uid，后续用户详情据此放行。
-	if (allowed.length) ownerUid = Number(data.userId) || ownerUid
+	// 配置了 LOCAL_VIP_UID 时由 vip/info 确认本人；未配置白名单时本地会员
+	// 对所有账号生效，也顺手记下当前账号，供用户详情按本人放行。
+	if (!ownerUid) ownerUid = Number(data.userId) || ownerUid
 	const now = Number(data.now) || Date.now()
 	const expireTime = now + YEAR
 	const base = {
@@ -158,6 +180,9 @@ const patchEntitlement = (info, level, allowed) => {
 const patchProfile = (profile, level) => {
 	if (!profile || typeof profile !== 'object') return false
 	try {
+		// 3.1.43 桌面端靠 vipType 决定音质菜单上限：100=黑胶 SVIP（母带可选），
+		// 11=黑胶 VIP（最高无损，母带选项会被客户端回落到当前设置）。
+		// 2026-12-04 实测：写 100 时客户端确实发出 level=jymaster，写 11 后只到 hires/lossless。
 		profile.vipType = level === 'svip' ? 100 : 11
 		const expireTime = Date.now() + YEAR
 		const rights = (vipCode, vipLevel) => ({
@@ -202,11 +227,16 @@ const patchUserDetail = (detail, level, allowed) => {
 	const uid = Number(profile.userId)
 	if (!uid) return false
 	if (allowed.length && !allowed.includes(uid)) return false
-	// 还不知道当前登录 uid 时不碰用户详情，防止把别人的会员标也改出来。
-	const known = (ownerUid && uid === ownerUid) || allowed.includes(uid)
-	if (!known) return false
+	// 客户端启动顺序不固定：用户详情可能早于 vip/info / account 到达。
+	// 未配置白名单且还不知道本人 uid 时，先按本地会员放行当前详情；一旦
+	// vip/info 或 account 确认了 uid，就只改这个账号，避免改到别人。
+	if (!allowed.length && ownerUid && uid !== ownerUid) return false
+	// 客户端不只用 vipType 解锁音质菜单，还会用 profile.vipRights 判断
+	// 实际可播放到的档位。只补 vipType 时菜单能勾选 Master，但取链会
+	// 静默降回 lossless；这里复用账号接口的完整权益补丁。
+	if (!patchProfile(profile, level)) return false
 	debug('user-detail hit', uid, level, 'owner', ownerUid, 'allowed', allowed.join(','))
-	return patchProfile(profile, level)
+	return true
 }
 
 // 单个响应可能是独立接口，也可能是 /batch 里的一项。
@@ -241,13 +271,56 @@ const patchVipAuth = auth => {
 	return patched
 }
 
+// NPU 模型下发接口：把超分模型标成不支持。
+// 客户端要求 code===200 且 data 为真才用新数据，否则回退 localStorage 里的
+// 上一次 npuLatestDeliveryInfo，所以只能清空 data.modelList，不能把 data 置空。
+const patchNpuDelivery = delivery => {
+	if (!delivery || typeof delivery !== 'object') return false
+	const data = delivery.data
+	if (!data || typeof data !== 'object') return false
+	if (!Array.isArray(data.modelList)) return false
+	let patched = false
+	for (const item of data.modelList) {
+		if (!item || typeof item !== 'object') continue
+		if (item.modelId !== 'super_res_model') continue
+		item.modelOffline = true
+		patched = true
+	}
+	if (!patched) return false
+	data.modelList = data.modelList.filter(item => !item || typeof item !== 'object' || item.modelId !== 'super_res_model')
+	return true
+}
+
+// abtest 实验列表：把 NPU 分组改到黑名单组，客户端就不会初始化 NPU。
+const patchAbtest = body => {
+	if (!body || typeof body !== 'object') return false
+	const list = Array.isArray(body.data) ? body.data : null
+	if (!list) return false
+	let patched = false
+	for (const item of list) {
+		if (!item || typeof item !== 'object') continue
+		if (item.expName !== NPU_ABTEST_EXP) continue
+		if (item.expGroupName === NPU_ABTEST_GROUP) continue
+		item.expGroupName = NPU_ABTEST_GROUP
+		patched = true
+	}
+	return patched
+}
+
 const applyLocalVip = (body, path, options) => {
 	const settings = options || {}
 	const level = settings.mode !== undefined ? settings.mode : mode()
-	if (!level || !body) return false
+	if (!body) return false
+	// NPU 超分与会员伪装无关，只受 LX_DISABLE_NPU 控制：即使没开本地会员，也要
+	// 让客户端发真实的 level=jymaster，否则后台永远看不到母带请求。
+	let patched = false
+	if (!BATCH_PATHS.has(path) && appConfig.vip.disableNpu) {
+		if (NPU_DELIVERY_PATHS.includes(path) && patchNpuDelivery(body)) patched = true
+		if (ABTEST_PATHS.includes(path) && patchAbtest(body)) patched = true
+	}
+	if (!level) return patched
 	const allowed = Array.isArray(settings.uids) ? settings.uids : uids()
 	const batched = BATCH_PATHS.has(path)
-	let patched = false
 	for (const target of VIP_INFO_PATHS) {
 		const entry = batched ? body[target] : (path === target ? body : null)
 		if (entry && patchEntitlement(entry, level, allowed)) patched = true
@@ -351,6 +424,12 @@ const patchItem = (value, localVip) => {
 	// SVIP 伪装到超清母带；普通 CVIP 只放到无损。
 	const targetLevel = enabled ? (localVip === 'svip' ? 'jymaster' : 'lossless') : null
 	const targetBitrate = targetLevel ? LEVEL_BITRATE[targetLevel] : 0
+	// 菜单按 maxbr 过滤档位：只给到母带的 4999000，5999000 的沉浸环绕声会被
+	// 客户端直接滤掉。SVIP 下把数值上限抬到 sky 档，但等级名仍留 jymaster，
+	// 免得把默认档位改成别的。
+	const maxBitrate = enabled && localVip === 'svip'
+		? Math.max(targetBitrate, LEVEL_BITRATE.sky || 0)
+		: targetBitrate
 	const isPrivilege = 'maxbr' in value || 'playMaxbr' in value || 'downloadMaxbr' in value
 		|| 'maxBrLevel' in value || 'playMaxBrLevel' in value || 'downloadMaxBrLevel' in value
 		|| 'plLevel' in value || 'dlLevel' in value
@@ -389,8 +468,12 @@ const patchItem = (value, localVip) => {
 	if (enabled) {
 		// 只放开保留的音质位；sky/vivid 必须从上游已有 flag 里清掉，
 		// 否则客户端菜单仍会显示沉浸环绕音和全景声。
+		const qualityBits = appConfig.vip.hideHires
+			? QUALITY_FLAG_BITS & ~HIRES_FLAG_BIT
+			: QUALITY_FLAG_BITS
+		const hiddenBits = appConfig.vip.hideHires ? HIRES_FLAG_BIT : 0
 		if ('flag' in value && ('pl' in value || 'dl' in value || 'plLevel' in value || 'dlLevel' in value))
-			value.flag = (Number(value.flag) | QUALITY_FLAG_BITS) & ~TRY_FLAG_BIT & ~REMOVED_QUALITY_BITS
+			value.flag = (Number(value.flag) | qualityBits) & ~TRY_FLAG_BIT & ~REMOVED_QUALITY_BITS & ~hiddenBits
 		if ('freeTrialInfo' in value) value.freeTrialInfo = null
 		if (value.freeTrialPrivilege && typeof value.freeTrialPrivilege === 'object') {
 			value.freeTrialPrivilege = Object.assign({}, value.freeTrialPrivilege, {
@@ -407,12 +490,12 @@ const patchItem = (value, localVip) => {
 	if (enabled && targetLevel && isPrivilege) {
 		// 数值、等级、下载/播放上限全部对齐。客户端选择音质时用 maxbr 生成菜单，
 		// 用 maxBrLevel / plLevel 判断账号权限；两者不一致就会出现“有等级但只有 SQ”。
-		value.maxbr = targetBitrate
-		if ('playMaxbr' in value) value.playMaxbr = targetBitrate
-		if ('downloadMaxbr' in value) value.downloadMaxbr = targetBitrate
+		value.maxbr = maxBitrate
+		if ('playMaxbr' in value) value.playMaxbr = maxBitrate
+		if ('downloadMaxbr' in value) value.downloadMaxbr = maxBitrate
 		// 旧版播放器还读 pl/dl 数值字段；只写 level 字段会在这里被 999000 卡住。
-		if ('pl' in value) value.pl = targetBitrate
-		if ('dl' in value) value.dl = targetBitrate
+		if ('pl' in value) value.pl = maxBitrate
+		if ('dl' in value) value.dl = maxBitrate
 		value.maxBrLevel = targetLevel
 		value.playMaxBrLevel = targetLevel
 		value.downloadMaxBrLevel = targetLevel
@@ -435,6 +518,8 @@ module.exports = {
 	applyLocalVip,
 	synthesizeResponse: synthesizeVipResponse,
 	patchItem,
+	patchNpuDelivery,
+	patchAbtest,
 	// 供单元测试直接指定伪装等级，不依赖进程环境变量。
 	_internal: {patchEntitlement, patchAccount},
 }

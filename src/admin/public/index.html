@@ -36,7 +36,7 @@
         <button type="button" class="theme-btn" data-pref="light" title="浅色" aria-pressed="false">浅色</button>
         <button type="button" class="theme-btn" data-pref="dark" title="深色" aria-pressed="false">深色</button>
       </div>
-      <span class="chip">代理端口 <b>8080</b></span>
+      <span class="chip">代理端口 <b id="proxyPort">8080</b></span>
       <span class="chip">管理端口 <b id="adminPort">8088</b></span>
     </div>
   </header>
@@ -53,7 +53,7 @@
     <header class="view-head manage-head">
       <div>
         <h1>音源管理</h1>
-        <p>导入后即参与智能路由。先读取能力，再按需测试，健康度会自动影响后续调度。</p>
+        <p>导入后自动解析能力并体检；连续两轮全部失败会自动移到停用区，健康度自动影响后续调度。</p>
       </div>
       <div class="row">
         <button class="btn ghost" id="openOnlineBtn">在线音源</button>
@@ -64,7 +64,7 @@
     <div class="manage-stats" id="sourceSummary" aria-live="polite">
       <div class="stat"><span>可用音源</span><b id="statAvailable">—</b></div>
       <div class="stat"><span>已测试</span><b id="statTested">—</b></div>
-      <div class="stat"><span>冷却中</span><b id="statCooling">—</b></div>
+      <div class="stat"><span>封禁组合</span><b id="statCooling">—</b></div>
       <div class="stat"><span>已停用</span><b id="statDisabled">—</b></div>
     </div>
 
@@ -103,7 +103,7 @@
         <div class="source-skeleton"></div>
       </div>
       <div class="library-footer">
-        <span>所有已导入音源都会参与故障转移；“设为当前”只作为默认首选。</span>
+        <span>所有已导入音源都会参与故障转移，没有“当前默认”的优先级。</span>
         <button class="btn ghost small" id="srcDedupeBtn">扫描重复音源</button>
       </div>
     </div>
@@ -124,7 +124,7 @@
   <section class="view" id="view-test" role="tabpanel" aria-labelledby="tab-test">
     <header class="view-head">
       <h1>音源测试</h1>
-      <p>按平台和音质实测可用性，结果用于路由排序与冷却判断。</p>
+      <p>按平台和音质实测可用性。测试会绕过音质封禁，成功后自动解封对应的“音源×平台×音质”组合。</p>
     </header>
     <div class="card">
       <h2>测试条件</h2>
@@ -149,10 +149,6 @@
         <div class="field">
           <label for="testKeywordWy">网易云关键词</label>
           <input type="text" id="testKeywordWy" value="十年" />
-        </div>
-        <div class="field">
-          <span class="field-label">生产熔断</span>
-          <label class="check-label" for="testSkipCooling"><input type="checkbox" id="testSkipCooling" checked /> 跳过冷却中的音源、平台和音质</label>
         </div>
         <div class="field field-actions">
           <div class="row">
@@ -191,45 +187,28 @@
     </div>
   </section>
 
-  <!-- ===== 取链路由与熔断 ===== -->
+  <!-- ===== 音质封禁 ===== -->
   <section class="view" id="view-switch" role="tabpanel" aria-labelledby="tab-switch">
     <header class="view-head">
-      <h1>取链路由</h1>
-      <p>决定每次请求的音源/平台、降级顺序和冷却策略。</p>
+      <h1>音质封禁</h1>
+      <p>按“音源×平台×音质”统计失败；连续 3 次失败即封禁该平台上的该音质，客户端请求不再发往这个组合。</p>
     </header>
     <div class="card">
       <div class="runtime-toolbar">
         <div>
-          <h2>路由状态与熔断</h2>
-          <p class="sub">路由综合音质屏障、能力声明、成功率和延迟选择候选。平台故障只影响排序，音源与格子独立冷却；冷却结束仅放行一次半开探测。主动测试可跳过生产冷却，不改写生产熔断状态。</p>
+          <h2>音源 / 音质状态</h2>
+          <p class="sub">路由只按“音源×平台×音质”和客户端请求档位选择候选。封禁某个平台的某个音质不会影响同音源的其他平台。封禁后由后台定时探测，或在这里手动探测；拿到可播放链接才解封。</p>
         </div>
         <div class="row" style="gap:8px;align-items:center">
-          <button class="btn ghost small" id="runtimeResetAllBtn">重置全部冷却</button>
+          <button class="btn ghost small" id="runtimeExpandAllBtn">展开全部</button>
+          <button class="btn ghost small" id="runtimeResetAllBtn">重置全部封禁</button>
           <button class="btn ghost small" id="refreshRuntime">刷新状态</button>
         </div>
       </div>
       <div class="runtime-summary" id="runtimeSummary"><span class="runtime-pill">加载中…</span></div>
+      <div class="manage-stats runtime-stats" id="runtimeStats" aria-live="polite"></div>
       <div class="runtime-list" id="switchList"><div class="empty">加载中…</div></div>
-      <div class="platform-routing" id="platformRouting"></div>
       <div class="switch-hint" id="switchHint"></div>
-    </div>
-
-    <div class="card">
-      <div class="runtime-toolbar">
-        <div>
-          <h2>取链策略</h2>
-          <p class="sub">用策略预设、平台开关、最低音质和无损偏好控制取链行为；其余参数由预设与自动健康调度接管。</p>
-        </div>
-        <div class="row" style="gap:8px;align-items:center">
-          <button class="btn primary small" id="saveRoutingPolicy">保存策略</button>
-          <button class="btn ghost small" id="exportRoutingPolicy">导出</button>
-          <button class="btn ghost small" id="importRoutingPolicy">导入</button>
-          <button class="btn ghost small" id="resetRoutingPolicy">恢复默认</button>
-        </div>
-      </div>
-      <div class="routing-policy" id="routingPolicy"><div class="empty">加载中…</div></div>
-      <input type="file" id="routingImportFile" accept=".json,application/json" hidden />
-      <div class="switch-hint" id="routingPolicyHint"></div>
     </div>
   </section>
 
@@ -272,7 +251,6 @@
           <label class="log-limit-field">其他 <input type="number" id="logOtherLimit" min="20" max="1000" step="10" /></label>
           <span class="log-tool-hint">总计 <b id="logMaxLimit">—</b></span>
           <button type="button" class="btn ghost small" id="saveLogLimits">保存配额</button>
-          <span class="log-tool-hint" id="logLimitHint"></span>
         </div>
       </div>
       <div class="log-filters" id="logFilters"></div>
@@ -281,7 +259,7 @@
         <p>“音源日志”只统计实际调用外部音源的请求；“换源失败”也只统计这些请求里没取到地址的。普通接口透传和后台轮询的失败（网易 4xx/5xx、解析失败、客户端中断等）归入“上游失败”，不计入换源失败与音源失效率。原曲直出、普通 API 透传请在“全部请求”查看；自动续费、播放状态上报、时间校准等客户端后台轮询已聚合到“后台轮询”，与音源无关。歌名/歌手/专辑由网易云详情接口补齐，不调用外部音源，不扣音源次数。</p>
       </details>
       <div class="table-wrap" tabindex="0" role="region" aria-label="请求日志，可滚动">
-        <table class="res log-table" id="logTable">
+        <table class="res log-table">
           <colgroup>
             <col style="width:11%" /><col style="width:21%" /><col style="width:23%" /><col style="width:19%" /><col style="width:11%" /><col style="width:15%" />
           </colgroup>
@@ -332,7 +310,7 @@
       <div class="import-results" id="importResults" hidden></div>
     </div>
     <div class="modal-foot import-foot">
-      <span id="importHint">导入不会自动执行脚本；完成后可读取能力并测试。</span>
+      <span id="importHint">导入后自动解析能力并体检，无需手动读取；失败会提示重试。</span>
       <button class="btn ghost small" type="button" data-close="importModalMask">关闭</button>
     </div>
   </div>
@@ -344,7 +322,7 @@
     <div class="modal-head">
       <div>
         <h3 id="onlineModalTitle">在线音源</h3>
-        <p class="modal-sub">从 GitHub 发现候选仓库，确认后拉取；不会自动导入检索结果。</p>
+        <p class="modal-sub">检索后自动分析并导入可用脚本；也可以手动分析单个仓库，或只导入勾选的脚本。</p>
       </div>
       <button class="x" type="button" data-close="onlineModalMask" aria-label="关闭">×</button>
     </div>
@@ -352,25 +330,56 @@
       <div class="gh-section">
         <div class="runtime-toolbar">
           <div>
-            <h3>检索音源仓库</h3>
-            <p class="sub">仅展示候选，选择仓库后才会下载并导入可用脚本。</p>
+            <h3>1. 发现仓库</h3>
+            <p class="sub">检索只消耗少量 GitHub API 额度；也可以直接贴仓库地址，完全绕过搜索接口。</p>
           </div>
-          <button class="btn primary" id="ghDiscoverBtn">检索音源仓库</button>
+          <div class="row">
+            <button class="btn" id="ghAnalyzeResultsBtn" disabled>重新分析全部结果</button>
+            <button class="btn primary" id="ghDiscoverBtn">检索候选仓库</button>
+          </div>
         </div>
-        <div class="status-line" id="ghDiscoverStatus" role="status" aria-live="polite">就绪。检索后从下方结果中选择仓库。</div>
+        <div class="gh-manual">
+          <input id="ghManualRepo" type="text" autocomplete="off" spellcheck="false" placeholder="owner/repo 或 https://github.com/owner/repo" aria-label="手动输入 GitHub 仓库" />
+          <button class="btn" id="ghManualAnalyzeBtn">分析该仓库</button>
+        </div>
+        <div class="status-line" id="ghDiscoverStatus" role="status" aria-live="polite">就绪。先检索候选，或在上面手动输入仓库地址。</div>
+        <div class="status-line gh-rate" id="ghRateStatus" role="status" aria-live="polite"></div>
         <div id="ghResults"></div>
       </div>
       <div class="gh-section">
         <div class="runtime-toolbar">
           <div>
-            <h3>仓库清单与拉取</h3>
-            <p class="sub">管理已收录仓库，按需更新或开启定时检查。</p>
+            <h3>2. 脚本清单与导入</h3>
+            <p class="sub">检索会自动导入可用脚本；这里也可以手动勾选导入，已跟踪的脚本不会重复导入。</p>
           </div>
           <div class="row">
-            <button class="btn" id="ghPullBtn">拉取全部已保存仓库音源</button>
-            <label class="check-label"><input type="checkbox" id="ghAutoPull" /> 定时拉取</label>
-            <select id="ghPullInterval" aria-label="定时拉取频率">
-              <option value="0">停止后续定时拉取</option>
+            <button class="btn ghost small" id="ghAnalysisClearBtn" disabled>清空</button>
+            <button class="btn small" id="ghSelectAllBtn" disabled>全选可用</button>
+            <button class="btn primary small" id="ghImportSelectedBtn" disabled>导入选中</button>
+          </div>
+        </div>
+        <div class="status-line" id="ghAnalysisStatus" role="status" aria-live="polite">先检索或手动输入仓库；结果会列在这里，可一键分析全部结果。</div>
+        <div id="ghAnalysis"></div>
+      </div>
+      <div class="gh-section">
+        <div class="runtime-toolbar">
+          <div>
+            <h3>3. 已收录仓库与更新</h3>
+            <p class="sub">未分析记录会随检索自动分析；也可以在这里补跑，不需要的未分析记录可以一次清理，只移除记录，不删除已保存音源。</p>
+          </div>
+          <div class="row">
+            <button class="btn primary small" id="ghAnalyzeMissingBtn" disabled>分析未分析</button>
+            <button class="btn ghost small" id="ghCleanUnanalyzedBtn" disabled>清理未分析</button>
+            <button class="btn danger small" id="ghStopAnalysisBtn" hidden>停止分析</button>
+          </div>
+        </div>
+        <div class="runtime-toolbar gh-secondary-toolbar">
+          <div></div>
+          <div class="row">
+            <button class="btn" id="ghPullBtn">更新全部已跟踪音源</button>
+            <label class="check-label"><input type="checkbox" id="ghAutoPull" /> 定时检查</label>
+            <select id="ghPullInterval" aria-label="定时检查频率">
+              <option value="0">停止后续定时检查</option>
               <option value="3600000">每 1 小时</option>
               <option value="21600000">每 6 小时</option>
               <option value="43200000">每 12 小时</option>
@@ -378,7 +387,8 @@
             </select>
           </div>
         </div>
-        <div class="status-line" id="ghPullStatus" role="status" aria-live="polite">就绪。点击仓库行的「拉取」可单独更新。</div>
+        <div class="status-line" id="ghPullStatus" role="status" aria-live="polite">就绪。已跟踪仓库可以单独检查上游更新。</div>
+        <div class="status-line" id="ghAnalysisBatchStatus" role="status" aria-live="polite"></div>
         <div class="status-line" id="ghSyncHint" role="status" aria-live="polite"></div>
         <div class="status-line" id="ghRegistryHint" role="status" aria-live="polite"></div>
         <div id="ghRegistry"></div>

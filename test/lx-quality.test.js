@@ -35,42 +35,6 @@ test('accepts display-name aliases the client may send', () => {
 		assert.equal(lx.config({level}).quality, quality, level)
 })
 
-test('maps vivid and dolby to the spatial-atmos source quality', () => {
-	assert.equal(lx.config({level: 'vivid'}).quality, 'vivid')
-	assert.equal(lx.config({level: 'dolby'}).quality, 'atmos')
-	assert.equal(lx.resolveQuality(['flac', 'atmos'], 'atmos'), 'atmos')
-	assert.equal(lx.resolveQuality(['flac', 'atmos', 'vivid'], 'vivid'), 'vivid')
-	assert.equal(lx.resolveQuality(['flac', 'atmos', 'atmos_plus'], 'vivid'), 'atmos_plus')
-})
-
-test('prefers sky over plain atmos for Surround Audio', () => {
-	assert.equal(lx.resolveQuality(['flac', 'atmos', 'sky'], 'sky'), 'sky')
-	assert.equal(lx.resolveQuality(['flac', 'atmos'], 'sky'), 'atmos')
-})
-
-test('prefers the real 24-bit/jyeffect tier over plain flac24bit', () => {
-	assert.equal(lx.resolveQuality(['flac', 'flac24bit', 'jyeffect'], 'jyeffect'), 'jyeffect')
-	assert.equal(lx.resolveQuality(['flac', 'flac24bit'], 'jyeffect'), 'flac24bit')
-	assert.equal(lx.resolveQuality(['flac', '24bit'], 'jyeffect'), '24bit')
-})
-
-test('prefers jymaster over the generic master tier', () => {
-	assert.equal(lx.resolveQuality(['flac', 'master', 'jymaster'], 'jymaster'), 'jymaster')
-	assert.equal(lx.resolveQuality(['flac', 'master'], 'jymaster'), 'master')
-	assert.equal(lx.resolveQuality(['flac', 'hires'], 'jymaster'), 'hires')
-})
-
-test('keeps lossless fallbacks after a spatial quality', () => {
-	const ladder = lx.qualityLadder('atmos')
-	assert.equal(ladder[0], 'atmos')
-	assert.ok(ladder.includes('flac'))
-	for (const quality of ['sky', 'vivid', 'jyeffect', 'jymaster']) {
-		const list = lx.qualityLadder(quality)
-		assert.equal(list[0], quality)
-		assert.ok(list.includes('flac'))
-	}
-})
-
 test('does not let a plain flac source satisfy a master request', () => {
 	const declared = ['128k', '320k', 'flac']
 	assert.equal(lx.resolveQuality(declared, 'master'), null)
@@ -80,12 +44,6 @@ test('does not let a plain flac source satisfy a master request', () => {
 test('does not let a plain flac source satisfy 24-bit or hires requests', () => {
 	assert.equal(lx.bestQuality(['128k', '320k', 'flac'], 'flac24bit'), null)
 	assert.equal(lx.bestQuality(['128k', '320k', 'flac'], 'hires'), null)
-})
-
-test('accepts a source that actually declares a 24-bit or hires family', () => {
-	assert.equal(lx.bestQuality(['128k', '320k', 'flac', 'flac24bit'], 'master'), 'flac24bit')
-	assert.equal(lx.bestQuality(['128k', '320k', 'flac', 'hires'], 'master'), 'hires')
-	assert.equal(lx.bestQuality(['128k', '320k', 'flac', 'master'], 'master'), 'master')
 })
 
 test('still falls back when the requested lossless quality is plain flac', () => {
@@ -103,18 +61,6 @@ test('keeps the old kg hash fallback for exact client quality names', () => {
 	assert.equal(lx.musicInfoFor('kg', item, 'vivid').hash, 'ap')
 })
 
-test('accepts high-bitrate mp3 as a master/hires downgrade, rejects low-bitrate', () => {
-	const { qualityMismatch } = require('../src/provider/lx/quality')
-	const duration = 212.304
-	const highMaster = { type: 'audio/mpeg', size: 82645768, url: 'http://example.test/a.mp3' }
-	const highHires = { type: 'audio/mpeg', size: 48161942, url: 'http://example.test/b.mp3' }
-	const low = { type: 'audio/mpeg', size: 1642440, url: 'http://example.test/c.mp3' }
-	assert.equal(qualityMismatch(highMaster, 'master', duration), null)
-	assert.equal(qualityMismatch(highHires, 'hires', duration), null)
-	assert.ok(qualityMismatch(low, 'master', duration))
-	assert.ok(qualityMismatch(low, 'flac24bit', duration))
-})
-
 test('requires real 24-bit/48kHz resolution for Hi-Res FLAC', () => {
 	const { flacResolutionError } = require('../src/provider/lx/quality')
 	const cdFlac = { flac: true, bitsPerSample: 16, sampleRate: 44100 }
@@ -125,4 +71,58 @@ test('requires real 24-bit/48kHz resolution for Hi-Res FLAC', () => {
 	assert.equal(flacResolutionError(trueHires, 'hires'), null)
 	assert.equal(flacResolutionError(highBitrateCdRate, 'flac24bit'), null)
 	assert.ok(flacResolutionError(cdFlac, 'flac24bit'))
+})
+
+test('rejects bytes advertised as FLAC when the header is not fLaC', () => {
+	const { flacResolutionError } = require('../src/provider/lx/quality')
+	assert.ok(flacResolutionError({ flac: false }, 'flac'))
+	assert.ok(flacResolutionError({ flac: false }, 'hires'))
+	assert.equal(flacResolutionError(null, 'flac'), null)
+})
+
+test('rejects a 30-second trial masquerading as a full lossless track', () => {
+	const { qualityMismatch } = require('../src/provider/lx/quality')
+	const trial = { type: 'audio/x-aac', size: 76766, url: 'http://example.test/preview.aac' }
+	assert.ok(qualityMismatch(trial, 'flac', 231))
+})
+
+test('rejects a 128k mp3 when the client asked for 192k/256k/320k', () => {
+	const { qualityMismatch } = require('../src/provider/lx/quality')
+	const duration = 178
+	const mp3_128k = { type: 'audio/mpeg', size: 2856149, url: 'http://example.test/a.mp3' }
+	const mp3_192k = { type: 'audio/mpeg', size: 4420000, url: 'http://example.test/b.mp3' }
+	const mp3_320k = { type: 'audio/mpeg', size: 7140021, url: 'http://example.test/c.mp3' }
+	assert.ok(qualityMismatch(mp3_128k, '192k', duration))
+	assert.ok(qualityMismatch(mp3_128k, '256k', duration))
+	assert.ok(qualityMismatch(mp3_128k, '320k', duration))
+	assert.equal(qualityMismatch(mp3_192k, '192k', duration), null)
+	assert.equal(qualityMismatch(mp3_320k, '320k', duration), null)
+})
+
+test('requires 24-bit/176.4kHz for master and 24-bit/48kHz for jyeffect', () => {
+	const { flacResolutionError } = require('../src/provider/lx/quality')
+	const cd24_96 = { flac: true, bitsPerSample: 24, sampleRate: 96000 }
+	const master24_192 = { flac: true, bitsPerSample: 24, sampleRate: 192000 }
+	const cd24_44 = { flac: true, bitsPerSample: 24, sampleRate: 44100 }
+	const cd16_44 = { flac: true, bitsPerSample: 16, sampleRate: 44100 }
+	assert.ok(flacResolutionError(cd24_96, 'jymaster'))
+	assert.ok(flacResolutionError(cd24_96, 'master'))
+	assert.equal(flacResolutionError(master24_192, 'jymaster'), null)
+	assert.ok(flacResolutionError(cd16_44, 'jyeffect'))
+	assert.ok(flacResolutionError(cd24_44, 'jyeffect'))
+	assert.equal(flacResolutionError({ flac: true, bitsPerSample: 24, sampleRate: 48000 }, 'jyeffect'), null)
+})
+
+test('reports a 24bit/96kHz file as jyeffect when the client asked for 高清臻音', () => {
+	const { deliveredTier } = require('../src/provider/lx/quality')
+	const flac96 = { flac: true, bitsPerSample: 24, sampleRate: 96000 }
+	const flac48 = { flac: true, bitsPerSample: 24, sampleRate: 48000 }
+	const flac16 = { flac: true, bitsPerSample: 16, sampleRate: 44100 }
+	assert.equal(deliveredTier('hires', 'jyeffect', flac96), 'jyeffect')
+	assert.equal(deliveredTier('flac24bit', 'jyeffect', flac96), 'jyeffect')
+	assert.equal(deliveredTier('hires', 'jyeffect', flac48), 'hires')
+	assert.equal(deliveredTier('flac', 'hires', flac48), 'hires')
+	assert.equal(deliveredTier('flac', 'jymaster', flac96), 'flac')
+	assert.equal(deliveredTier('flac', 'lossless', flac16), 'flac')
+	assert.equal(deliveredTier('hires', 'jyeffect', null), 'hires')
 })

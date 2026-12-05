@@ -8,7 +8,7 @@
   },
   "scripts": {
     "pkg": "pkg . --out-path=dist/",
-    "test": "node --test test/*.test.js",
+    "test": "node --test --test-force-exit test/*.test.js",
     "cert:check": "node scripts/check-certs.js",
     "pack:check": "node scripts/check-package.js"
   },

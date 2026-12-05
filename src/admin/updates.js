@@ -120,6 +120,27 @@ const assertPublicUrl = target => {
 	return parsed
 }
 
+// Shared with update/download fetches. Node's default autoSelectFamily asks for
+// every resolved address (`all: true`) and expects an array; answering with a
+// single string makes net throw ERR_INVALID_IP_ADDRESS and breaks every
+// import/update fetch. Honour whichever shape was requested.
+const publicLookup = (hostname, options, callback) => {
+	dns.lookup(hostname, { all: true }, (error, addresses) => {
+		if (error) { callback(error); return }
+		const list = addresses || []
+		const safe = list.filter(item => isPublicAddress(item.address))
+		if (!safe.length || safe.length !== list.length) {
+			callback(new Error('导入/更新地址指向非公网地址，已拒绝'))
+			return
+		}
+		if (options && options.all) {
+			callback(null, safe.map(item => ({ address: item.address, family: item.family })))
+			return
+		}
+		callback(null, safe[0].address, safe[0].family)
+	})
+}
+
 const fetchPublicText = (target, { timeoutMs = 8000, maxBytes = 1024 * 1024, headers = {}, redirects = 3 } = {}) => new Promise((resolve, reject) => {
 	let parsed
 	try { parsed = assertPublicUrl(target) }
@@ -132,17 +153,7 @@ const fetchPublicText = (target, { timeoutMs = 8000, maxBytes = 1024 * 1024, hea
 		path: parsed.pathname + parsed.search,
 		method: 'GET',
 		headers,
-		lookup(hostname, options, callback) {
-			dns.lookup(hostname, { all: true }, (error, addresses) => {
-				if (error) { callback(error); return }
-				const safe = (addresses || []).filter(item => isPublicAddress(item.address))
-				if (!safe.length || safe.length !== (addresses || []).length) {
-					callback(new Error('导入/更新地址指向非公网地址，已拒绝'))
-					return
-				}
-				callback(null, safe[0].address, safe[0].family)
-			})
-		},
+		lookup: publicLookup,
 	}, res => {
 		if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
 			res.resume()
@@ -381,7 +392,7 @@ const applyUpdate = name => sourceService.withMutationLock(`source:${name}`, () 
 
 module.exports = {
 	fetchPublicText,
-	__testing: { isPublicAddress, setFetcher: fn => { textFetcher = fn } },
+	__testing: { isPublicAddress, publicLookup, setFetcher: fn => { textFetcher = fn } },
 	parseHeader,
 	metaOf,
 	compareVersions,

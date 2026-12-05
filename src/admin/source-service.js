@@ -1,11 +1,11 @@
 const path = require('path')
 const sources = require('./sources')
 const runtimeHealth = require('../provider/lx/runtime-health')
-const platformHealth = require('../provider/lx/platform-health')
-const cellHealth = require('../provider/lx/cell-health')
+const qualityHealth = require('../provider/lx/quality-health')
 const urlCache = require('../provider/lx/url-cache')
 const { forgetRuntime } = require('../provider/lx/source-runtime')
 const routingConfig = require('../routing-config')
+const testResults = require('./test-results')
 
 const mutationLocks = new Map()
 const withMutationLock = (key, action) => {
@@ -20,27 +20,31 @@ const sourcePath = name => path.join(sources.dir(), name)
 const invalidateRuntime = name => {
 	forgetRuntime(sourcePath(name))
 	runtimeHealth.reset(name)
-	platformHealth.removeSource(name)
-	cellHealth.reset(name)
+	qualityHealth.reset(name)
 	sources.removeCapabilities(name)
 	urlCache.clear()
 }
 
-const importSource = (name, content) => {
-	const hadActive = Boolean(sources.activeEntry())
+const importSource = (name, content, options = {}) => {
 	const cleanName = sources.sanitizeName(name)
 	const existed = Boolean(cleanName && sources.resolveEntry(cleanName))
 	const saved = sources.save(name, content)
-	if (!hadActive) sources.activate(saved)
 	invalidateRuntime(saved)
+	testResults.removeSource(saved, sources.displayNameOf(saved))
 	// Updating a source also invalidates cached delivery URLs, whether invoked
 	// by the admin button or by a GitHub pull.
 	if (existed) urlCache.clear()
+	// 所有落盘路径（本地上传、链接导入、GitHub 手动/自动导入、定时拉取）都从
+	// 这里走，统一入队自动解析与体检；lazy require 避免和 auto-pipeline 循环依赖。
+	// 仓库流水线会在导入后立刻做可用性测试，测试通过才入队，避免同一份脚本
+	// 被流水线和仓库测试同时跑两遍（失败脚本也不会进入队列）。
+	if (!options.deferPipeline) {
+		try { require('./auto-pipeline').enqueue([saved]) } catch (error) {}
+	}
 	return {
 		name: saved,
 		created: !existed,
 		updated: existed,
-		autoActivated: !hadActive && sources.getActiveName() === saved,
 	}
 }
 
@@ -50,21 +54,22 @@ const renameSource = (name, nextName) => {
 	forgetRuntime(sourcePath(renamed))
 	require('./github').renameOrigin(name, renamed)
 	runtimeHealth.migrate(name, renamed)
-	platformHealth.migrateSource(name, renamed)
-	cellHealth.migrate(name, renamed)
+	qualityHealth.migrate(name, renamed)
 	routingConfig.renameSource(name, renamed)
+	testResults.renameSource(name, renamed, sources.displayNameOf(renamed))
 	urlCache.clear()
 	return renamed
 }
 
 const removeSource = (name, options = {}) => {
+	const displayName = sources.displayNameOf(name)
 	const removed = options.disabled ? sources.removeDisabled(name) : sources.remove(name)
 	forgetRuntime(sourcePath(removed))
 	sources.forgetHealth(removed)
 	runtimeHealth.remove(removed)
-	platformHealth.removeSource(removed)
-	cellHealth.reset(removed)
+	qualityHealth.reset(removed)
 	routingConfig.forgetSource(removed)
+	testResults.removeSource(removed, displayName)
 	urlCache.clear()
 	return removed
 }
@@ -80,12 +85,13 @@ const removeSources = (names, options) => {
 }
 
 const disableSource = name => {
+	const displayName = sources.displayNameOf(name)
 	const disabled = sources.disable(name)
 	forgetRuntime(sourcePath(disabled))
 	sources.forgetHealth(disabled)
 	runtimeHealth.remove(disabled)
-	platformHealth.removeSource(disabled)
-	cellHealth.reset(disabled)
+	qualityHealth.reset(disabled)
+	testResults.removeSource(disabled, displayName)
 	urlCache.clear()
 	return disabled
 }
@@ -106,19 +112,25 @@ const enableSource = name => {
 	return enabled
 }
 
-const dedupeSources = () => {
-	const result = sources.dedupe()
+const dedupeSources = (options = {}) => {
+	const result = sources.dedupe(options)
 	for (const item of result.moved) {
 		forgetRuntime(sourcePath(item.name))
 		sources.forgetHealth(item.name)
 		runtimeHealth.remove(item.name)
-		platformHealth.removeSource(item.name)
-		cellHealth.reset(item.name)
+		qualityHealth.reset(item.name)
 		routingConfig.forgetSource(item.name)
+		testResults.removeSource(item.name)
 	}
 	if (result.moved.length) urlCache.clear()
 	return result
 }
+
+const reconcileTestResults = () =>
+	testResults.reconcile(sources.entries().map(entry => ({
+		name: entry.name,
+		display: sources.displayNameOf(entry),
+	})))
 
 module.exports = {
 	withMutationLock,
@@ -130,4 +142,5 @@ module.exports = {
 	disableSources,
 	enableSource,
 	dedupeSources,
+	reconcileTestResults,
 }

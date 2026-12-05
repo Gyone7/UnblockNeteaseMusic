@@ -110,6 +110,32 @@ test('SSRF 防护拒绝私网地址并校验重定向目标', async t => {
 	finally { server.close() }
 })
 
+test('安全解析器按 Node 请求的形状返回地址，兼容 autoSelectFamily', async t => {
+	const updates = require(updatesPath)
+	const lookup = dns.lookup
+	t.mock.method(dns, 'lookup', (hostname, options, callback) => {
+		if (hostname !== 'public.example') return lookup(hostname, options, callback)
+		callback(null, [
+			{ address: '93.184.216.34', family: 4 },
+			{ address: '2606:4700:4700::1111', family: 6 },
+		])
+	})
+	const ask = options => new Promise((resolve, reject) => {
+		updates.__testing.publicLookup('public.example', options, (error, value, family) => {
+			if (error) reject(error)
+			else resolve({ value, family })
+		})
+	})
+	// autoSelectFamily 会传 all:true 并期待数组；返回字符串会让 net 抛 ERR_INVALID_IP_ADDRESS
+	const all = await ask({ all: true, hints: 0 })
+	assert.equal(Array.isArray(all.value), true)
+	assert.equal(all.value.length, 2)
+	assert.equal(all.value[0].address, '93.184.216.34')
+	const single = await ask({ hints: 0 })
+	assert.equal(typeof single.value, 'string')
+	assert.equal(single.family, 4)
+})
+
 test('官方更新提示链接可直接下载替换，无需重新导入', async () => {
 	const updateUrl = 'https://example.com/api/script/lx?key=test-key'
 	const ctx = setup(async target => {

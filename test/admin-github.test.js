@@ -51,6 +51,26 @@ test('GitHub 并发探测使用独立临时文件并及时清理', async t => {
 	finally { ctx.cleanup() }
 })
 
+test('分析候选优先每个目录的最新脚本，不重复列旧版本', async t => {
+	const ctx = setup(t)
+	try {
+		const tree = [
+			{type: 'blob', path: 'a/1.0.js', size: 9000},
+			{type: 'blob', path: 'a/latest.js', size: 9000},
+			{type: 'blob', path: 'b/latest.js', size: 9000},
+			{type: 'blob', path: 'b/0.9.js', size: 9000},
+			{type: 'blob', path: 'single.js', size: 9000},
+		]
+		const ranked = ctx.github.__testing.rankJsFiles(tree)
+		const selected = ctx.github.__testing.selectJsFiles(ranked, 2)
+		assert.deepEqual(selected.map(item => item.path), ['a/latest.js', 'b/latest.js'])
+		const all = ctx.github.__testing.selectJsFiles(ranked, 10).map(item => item.path)
+		assert.ok(!all.includes('a/1.0.js') && !all.includes('b/0.9.js'))
+		assert.ok(all.includes('single.js'))
+	}
+	finally { ctx.cleanup() }
+})
+
 test('GitHub 分块下载超限时取消响应且不调用 arrayBuffer', async t => {
 	const ctx = setup(t)
 	let cancelled = false
@@ -132,6 +152,97 @@ test('GitHub 并发导入不会互相覆盖来源登记', async t => {
 		const origins = JSON.parse(fs.readFileSync(path.join(ctx.dir, '.github-origin.json'), 'utf8'))
 		assert.deepEqual(Object.values(origins).map(item => item.repo).sort(), ['one/repo', 'two/repo'])
 		assert.equal(fs.readdirSync(ctx.dir).filter(name => name.endsWith('.js')).length, 2)
+	}
+	finally { ctx.cleanup() }
+})
+
+test('移除仓库记录兼容大小写，并保留已分析记录', async t => {
+	const ctx = setup(t)
+	const registry = {
+		'Owner/Repo': { fullName: 'Owner/Repo', analysis: { items: [{ path: 'ok.js' }] } },
+		'Other/Analyzed': { fullName: 'Other/Analyzed', analysis: { items: [{ path: 'keep.js' }] } },
+		'unanalyzed/repo': { fullName: 'unanalyzed/repo', stars: 1 },
+	}
+	fs.writeFileSync(path.join(ctx.dir, '.github-repos.json'), JSON.stringify(registry))
+	try {
+		const one = ctx.github.removeRepo('owner/repo')
+		assert.equal(one.removed, 1)
+		assert.equal(one.code, 'removed')
+		assert.equal(one.total, 2)
+		let left = JSON.parse(fs.readFileSync(path.join(ctx.dir, '.github-repos.json'), 'utf8'))
+		assert.deepEqual(Object.keys(left).sort(), ['Other/Analyzed', 'unanalyzed/repo'])
+
+		const bulk = ctx.github.removeUnanalyzed()
+		assert.deepEqual(bulk.removed, ['unanalyzed/repo'])
+		left = JSON.parse(fs.readFileSync(path.join(ctx.dir, '.github-repos.json'), 'utf8'))
+		assert.deepEqual(Object.keys(left), ['Other/Analyzed'])
+	}
+	finally { ctx.cleanup() }
+})
+
+test('批量分析空列表不会误分析全部仓库', async t => {
+	const ctx = setup(t)
+	try {
+		const result = ctx.github.startBatchAnalysis({ repos: [] })
+		assert.equal(result.started, false)
+		assert.equal(ctx.github.batchAnalysisSnapshot().running, false)
+		assert.equal(ctx.github.batchAnalysisSnapshot().totalRepos, 0)
+	}
+	finally { ctx.cleanup() }
+})
+
+test('分析运行期间删除记录后，迟到的分析结果不会重建记录', async t => {
+	const ctx = setup(t)
+	const registry = {
+		'Owner/Repo': { fullName: 'Owner/Repo', analysis: { items: [{ path: 'old.js' }] } },
+	}
+	ctx.github.__testing.writeRepoRegistry(registry)
+	try {
+		assert.equal(ctx.github.removeRepo('owner/repo').removed, 1)
+		const attached = ctx.github.__testing.attachAnalysis('Owner/Repo', {
+			branch: 'main', source: 'zip', items: [{ path: 'new.js' }],
+		}, { skipIfRemoved: true })
+		assert.equal(attached, false)
+		assert.deepEqual(ctx.github.__testing.readRepoRegistry(), {})
+	}
+	finally { ctx.cleanup() }
+})
+
+test('批量分析失败会留下失败标记，且不会被 onlyMissing 反复重试', async t => {
+	const ctx = setup(t)
+	const registry = {
+		'Owner/Repo': { fullName: 'Owner/Repo', stars: 1 },
+	}
+	ctx.github.__testing.writeRepoRegistry(registry)
+	try {
+		assert.equal(ctx.github.recordAnalysisFailure('owner/repo', '该仓库没有可用的 .js 音源脚本'), true)
+		const saved = ctx.github.__testing.readRepoRegistry()
+		assert.ok(saved['Owner/Repo'].analysisError)
+		assert.match(saved['Owner/Repo'].analysisError.message, /没有可用的/)
+		const list = ctx.github.repoList()
+		assert.equal(list.length, 1)
+		assert.ok(list[0].analysisError)
+
+		const skipped = ctx.github.startBatchAnalysis({ onlyMissing: true })
+		assert.equal(skipped.started, false)
+		assert.equal(skipped.totalRepos, 0)
+	}
+	finally { ctx.cleanup() }
+})
+
+test('成功分析会清除之前的失败标记', async t => {
+	const ctx = setup(t)
+	const registry = {
+		'Owner/Repo': { fullName: 'Owner/Repo', analysisError: { at: 1, message: '旧失败' } },
+	}
+	ctx.github.__testing.writeRepoRegistry(registry)
+	try {
+		assert.equal(ctx.github.__testing.attachAnalysis('Owner/Repo', {
+			branch: 'main', source: 'zip', items: [{ path: 'ok.js' }],
+		}), true)
+		const saved = ctx.github.__testing.readRepoRegistry()
+		assert.equal(saved['Owner/Repo'].analysisError, undefined)
+		assert.equal(saved['Owner/Repo'].analysis.items.length, 1)
 	}
 	finally { ctx.cleanup() }
 })

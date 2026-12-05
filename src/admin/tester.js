@@ -1,11 +1,10 @@
 const sourceRuntime = require('../provider/lx/source-runtime')
-const runtimeHealth = require('../provider/lx/runtime-health')
-const platformHealth = require('../provider/lx/platform-health')
-const cellHealth = require('../provider/lx/cell-health')
+const qualityHealth = require('../provider/lx/quality-health')
 const declarations = require('../provider/lx/declarations')
 const { searchers, pickForKeyword, musicInfoFor, resolveQuality, toStandardQuality } = require('../provider/lx/index')
 const request = require('../request')
 const sources = require('./sources')
+const qualityAudit = require('./quality-audit')
 
 const PLATFORM_NAMES = {
 	kg: '酷狗音乐',
@@ -17,7 +16,8 @@ const PLATFORM_NAMES = {
 
 const PLATFORMS = ['kg', 'kw', 'tx', 'mg', 'wy']
 const DEFAULT_KEYWORD = '晴天'
-const DEFAULT_WY_KEYWORD = '十年'
+// 与参考项目的默认关键词一致（网易云没有周杰伦版权，单独取样）。
+const DEFAULT_WY_KEYWORD = '再也没有'
 
 // Netease has no copyright for Jay Chou's "晴天", so it uses a separate
 // default sample. The other platforms keep "晴天".
@@ -26,8 +26,11 @@ const keywordFor = (code, options = {}) =>
 
 // Official LX custom-source qualities. Sources may declare extra aliases for
 // their own compatibility; "全部音质" still expands from the source declaration,
-// while the explicit dropdown stays on the documented set.
-const QUALITIES = ['128k', '320k', 'flac', 'flac24bit']
+// while the explicit dropdown uses the reference project's full tier set
+// (master / atmos_plus / atmos / hires / jyeffect / flac24bit / flac / 320k / 128k).
+// jyeffect 对应客户端“空间音频”，必须与 hires 分开测，不能把 24bit FLAC
+// 当成真正的空间音频交付。
+const QUALITIES = qualityAudit.QUALITY_TIERS.slice()
 
 // 每个音质的合理码率区间（kbps）。判定只防“明显偏低”（疑似试听、
 // 截断或降码率）；实测码率高于区间不再判失败，避免把更高质量误判为
@@ -41,10 +44,14 @@ const BITRATE_RANGE = {
 	'320k': [250, 480],
 	flac: [400, 5000],
 	flac24bit: [700, 4500],
+	jyeffect: [400, 5000],
 	hires: [1000, 9000],
 	atmos: [250, 1600],
 	atmos_plus: [250, 1200],
+	sky: [250, 1600],
+	vivid: [250, 1600],
 	master: [1200, 12000],
+	jymaster: [1200, 12000],
 }
 const RANGE_SLACK = 0.1
 // toStandardQuality maps client alias 'master' → 'jymaster', but BITRATE_RANGE
@@ -57,7 +64,7 @@ const rangeLabel = quality => {
 	const range = rangeOf(quality)
 	return range ? `${range[0]}–${range[1]} kbps` : null
 }
-const LOSSLESS = new Set(['flac', 'flac24bit', '24bit', 'hires', 'atmos', 'atmos_plus', 'master'])
+const LOSSLESS = new Set(['flac', 'flac24bit', '24bit', 'hires', 'atmos', 'atmos_plus', 'master', 'jymaster', 'jyeffect', 'sky', 'vivid'])
 const LOSSLESS_FORMATS = new Set(['FLAC', 'WAV', 'ALAC', 'APE', 'WAVPACK'])
 const LOSSY_FORMATS = new Set(['MP3', 'AAC/M4A', 'OGG/OPUS'])
 
@@ -80,6 +87,11 @@ const formatOf = result => {
 }
 
 const DEFAULT_CONCURRENCY = 6
+// LX-M's quality checker serializes platforms and keeps at most two quality
+// workers per platform because custom sources often share one rate-limit key.
+// 1.3s spacing is the same budget as 50 requests / 60s with a small margin.
+const DEFAULT_SOURCE_INTERVAL_MS = 1300
+const MAX_PLATFORM_QUALITY_CONCURRENCY = 2
 
 const mapLimit = async (items, limit, worker) => {
 	const results = new Array(items.length)
@@ -195,22 +207,31 @@ const sniffContainer = (url, timeoutMs = 5000) => new Promise(resolve => {
 		const chunks = []
 		let length = 0
 		let done = false
+		// Settle first, then destroy the socket. Destroying an unfinished
+		// response makes Node emit `aborted` on it, so destroying before settling
+		// used to overwrite the sniffed container with "音频响应被中断" and made
+		// every healthy track fail its probe.
 		const settle = () => {
 			if (done) return
 			done = true
 			finish({ status, container: containerOf(Buffer.concat(chunks, length)) })
+			if (typeof response.destroy === 'function') response.destroy()
 		}
 		response.on('data', chunk => {
+			if (done) return
 			chunks.push(chunk)
 			length += chunk.length
-			if (length >= 16) {
-				if (typeof response.destroy === 'function') response.destroy()
-				settle()
-			}
+			if (length >= 16) settle()
 		})
 		response.on('end', settle)
-		response.on('aborted', () => finish({ status, error: '音频响应被中断' }))
-		response.on('error', () => finish({ status, error: '读取响应失败' }))
+		response.on('aborted', () => {
+			// Only a genuinely truncated response without a usable header sample
+			// is an interrupted read; a probe that already sniffed its bytes is
+			// complete regardless of the early socket teardown.
+			if (done) return
+			finish({ status, error: length >= 12 ? null : '音频响应被中断', container: containerOf(Buffer.concat(chunks, length)) })
+		})
+		response.on('error', () => { if (!done) finish({ status, error: '读取响应失败' }) })
 	})
 	.catch(error => finish({ error: (error && error.message) || '嗅探失败' }))
 })
@@ -226,8 +247,12 @@ const isEncryptedMediaUrl = url => {
 const probeUrl = async (url, options = {}) => {
 	const deadline = Number(options.deadline) || 0
 	const timeoutFor = fallback => {
+		const budget = Math.max(1, Number(fallback) || 5000)
+		// No deadline means no shared budget: use the per-step timeout instead of
+		// collapsing every step to 1ms.
+		if (!deadline) return budget
 		const remaining = deadline - Date.now()
-		return remaining > 0 ? Math.max(1, Math.min(Number(fallback) || 5000, remaining)) : 1
+		return remaining > 0 ? Math.max(1, Math.min(budget, remaining)) : 1
 	}
 	if (isEncryptedMediaUrl(url)) {
 		return {
@@ -271,46 +296,106 @@ const probeUrl = async (url, options = {}) => {
 // fine; it is a downgrade, not a broken source. Otherwise only the low side of
 // the per-quality bitrate range is enforced; a higher measured bitrate is not
 // a failure.
-const validateQuality = (result, quality, duration) => {
+const validateQuality = (result, quality, duration, sizes, platform) => {
 	const standard = toStandardQuality(quality)
 	const kbps = kbpsOf(result, duration)
 	const format = formatOf(result)
-	const range = BITRATE_RANGE[standard]
+	const range = rangeOf(quality)
+	const actualSize = result && result.size ? qualityAudit.roundMB(Number(result.size) / 1024 / 1024) : null
+	const sizeMap = sizes || {}
+	const sizeMeta = {
+		verified: false,
+		actualSize,
+		expectedSize: sizeMap[quality] ? qualityAudit.roundMB(sizeMap[quality].mb) : null,
+	}
+
+	// 参考项目的两条硬判定：小于 0.01MB 视为“不是音频”，酷我小于 0.2MB
+	// 视为“防盗打击链”。放在格式/大小比对之前，避免被当成正常音频。
+	if (result.size && Number(result.size) / 1024 / 1024 <= qualityAudit.NON_AUDIO_MAX_SIZE_MB) {
+		return Object.assign(sizeMeta, {
+			ok: false, degraded: false, bucket: 'error', kbps, format,
+			reason: `接口返回的不是音频（实测 ${actualSize}MB）`,
+		})
+	}
+	if (platform === 'kw' && result.size && Number(result.size) / 1024 / 1024 < qualityAudit.KW_ANTI_THEFT_MAX_SIZE_MB) {
+		return Object.assign(sizeMeta, {
+			ok: false, degraded: false, bucket: 'error', kbps, format,
+			reason: `防盗打击链（实测 ${actualSize}MB）`,
+		})
+	}
 
 	// A lossless claim answered with a lossy codec never passes; it is just a
 	// downgrade. AAC/M4A can be lossless (ALAC), but our container sniffer only
 	// sees the MP4 family, so do not silently accept it as lossless.
 	if (LOSSLESS.has(standard) && LOSSY_FORMATS.has(format)) {
-		if (kbps >= 240) return { degraded: true, reason: `降级可用：声明 ${quality}，实际是约 ${kbps} kbps ${format}`, kbps, format }
-		return {
-			degraded: false,
-			reason: kbps ? `音质不符：声明 ${quality}，实际只有约 ${kbps} kbps ${format}` : `音质不符：声明 ${quality}，实际返回 ${format}`,
-			kbps,
-			format,
+		const audited = qualityAudit.auditBySize(result, quality, sizeMap)
+		if (audited && audited.actualQuality) {
+			// 有声明大小时顺带给出实际档位，避免详情只写“降级”却不知道降到了哪档。
+			return Object.assign({ kbps, format }, audited, {
+				ok: true,
+				degraded: true,
+				bucket: 'downgrade',
+				reason: audited.reason || `降级可用：声明 ${quality}，实际是约 ${kbps} kbps ${format}`,
+			})
 		}
+		if (kbps >= 240) {
+			return Object.assign(sizeMeta, {
+				ok: true, degraded: true, bucket: 'downgrade',
+				reason: `降级可用：声明 ${quality}，实际是约 ${kbps} kbps ${format}`, kbps, format,
+			})
+		}
+		return Object.assign(sizeMeta, {
+			ok: false, degraded: false, bucket: 'error',
+			reason: kbps ? `音质不符：声明 ${quality}，实际只有约 ${kbps} kbps ${format}` : `音质不符：声明 ${quality}，实际返回 ${format}`,
+			kbps, format,
+		})
 	}
 
-	// A lossy request answered with a lossless container.
+	// A lossy request answered with a lossless container. Treat it as playable
+	// (client gets better audio than asked); if sizes exist, report the actual
+	// tier so the detail panel is not blank.
 	if (!LOSSLESS.has(standard) && LOSSLESS_FORMATS.has(format)) {
-		return { degraded: false, reason: `格式不符：请求 ${quality} MP3，实际返回 ${format}${kbps ? `（约 ${kbps} kbps）` : ''}`, kbps, format }
+		const audited = qualityAudit.auditBySize(result, quality, sizeMap)
+		if (audited) {
+			return Object.assign({ kbps, format }, audited, {
+				note: audited.note || `格式升级：请求 ${quality} MP3，实际返回 ${format}${kbps ? `（约 ${kbps} kbps）` : ''}`,
+			})
+		}
+		return Object.assign(sizeMeta, {
+			ok: true, degraded: false, bucket: 'pass',
+			reason: null, note: `格式升级：请求 ${quality} MP3，实际返回 ${format}${kbps ? `（约 ${kbps} kbps）` : ''}`,
+			kbps, format,
+		})
 	}
 
 	// Lossless file smaller than 2MB: most likely a 30s preview or a truncation.
 	if (LOSSLESS.has(standard) && result.size && result.size < 2 * 1024 * 1024) {
-		return { degraded: false, reason: `音质不符：无损文件小于 2MB${kbps ? `（约 ${kbps} kbps）` : ''}`, kbps, format }
+		return Object.assign(sizeMeta, {
+			ok: false, degraded: false, bucket: 'error',
+			reason: `音质不符：无损文件小于 2MB${kbps ? `（约 ${kbps} kbps）` : ''}`, kbps, format,
+		})
 	}
 
-	// Only the low side is checked. A bitrate above the expected range is not
-	// treated as a quality failure: it may be a better encode or an unreliable
-	// Content-Length, but it is not a broken delivery.
+	// 有声明大小时，按参考项目的规则精确核对实际档位；这是区分
+	// flac / flac24bit / hires / atmos / master 的唯一可靠方式。
+	const audited = qualityAudit.auditBySize(result, quality, sizeMap)
+	if (audited) return Object.assign({ kbps, format }, audited)
+
+	// 没有元数据时退回码率校验（旧行为），并标注 verified=false。
 	if (kbps && range) {
 		const low = range[0] * (1 - RANGE_SLACK)
 		const window = `${range[0]}–${range[1]} kbps`
 		if (kbps < low) {
-			return { degraded: false, reason: `音质不符：实测约 ${kbps} kbps，低于 ${quality} 的合理区间（${window}）`, kbps, format }
+			return Object.assign(sizeMeta, {
+				ok: false, degraded: false, bucket: 'error',
+				reason: `音质不符：实测约 ${kbps} kbps，低于 ${quality} 的合理区间（${window}）`, kbps, format,
+			})
 		}
 	}
-	return { degraded: false, reason: null, kbps, format }
+	return Object.assign(sizeMeta, {
+		ok: true, degraded: false, bucket: 'pass', reason: null, kbps, format,
+		note: sizeMap && Object.keys(sizeMap).length ? null : '无声明大小元数据，按码率校验',
+	})
 }
 
 const withTimeout = (promise, ms, message) => {
@@ -327,6 +412,80 @@ const withTimeout = (promise, ms, message) => {
 const RATE_LIMIT_PATTERN = /请求过于频繁|请求频繁|操作频繁|rate limit|too many requests|429/i
 const isRateLimited = message => RATE_LIMIT_PATTERN.test(String(message || ''))
 
+const UNSUPPORTED_PATTERN = /卡密|卡秘|会员|VIP|svip|cvip|未开通|未授权|无权限|权限不足|不支持(?:该|此)?(?:平台|音质)|该音质|音源未声明|仅支持.*(?:App|客户端|网页)|not\s+supported|unsupported|not\s+entitled/i
+const BUDGET_PATTERN = /测试总预算已用尽|测试预算已用尽|测试总预算/i
+const ENCRYPTED_PATTERN = /加密容器|mflac|mgg|kgm|encrypted|unknown\s+cipher|cipher/i
+const HTML_PATTERN = /网页|反爬|HTML|验证页|验证码|captcha/i
+const NON_AUDIO_PATTERN = /不是音频|非音频|空响应|内容为空|empty\s+response|有效文件大小|未返回.*(?:音频|文件内容)/i
+const ANTI_THEFT_PATTERN = /防盗|打击链|anti-theft|anti\s+theft/i
+const TIMEOUT_PATTERN = /超时|timeout|timed\s+out|deadline/i
+const NETWORK_PATTERN = /ECONN|ENOTFOUND|ETIMEDOUT|ECONNRESET|socket|网络|连接|中断|读取响应失败|请求失败/i
+const HTTP_PATTERN = /HTTP\s*(\d{3})|状态\s*(\d{3})/i
+const REDIRECT_PATTERN = /无效重定向|重定向|redirect/i
+const UPSTREAM_PATTERN = /所有后端均失败|所有接口均无可用地址|无可用地址|均失败|backend.*fail|上游服务异常/i
+const NO_URL_PATTERN = /音源未返回链接|未获取到有效播放链接|未返回.*链接|failed/i
+const QUALITY_PATTERN = /音质不符|档位|低于.*区间|无法匹配|格式不符|降级|实际.*(?:flac|mp3|aac)/i
+
+// The test page used to count every non-empty source error as a source failure.
+// A paid source rejecting an unlicensed tier, or a temporary rate limit, is not
+// the same as a broken source. Classify the message once and let the UI show a
+// useful label/hint instead of a generic red "失败".
+const classifyFailure = (message, options = {}) => {
+	const text = String(message || '').trim()
+	const stage = options.stage || 'source'
+	const make = (kind, hint, extra = {}) => Object.assign({kind, hint, skipped: false, retryable: false}, extra)
+	if (!text) return make(stage === 'probe' ? 'probe' : 'unknown', '没有拿到具体错误信息，建议重新测试')
+	if (UNSUPPORTED_PATTERN.test(text)) {
+		return make('unsupported', '当前音源卡密/权限不支持该平台或音质；换音源或切换档位再试', {skipped: true})
+	}
+	if (RATE_LIMIT_PATTERN.test(text)) {
+		return make('rate-limit', '音源限流，稍后重试；本轮不计入音源失败', {skipped: true, retryable: true})
+	}
+	if (BUDGET_PATTERN.test(text)) {
+		return make('budget', '测试总预算用尽；减少音源/平台或增大超时时间', {skipped: true, retryable: true})
+	}
+	if (ENCRYPTED_PATTERN.test(text)) {
+		return make('encrypted', '返回的是加密容器，不是可直接播放的音频；需要音源解密或换源')
+	}
+	if (HTML_PATTERN.test(text)) {
+		return make('html', '返回网页/反爬校验页，不是音频；可能被风控、链接失效或需要登录')
+	}
+	if (ANTI_THEFT_PATTERN.test(text)) {
+		return make('anti-theft', '上游返回防盗打击链；换音源或稍后重试')
+	}
+	if (NON_AUDIO_PATTERN.test(text)) {
+		return make('non-audio', '上游没有返回有效音频内容（空响应/无文件大小）；可能被风控或接口临时异常，稍后重试或换源', {retryable: true})
+	}
+	if (TIMEOUT_PATTERN.test(text)) {
+		return make('timeout', '音源/上游响应超时；检查网络、代理或音源接口延迟', {retryable: true})
+	}
+	if (REDIRECT_PATTERN.test(text)) {
+		return make('http', '上游返回无效重定向（如 302 无 Location）；链接可能过期或需要鉴权，重试或换源', {retryable: true})
+	}
+	const httpMatch = text.match(HTTP_PATTERN)
+	if (httpMatch) {
+		const status = Number(httpMatch[1] || httpMatch[2])
+		return make('http', `上游接口返回 HTTP ${status}；可能是临时故障、风控或权限问题`, {
+			retryable: status >= 500,
+		})
+	}
+	if (UPSTREAM_PATTERN.test(text)) {
+		return make('upstream', '音源内部所有后端/接口都未返回可用地址；可能是源维护、接口失效或上游风控，稍后重试或换源', {retryable: true})
+	}
+	if (NETWORK_PATTERN.test(text)) {
+		return make('network', '连接被中断或读取响应失败；检查网络和上游稳定性', {retryable: true})
+	}
+	if (NO_URL_PATTERN.test(text)) {
+		return make('source', '音源没有返回可播放链接；查看音源日志和接口状态，稍后重试或换源', {retryable: true})
+	}
+	if (QUALITY_PATTERN.test(text)) {
+		return make('quality', '链接可播放，但实际档位/格式与请求不一致；查看实测大小、码率和实际档位')
+	}
+	return make(stage === 'probe' ? 'probe' : 'source', stage === 'probe'
+		? '音频探测失败；检查链接是否可访问以及返回内容是否为音频'
+		: '音源取链失败；查看原始错误并结合音源网络/接口状态排查', {retryable: true})
+}
+
 const callSource = (context, runtime, platform, info, quality, timeoutMs, deadline = 0) => {
 	const invoke = () => {
 		const remaining = deadline - Date.now()
@@ -338,10 +497,15 @@ const callSource = (context, runtime, platform, info, quality, timeoutMs, deadli
 		)
 	}
 	if (!context || !context.queue) return invoke()
+	const interval = Math.max(0, Number(context.minIntervalMs) || 0)
 	const task = context.queue.then(async () => {
 		const wait = Math.max(0, Number(context.nextCallAt || 0) - Date.now())
 		if (wait) await new Promise(resolve => setTimeout(resolve, wait))
 		context.lastCall = Date.now()
+		// Pace the *start* of every source call. A source such as 聆澜 allows
+		// only 50 requests / 60s; 1.3s spacing keeps a full 45-cell sweep under
+		// the limit even when the platform search/probe traffic overlaps.
+		if (interval) context.nextCallAt = context.lastCall + interval
 		return invoke()
 	})
 	context.queue = task.then(() => {}, () => {})
@@ -363,8 +527,12 @@ const searchMusicInfo = async (platform, keyword, deadline = 0) => {
 	const remaining = deadline ? deadline - Date.now() : 8000
 	if (remaining <= 0) throw new Error('测试总预算已用尽')
 	const list = await withTimeout(Promise.resolve().then(() => searcher(keyword)), Math.min(8000, remaining), '搜索超时（8s）')
-	const value = pickForKeyword(list, keyword)
+	let value = pickForKeyword(list, keyword)
 	if (value) {
+		// kg / wy 的搜索接口不自带各档大小，测试前补一次音质明细；
+		// kw / tx / mg 已在搜索结果里带上 _types，这里会直接跳过。
+		const left = deadline ? Math.max(0, deadline - Date.now()) : 8000
+		value = await qualityAudit.enrich(platform, value, Math.max(1, Math.min(8000, left || 8000)))
 		searchCache.set(key, { value, expiresAt: Date.now() + SEARCH_CACHE_TTL_MS })
 		while (searchCache.size > 100) searchCache.delete(searchCache.keys().next().value)
 	}
@@ -372,11 +540,6 @@ const searchMusicInfo = async (platform, keyword, deadline = 0) => {
 }
 
 const resolveTargets = scope => {
-	if (scope === 'active') {
-		const entry = sources.activeEntry()
-		if (!entry) throw new Error('没有可用音源，请先在“音源管理”中导入或激活')
-		return [entry]
-	}
 	if (scope === 'all') {
 		const list = sources.sortedEntries()
 		if (!list.length) throw new Error('没有可用音源')
@@ -387,6 +550,14 @@ const resolveTargets = scope => {
 	return [entry]
 }
 
+const rateLimitCooldownMs = message => {
+	const text = String(message || '')
+	const match = text.match(/约\s*(\d+)\s*秒|(\d+)\s*秒后|retry[-_ ]?after\D{0,8}(\d+)/i)
+	const seconds = match ? Number(match[1] || match[2] || match[3]) : 30
+	if (!Number.isFinite(seconds) || seconds <= 0) return 30000
+	return Math.min(120000, Math.max(1000, seconds * 1000))
+}
+
 const combo = async (context, runtime, platform, musicInfo, quality, duration, probeOptions = {}) => {
 	const started = Date.now()
 	const deadline = Number(probeOptions.deadline) || 0
@@ -395,16 +566,18 @@ const combo = async (context, runtime, platform, musicInfo, quality, duration, p
 	const sourceTimeout = Number(probeOptions.sourceTimeout) || 12000
 	let url = null
 	let sourceError = null
-	for (let attempt = 0; attempt < 3; attempt += 1) {
-		try {
-			url = await callSource(context, runtime, platform, info, quality, sourceTimeout, deadline)
-		}
-		catch (error) {
-			sourceError = error
-			if (!isRateLimited(error && error.message) || attempt === 2) break
-			if (context) context.nextCallAt = Date.now() + 1000
-			if (deadline && Date.now() + 1000 >= deadline) break
-			await new Promise(resolve => setTimeout(resolve, 1000))
+	try {
+		url = await callSource(context, runtime, platform, info, quality, sourceTimeout, deadline)
+	}
+	catch (error) {
+		sourceError = error
+		// Do not retry a throttled source. The old three-attempt loop multiplied
+		// one 429 into three more requests, which is exactly what pushed 聆澜
+		// over its 50/60s budget. Wait out the cooldown for the remaining cells
+		// instead, so one throttled cell does not poison the rest of the sweep.
+		if (isRateLimited(error && error.message) && context) {
+			const cooldown = rateLimitCooldownMs(error.message)
+			context.nextCallAt = Math.max(Number(context.nextCallAt || 0), Date.now() + cooldown)
 		}
 	}
 	try {
@@ -412,21 +585,53 @@ const combo = async (context, runtime, platform, musicInfo, quality, duration, p
 			throw sourceError || new Error('音源未返回链接')
 		}
 		const probe = await probeUrl(url, probeOptions)
-		const validation = probe.ok ? validateQuality(Object.assign({ url }, probe), quality, duration) : null
+		const sizes = qualityAudit.qualitySizesOf(musicInfo)
+		const validation = probe.ok ? validateQuality(Object.assign({ url }, probe), quality, duration, sizes, platform) : null
 		const degraded = Boolean(validation && validation.degraded)
+		const probeFailure = probe.ok ? null : classifyFailure(probe.error, {stage: 'probe'})
+		const validationFailure = validation && !validation.ok && !validation.degraded
+			? classifyFailure(validation.reason, {stage: 'validation'})
+			: null
+		const failure = probeFailure || validationFailure
+		const skipped = Boolean(failure && failure.skipped)
+		// 精确匹配才算 passed；可播放但档位更低的结果归入 degraded，
+		// 保持健康分与摘要的统计口径和原来一致。
+		const ok = Boolean(probe.ok && validation && validation.ok && !validation.degraded)
 		return Object.assign({}, probe, {
 			url,
 			kbps: validation ? validation.kbps : kbpsOf(probe, duration),
 			format: validation ? validation.format : formatOf(Object.assign({ url }, probe)),
-			ok: probe.ok && !(validation && validation.reason),
+			ok,
 			degraded,
-			error: probe.error || (validation && validation.reason) || null,
+			skipped,
+			failureKind: failure ? failure.kind : (degraded ? 'degraded' : null),
+			hint: failure ? failure.hint : (degraded ? '可播放，但实际档位低于请求；客户端可用，但不等同于目标档位' : null),
+			retryable: Boolean(failure && failure.retryable),
+			bucket: skipped ? 'skip' : (validation ? validation.bucket : (probe.ok ? 'pass' : 'error')),
+			verified: Boolean(validation && validation.verified),
+			actualQuality: (validation && validation.actualQuality) || null,
+			actualSize: validation && validation.actualSize != null
+				? validation.actualSize
+				: (probe.size ? qualityAudit.roundMB(probe.size / 1024 / 1024) : null),
+			expectedSize: (validation && validation.expectedSize != null) ? validation.expectedSize : null,
+			error: probe.error || (validation && (!validation.ok || validation.degraded) ? validation.reason : null) || null,
+			note: (validation && validation.note) || null,
 			range: rangeLabel(quality),
 		})
 	}
 	catch (error) {
 		const message = error && (error.message || (error.errors && '上游音源内部请求失败') || '取链失败')
-		return { ok: false, status: 0, size: 0, type: '', url: null, error: message, ms: Date.now() - started }
+		const failure = classifyFailure(message, {stage: 'source'})
+		return {
+			ok: false, status: 0, size: 0, type: '', url: null,
+			error: message,
+			skipped: Boolean(failure.skipped),
+			failureKind: failure.kind,
+			hint: failure.hint,
+			retryable: Boolean(failure.retryable),
+			bucket: failure.skipped ? 'skip' : 'error',
+			ms: Date.now() - started,
+		}
 	}
 }
 
@@ -474,30 +679,78 @@ const qualitiesFor = (runtime, platform, requested) => {
 		&& !runtime.sources[platform].actions.includes('musicUrl')) {
 		return { declared, qualities: [], supported: false }
 	}
-	if (requested === 'all') return { declared, qualities: declared, supported: true }
+	// 参考项目 sourceTest 固定遍历完整档位表，不管音源有没有声明：
+	// 未声明的档位也要实际请求一次并给出失败/降级结论，否则结果里会缺
+	// master / atmos_plus / atmos / hires，看起来像“测试没跑”。
+	if (requested === 'all') return { declared, qualities: qualityAudit.QUALITY_TIERS.slice(), supported: true }
 	const mapped = resolveQuality(declared, requested)
-	return { declared, qualities: mapped ? [mapped] : [], supported: true }
+	return { declared, qualities: mapped ? [mapped] : [requested], supported: true }
 }
 
-const coolingSkip = (sourceName, platform, quality) => {
-	const source = runtimeHealth.snapshotOne(sourceName)
-	if (source.circuit === 'open') {
-		return { skipped: true, skipReason: 'circuit', error: `音源熔断冷却中（约 ${Math.ceil(source.remainingMs / 1000)}s），已跳过`, remainingMs: source.remainingMs }
+const displayNameOf = name => sources.displayNameOf(name) || name
+
+// Test reports always show the source's `@name` (the friendly name), never the
+// .js filename that happens to sit in the sources directory. When two files
+// declare the same display name, append the filename so the test grid and
+// summary do not merge two independent scripts into one group.
+const labelsForTargets = targets => {
+	const labels = targets.map(target => displayNameOf(target.name))
+	const counts = new Map()
+	for (const label of labels) counts.set(label, (counts.get(label) || 0) + 1)
+	return new Map(targets.map((target, index) => [
+		target.name,
+		counts.get(labels[index]) > 1 ? `${labels[index]} · ${target.name}` : labels[index],
+	]))
+}
+
+// Tester cells are only health-relevant when the source actually declares the
+// tier. "全部音质" still exercises the full table for diagnostics, but a missing
+// declaration must not turn into a quality ban for a tier the source never
+// promised to serve.
+const declaredQuality = (declared, quality) => {
+	const normalized = toStandardQuality(quality)
+	return (declared || []).some(item => toStandardQuality(item) === normalized)
+}
+
+const qualityPlan = (declared, qualities, requested) => {
+	if (requested !== 'all') return { probe: qualities.slice(), skip: [] }
+	const probe = []
+	const skip = []
+	for (const quality of qualities) {
+		// A source that never declared this tier cannot serve it. LX-M marks
+		// these cells unavailable without calling getMusicUrl; do the same so the
+		// table still covers all tiers but the source sees only real candidates.
+		(declaredQuality(declared, quality) ? probe : skip).push(quality)
 	}
-	if (source.circuit === 'half-open') {
-		return { skipped: true, skipReason: 'half-open', error: '音源正在半开探测，已跳过主动测试', remainingMs: 0 }
+	return { probe, skip }
+}
+
+// Aggregate one source×platform×quality cell. A single exact, playable URL on
+// that platform means the cell recovered; otherwise it counts as one failure
+// for that platform. Skipped checks are ignored.
+const recordQualityOutcomes = (sourceName, quality, results, detail = {}) => {
+	if (!sourceName || !quality || !results || !results.length) return
+	if (detail.declared && !declaredQuality(detail.declared, quality)) return
+	const byPlatform = new Map()
+	for (const item of results) {
+		if (!item || item.skipped) continue
+		const platform = String(item.platform || '').trim()
+		if (!platform) continue
+		const bucket = byPlatform.get(platform) || []
+		bucket.push(item)
+		byPlatform.set(platform, bucket)
 	}
-	const state = platformHealth.snapshotOne(platform)
-	if (state.remainingMs > 0) {
-		return { skipped: true, skipReason: 'platform', error: `平台冷却中（约 ${Math.ceil(state.remainingMs / 1000)}s），已跳过`, remainingMs: state.remainingMs }
-	}
-	if (quality) {
-		const cell = cellHealth.snapshotOne(sourceName, platform, quality)
-		if (cell.cooling) {
-			return { skipped: true, skipReason: 'cell', error: `该音源/平台/音质格子冷却中（约 ${Math.ceil(cell.remainingMs / 1000)}s），已跳过`, remainingMs: cell.remainingMs }
+	for (const [platform, tested] of byPlatform) {
+		const alive = tested.some(item => item.ok && item.url)
+		if (alive) qualityHealth.recordSuccess(sourceName, platform, quality)
+		else {
+			const firstError = tested.find(item => item.error) || {}
+			qualityHealth.recordFailure(sourceName, platform, quality, {
+				error: firstError.error || '测试未获得可播放链接',
+				probe: Boolean(detail.probe),
+			})
 		}
 	}
-	return null
 }
 
 // Runs a scoped test and streams progress through `emit(event, payload)`.
@@ -506,15 +759,36 @@ const run = async (options, emit, control = {}) => {
 	const keyword = options.keyword || DEFAULT_KEYWORD
 	const resolve = options.__resolveTargets || resolveTargets
 	const targets = resolve(scope)
+	const sourceLabels = labelsForTargets(targets)
 	const platforms = platform === 'all' ? PLATFORMS : [platform]
 	const concurrency = Math.max(1, Math.min(16, Number(options.concurrency) || DEFAULT_CONCURRENCY))
-	const skipCooling = options.skipCooling !== false && options.force !== true
+	const qualityCount = quality === 'all' ? QUALITIES.length : 1
+	// Count cells the source can actually produce. A source that declares only
+	// four platforms still gets one "platform not declared" row for the fifth;
+	// counting all five × nine made the final report look like 16 cells had been
+	// dropped after an all-source sweep.
+	const planned = targets.reduce((sum, target) => {
+		let capabilities = target && target.capabilities && target.capabilities.platforms
+		if (!capabilities) {
+			const cached = sources.capabilitiesOf(target.name)
+			capabilities = cached && cached.platforms
+		}
+		if (!capabilities || typeof capabilities !== 'object') return sum + platforms.length * qualityCount
+		const usable = platforms.filter(code => {
+			const platform = capabilities[code]
+			if (!platform) return false
+			return !(Array.isArray(platform.actions) && platform.actions.length && !platform.actions.includes('musicUrl'))
+		})
+		const undeclared = platforms.length - usable.length
+		return sum + usable.length * qualityCount + undeclared
+	}, 0)
 	const startedAt = Date.now()
 	// Allow 0 explicitly (tests / immediate abort), falling back only for
 	// missing or invalid values.
 	const timeoutValue = Number(options.totalTimeout)
 	const deadline = startedAt + (Number.isFinite(timeoutValue) ? Math.max(0, timeoutValue) : 180000)
 	const statBySource = new Map()
+	const qualityResults = new Map()
 	const notify = (event, payload) => {
 		// `done` is terminal: always emit it, even after an abort, so the SSE
 		// consumer and test-results can close cleanly.
@@ -522,9 +796,17 @@ const run = async (options, emit, control = {}) => {
 	}
 	const expired = () => Boolean((control && control.aborted) || Date.now() > deadline)
 
-	notify('plan', { sources: targets.map(item => item.name), platforms, quality, concurrency, skipCooling })
+	notify('plan', {
+		sources: targets.map(target => sourceLabels.get(target.name)),
+		sourceFiles: targets.map(target => target.name),
+		platforms,
+		quality,
+		qualityCount: quality === 'all' ? QUALITIES.length : 1,
+		planned,
+		concurrency,
+	})
 
-	// Search lazily: a cooling source must not waste the shared search budget.
+	// Search lazily: a source×platform×quality ban must not waste the shared search budget.
 	const musicInfoByPlatform = {}
 	const musicInfoPromises = new Map()
 	const getMusicInfo = code => {
@@ -559,11 +841,17 @@ const run = async (options, emit, control = {}) => {
 		return musicInfoPromises.get(code)
 	}
 
-	const summary = { total: 0, passed: 0, degraded: 0, failed: 0, skipped: 0 }
+	const summary = { total: 0, passed: 0, degraded: 0, failed: 0, skipped: 0, failureKinds: {} }
 	const contexts = targets.map(createContext)
+	const sourceIntervalMs = Number.isFinite(Number(options.sourceIntervalMs))
+		? Math.max(0, Number(options.sourceIntervalMs))
+		: DEFAULT_SOURCE_INTERVAL_MS
+	for (const context of contexts) context.minIntervalMs = sourceIntervalMs
 
 	const bump = (source, result) => {
 		const stat = statBySource.get(source) || { total: 0, passed: 0, degraded: 0, skipped: 0 }
+		const kind = result && result.failureKind
+		if (kind) summary.failureKinds[kind] = (summary.failureKinds[kind] || 0) + 1
 		if (result && result.skipped) {
 			// Unsupported platform / unsupported quality / search miss is a test
 			// coverage gap, not a failure of the source itself.
@@ -582,37 +870,28 @@ const run = async (options, emit, control = {}) => {
 		else summary.failed += 1
 	}
 
-	// One job per source × platform. Qualities are expanded after the source is ready,
-	// because only the script itself knows what it can produce.
-	const jobs = []
-	for (const context of contexts) {
-		for (const code of platforms) jobs.push({ context, code })
-	}
-
-	await mapLimit(jobs, concurrency, async job => {
-		const { context, code } = job
+	// LX-M serializes platforms inside one source. Do the same here: the unit
+	// of concurrency is a whole source, so an all-source sweep runs several
+	// independent sources in parallel without ever giving one source's shared
+	// API key more than one in-flight request.
+	const testPlatform = async (context, code) => {
 		const sourceName = context.entry.name
+		const sourceDisplay = sourceLabels.get(sourceName) || displayNameOf(sourceName)
 		const platformName = PLATFORM_NAMES[code] || code
 		if (expired()) return
-		const emitSkip = skip => {
-			notify('result', Object.assign({ source: sourceName, platform: code, platformName }, skip))
-			bump(sourceName, { skipped: true })
-		}
-		if (skipCooling) {
-			const skip = coolingSkip(sourceName, code)
-			if (skip) return emitSkip(skip)
-		}
 		let runtime
 		try {
 			runtime = await ensureReady(context, 21000, deadline)
 		}
 		catch (error) {
 			notify('result', {
-				source: sourceName, platform: code, platformName, quality: null, ok: false,
+				source: sourceDisplay, sourceFile: sourceName, platform: code, platformName, quality: null, ok: false,
+				failureKind: 'source-load',
+				hint: '音源脚本加载失败；检查脚本语法、依赖和初始化日志',
 				error: '音源加载失败: ' + ((context.error && context.error.message) || 'unknown'),
 				ms: 0,
 			})
-			bump(sourceName, { ok: false })
+			bump(sourceName, { ok: false, failureKind: 'source-load' })
 			return
 		}
 		if (expired()) return
@@ -624,56 +903,53 @@ const run = async (options, emit, control = {}) => {
 		const platformInfo = runtime.sources && runtime.sources[code]
 		if (!platformInfo) {
 			notify('result', {
-				source: sourceName, platform: code, platformName, quality: null, ok: false,
-				skipped: true, error: '该音源未声明此平台，已跳过',
+				source: sourceDisplay, sourceFile: sourceName, platform: code, platformName, quality: null, ok: false,
+				skipped: true, failureKind: 'unsupported',
+				hint: '该音源没有声明这个平台；换一个平台或音源再测',
+				error: '该音源未声明此平台，已跳过',
 			})
-			bump(sourceName, { skipped: true })
+			bump(sourceName, { skipped: true, failureKind: 'unsupported' })
 			return
 		}
 		if (Array.isArray(platformInfo.actions) && platformInfo.actions.length && !platformInfo.actions.includes('musicUrl')) {
 			notify('result', {
-				source: sourceName, platform: code, platformName, quality: null, ok: false,
-				skipped: true, error: '该音源未声明 musicUrl 动作，已跳过',
+				source: sourceDisplay, sourceFile: sourceName, platform: code, platformName, quality: null, ok: false,
+				skipped: true, failureKind: 'unsupported',
+				hint: '该音源没有声明 musicUrl 动作；脚本可能不提供播放取链',
+				error: '该音源未声明 musicUrl 动作，已跳过',
 			})
-			bump(sourceName, { skipped: true })
+			bump(sourceName, { skipped: true, failureKind: 'unsupported' })
 			return
 		}
 
 		const { declared, qualities, supported } = qualitiesFor(runtime, code, quality)
 		if (!supported || !qualities.length) {
 			notify('result', {
-				source: sourceName, platform: code, platformName,
+				source: sourceDisplay, sourceFile: sourceName, platform: code, platformName,
 				quality, ok: false, skipped: true,
+				failureKind: 'unsupported',
+				hint: supported
+					? `音源没有声明该音质；可用档位：${declared.join('、') || '无'}`
+					: '该音源没有声明这个平台；换一个平台或音源再测',
 				error: !supported
 					? '该音源未声明此平台，已跳过'
 					: quality === 'all'
 						? '音源未声明任何音质，已跳过'
 						: `音源未声明该音质（可用：${declared.join('、') || '无'}），已跳过`,
 			})
-			bump(sourceName, { skipped: true })
+			bump(sourceName, { skipped: true, failureKind: 'unsupported' })
 			return
-		}
-
-		const coolingQualities = new Set()
-		if (skipCooling) {
-			let skippedQualities = 0
-			for (const q of qualities) {
-				const skip = coolingSkip(sourceName, code, q)
-				if (!skip) continue
-				skippedQualities += 1
-				coolingQualities.add(q)
-				emitSkip(Object.assign({ quality: q }, skip))
-			}
-			if (skippedQualities === qualities.length) return
 		}
 
 		const musicInfo = await getMusicInfo(code)
 		if (!musicInfo) {
 			notify('result', {
-				source: sourceName, platform: code, platformName, quality: null, ok: false,
-				skipped: true, error: '搜索无匹配结果，已跳过',
+				source: sourceDisplay, sourceFile: sourceName, platform: code, platformName, quality: null, ok: false,
+				skipped: true, failureKind: 'search',
+				hint: '搜索没有匹配到歌曲；换关键词（例如更完整的歌名或歌手）再试',
+				error: '搜索无匹配结果，已跳过',
 			})
-			bump(sourceName, { skipped: true })
+			bump(sourceName, { skipped: true, failureKind: 'search' })
 			return
 		}
 
@@ -685,13 +961,55 @@ const run = async (options, emit, control = {}) => {
 			sourceTimeout: Number(options.sourceTimeout) || 12000,
 			deadline,
 		}
-		await mapLimit(qualities, Math.min(concurrency, 4), async q => {
-			if (expired() || coolingQualities.has(q)) return
+		const { probe: probeQualities, skip: skippedQualities } = qualityPlan(declared, qualities, quality)
+		for (const q of skippedQualities) {
+			// Match LX-M's quality checker: a tier the source never declared is
+			// displayed as unavailable, not sent to the source. Testing all nine
+			// tiers against one sample was the main reason 45 requests were fired
+			// even when only 32 of them could ever succeed.
+			const skip = {
+				source: sourceDisplay, sourceFile: sourceName, platform: code, platformName,
+				quality: q, ok: false, skipped: true, failureKind: 'unsupported',
+				hint: `音源没有声明该音质；可用档位：${declared.join('、') || '无'}`,
+				error: `音源未声明该音质（可用：${declared.join('、') || '无'}），已跳过`,
+			}
+			bump(sourceName, skip)
+			notify('result', skip)
+		}
+		await mapLimit(probeQualities, Math.min(concurrency, MAX_PLATFORM_QUALITY_CONCURRENCY), async q => {
+			if (expired()) return
 			const result = await combo(context, runtime, code, musicInfo, q, duration, probeOptions)
 			if (expired()) return
+			const key = `${sourceName}|${q}`
+			const bucket = qualityResults.get(key) || { sourceName, quality: q, declared, results: [] }
+			bucket.results.push(result)
+			qualityResults.set(key, bucket)
 			bump(sourceName, result)
-			notify('result', Object.assign({ source: sourceName, platform: code, platformName, quality: q }, result))
+			notify('result', Object.assign({ source: sourceDisplay, sourceFile: sourceName, platform: code, platformName, quality: q }, result))
 		})
+	}
+
+	const sourceConcurrency = Math.min(16, Math.max(concurrency, contexts.length))
+	await mapLimit(contexts, sourceConcurrency, async context => {
+		for (const code of platforms) {
+			if (expired()) return
+			try {
+				await testPlatform(context, code)
+			}
+			catch (error) {
+				// A single platform must not abort the whole source sweep.
+				notify('result', {
+					source: sourceLabels.get(context.entry.name) || displayNameOf(context.entry.name),
+					sourceFile: context.entry.name,
+					platform: code,
+					platformName: PLATFORM_NAMES[code] || code,
+					quality: null, ok: false, skipped: true, failureKind: 'source',
+					hint: '音源测试异常；查看该音源的运行日志后重试',
+					error: (error && error.message) || 'unknown',
+				})
+				bump(context.entry.name, { skipped: true, failureKind: 'source' })
+			}
+		}
 	})
 
 	if (expired()) {
@@ -702,35 +1020,46 @@ const run = async (options, emit, control = {}) => {
 			ms: Date.now() - startedAt,
 			concurrency,
 			aborted: true,
+			planned,
+			completed: summary.total + summary.skipped,
+			remaining: Math.max(0, planned - summary.total - summary.skipped),
 			sources: Array.from(statBySource).map(([name, stat]) => ({
-				name, passed: stat.passed, degraded: stat.degraded,
+				name: sourceLabels.get(name) || displayNameOf(name), sourceFile: name, passed: stat.passed, degraded: stat.degraded,
 				total: stat.total, skipped: stat.skipped,
 			})),
 		}))
 		return summary
 	}
 
-	// Persist health so the runtime can rank fallback sources.
+	// Persist health so the runtime can rank fallback sources. Ban/unban is
+	// aggregated per source×platform×quality: one working candidate on a platform is enough to recover that cell.
+	for (const bucket of qualityResults.values()) {
+		recordQualityOutcomes(bucket.sourceName, bucket.quality, bucket.results, { declared: bucket.declared })
+	}
 	const report = []
 	for (const [name, stat] of statBySource) {
+		const displayName = sourceLabels.get(name) || displayNameOf(name)
 		if (!stat.total) {
-			report.push({ name, passed: 0, degraded: 0, total: 0, skipped: stat.skipped, rate: null })
+			report.push({ name: displayName, sourceFile: name, passed: 0, degraded: 0, total: 0, skipped: stat.skipped, rate: null })
 			continue
 		}
 		const health = sources.recordHealth(name, Object.assign({ keyword }, stat))
-		report.push({ name, passed: stat.passed, degraded: stat.degraded, total: stat.total, skipped: stat.skipped, rate: health && health.rate })
+		report.push({ name: displayName, sourceFile: name, passed: stat.passed, degraded: stat.degraded, total: stat.total, skipped: stat.skipped, rate: health && health.rate })
 	}
 
 	notify('done', Object.assign({}, summary, {
 		ms: Date.now() - startedAt,
 		concurrency,
+		planned,
+		completed: summary.total + summary.skipped,
+		remaining: 0,
 		sources: report,
 	}))
 	return summary
 }
 
-// Fast health check used before switching the active source: a handful of platforms
-// in parallel, one quality each, bounded so activation never hangs.
+// Fast health check for a named source: a handful of platforms in parallel,
+// one quality each, bounded so a single source check never hangs.
 const quickTest = async (name, options = {}) => {
 	const context = createContext(resolveTargets(name)[0])
 	const platforms = options.platforms || PLATFORMS
@@ -740,20 +1069,13 @@ const quickTest = async (name, options = {}) => {
 	const startedAt = Date.now()
 	const timeoutValue = Number(options.totalTimeout)
 	const deadline = startedAt + (Number.isFinite(timeoutValue) ? Math.max(0, timeoutValue) : 15000)
-	const skipCooling = options.skipCooling !== false && options.force !== true
-	if (skipCooling) {
-		const skip = coolingSkip(name, platforms[0])
-		if (skip && skip.skipReason !== 'platform') {
-			return { source: name, ok: false, skipped: true, passed: 0, degraded: 0, total: 0, error: skip.error, results: [skip], ms: Date.now() - startedAt }
-		}
-	}
 
 	let runtime
 	try {
 		runtime = await ensureReady(context, Number(options.loadTimeout) || 7000, deadline)
 	}
 	catch (error) {
-		const result = { source: context.entry.name, ok: false, passed: 0, degraded: 0, total: 0, error: '音源加载失败: ' + (error && error.message), results: [], ms: Date.now() - startedAt }
+		const result = { source: displayNameOf(context.entry.name), sourceFile: context.entry.name, ok: false, passed: 0, degraded: 0, total: 0, error: '音源加载失败: ' + (error && error.message), results: [], ms: Date.now() - startedAt }
 		sources.recordHealth(name, { passed: 0, degraded: 0, total: 0 })
 		return result
 	}
@@ -764,13 +1086,6 @@ const quickTest = async (name, options = {}) => {
 	const searchable = []
 	for (const code of platforms) {
 		if (Date.now() >= deadline) break
-		if (skipCooling) {
-			const skip = coolingSkip(name, code)
-			if (skip) {
-				jobs.push({ code, skip })
-				continue
-			}
-		}
 		searchable.push(code)
 	}
 	const infos = {}
@@ -793,11 +1108,6 @@ const quickTest = async (name, options = {}) => {
 	}
 
 	const results = await mapLimit(jobs, Math.min(platforms.length || 3, 5), async job => {
-		if (job.skip) return Object.assign({ platform: job.code, platformName: PLATFORM_NAMES[job.code] || job.code, quality: null, ok: false }, job.skip)
-		if (skipCooling) {
-			const skip = coolingSkip(name, job.code, job.quality)
-			if (skip) return Object.assign({ platform: job.code, platformName: PLATFORM_NAMES[job.code] || job.code, quality: job.quality, ok: false }, skip)
-		}
 		const duration = (job.musicInfo.interval || 0) > 0 ? job.musicInfo.interval : 0
 		const result = await combo(context, runtime, job.code, job.musicInfo, job.quality, duration, {
 			headTimeout: 2000,
@@ -813,9 +1123,93 @@ const quickTest = async (name, options = {}) => {
 	const passed = tested.filter(item => item.ok).length
 	const degraded = tested.filter(item => item.degraded).length
 	const total = tested.length
-	const report = { source: context.entry.name, ok: passed + degraded > 0, passed, degraded, total, skipped: results.length - total, results, ms: Date.now() - startedAt }
-	if (total) sources.recordHealth(name, { passed, degraded, total, keyword })
+	const displayName = displayNameOf(context.entry.name)
+	const report = { source: displayName, sourceFile: context.entry.name, ok: passed + degraded > 0, passed, degraded, total, skipped: results.length - total, results, ms: Date.now() - startedAt }
+	if (total) {
+		sources.recordHealth(name, { passed, degraded, total, keyword })
+		const byQuality = new Map()
+		for (const item of tested) {
+			const q = item.quality || requested
+			const bucket = byQuality.get(q) || []
+			bucket.push(item)
+			byQuality.set(q, bucket)
+		}
+		for (const [q, items] of byQuality) recordQualityOutcomes(context.entry.name, q, items)
+	}
 	return report
+}
+
+// Background/manual probe for one banned source×platform×quality cell. It
+// deliberately bypasses the normal route ban (it is the escape hatch), tries
+// the requested platform, and unbans that cell only when an exact playable URL
+// comes back.
+const probeQuality = async (name, platform, quality, options = {}) => {
+	const target = resolveTargets(name)[0]
+	const startedAt = Date.now()
+	const requestedPlatform = platform && platform !== 'all' ? String(platform) : null
+	if (!target) {
+		return { source: displayNameOf(name), platform: requestedPlatform, quality, ok: false, error: '音源不存在', results: [], ms: 0 }
+	}
+	const context = createContext(target)
+	const platforms = requestedPlatform ? [requestedPlatform] : (options.platforms || PLATFORMS)
+	const timeoutValue = Number(options.totalTimeout)
+	const deadline = startedAt + (Number.isFinite(timeoutValue) ? Math.max(0, timeoutValue) : 30000)
+	let runtime
+	try {
+		runtime = await ensureReady(context, Number(options.loadTimeout) || 7000, deadline)
+	}
+	catch (error) {
+		const report = { source: displayNameOf(target.name), sourceFile: target.name, platform: requestedPlatform, quality, ok: false, error: '音源加载失败: ' + (error && error.message), results: [], ms: Date.now() - startedAt }
+		if (requestedPlatform) qualityHealth.recordFailure(target.name, requestedPlatform, quality, { error: report.error, probe: true })
+		return report
+	}
+	rememberCapabilities(context)
+	const keyword = options.keyword || DEFAULT_KEYWORD
+	const wyKeyword = options.keywordWy || DEFAULT_WY_KEYWORD
+	const jobs = []
+	const infos = {}
+	await Promise.all(platforms.map(async code => {
+		const platformInfo = runtime.sources && runtime.sources[code]
+		if (!platformInfo) return
+		try { infos[code] = await searchMusicInfo(code, code === 'wy' ? wyKeyword : keyword, deadline) }
+		catch (error) { infos[code] = null }
+		if (infos[code]) jobs.push({ code, musicInfo: infos[code], quality })
+	}))
+	const results = await mapLimit(jobs, Math.min(platforms.length || 3, 4), async job => {
+		if (Date.now() >= deadline) return {
+			platform: job.code, platformName: PLATFORM_NAMES[job.code] || job.code, quality: job.quality,
+			ok: false, skipped: true, failureKind: 'timeout',
+			hint: '探测总预算已用尽；本次未测完，稍后重试或增大超时',
+			retryable: true, error: '探测超时',
+		}
+		const duration = (job.musicInfo.interval || 0) > 0 ? job.musicInfo.interval : 0
+		const result = await combo(context, runtime, job.code, job.musicInfo, job.quality, duration, {
+			headTimeout: 2500,
+			getTimeout: 4000,
+			sniffTimeout: 3500,
+			sourceTimeout: Number(options.sourceTimeout) || 12000,
+			deadline,
+		})
+		return Object.assign({ platform: job.code, platformName: PLATFORM_NAMES[job.code] || job.code, quality: job.quality }, result)
+	})
+	const tested = results.filter(item => !item.skipped)
+	const skipped = results.length - tested.length
+	const ok = tested.some(item => item.ok && item.url)
+	if (tested.length) recordQualityOutcomes(target.name, quality, tested, { probe: true })
+	return {
+		source: displayNameOf(target.name),
+		sourceFile: target.name,
+		platform: requestedPlatform,
+		quality,
+		ok,
+		passed: tested.filter(item => item.ok).length,
+		degraded: tested.filter(item => item.degraded).length,
+		total: tested.length,
+		skipped,
+		results,
+		error: !tested.length ? ((results.find(item => item.error) || {}).error || (requestedPlatform ? '没有可探测的平台' : null)) : null,
+		ms: Date.now() - startedAt,
+	}
 }
 
 // Load one source just far enough to read its official `inited` declarations
@@ -850,13 +1244,15 @@ const inspectSource = async (name, options = {}) => {
 
 // Exposed for unit tests only — these are pure helpers with no I/O side effects.
 const __testing = {
-	mapLimit, withTimeout, isRateLimited, callSource, qualitiesFor,
+	mapLimit, withTimeout, isRateLimited, classifyFailure, callSource, qualitiesFor,
+	rateLimitCooldownMs, declaredQuality, qualityPlan,
 	containerOf, formatOf, kbpsOf, isAudioType, isEncryptedMediaUrl,
-	keywordFor, rangeOf, combo, resolveTargets, coolingSkip, ensureReady,
+	keywordFor, rangeOf, combo, resolveTargets, ensureReady,
+	displayNameOf, recordQualityOutcomes,
 }
 
 module.exports = {
 	PLATFORMS, PLATFORM_NAMES, QUALITIES,
-	run, quickTest, inspectSource, probeUrl, validateQuality,
+	run, quickTest, probeQuality, inspectSource, probeUrl, validateQuality,
 	__testing,
 }

@@ -101,13 +101,13 @@ const probeFlacDetails = (url, deadline) => new Promise(resolve => {
 	request('GET', url, { range: 'bytes=0-8191' })
 		.then(response => {
 			if (!response || response.statusCode < 200 || response.statusCode >= 400) return finish(null)
-			const type = String((response.headers || {})['content-type'] || '')
-			if (!/flac/i.test(type)) return finish(null)
-			const length = parseInt((response.headers || {})['content-length'], 10)
-			if (length !== 8192) return finish(null)
+			// 有些 CDN 把 .flac 标成 audio/mpeg 或 application/octet-stream；
+			// 不能因此跳过 FLAC 头解析，否则 16bit/44.1kHz 会被当成 Hi-Res。
+			// 也不能要求 range 响应必须正好 8192 字节：部分代理会返回 200 +
+			// 完整文件，长度校验会让它们直接变成“未知”而漏过 AAC/MP3 冒充。
 			if (typeof response.body !== 'function') return finish(null)
-			response.body(true)
-				.then(buffer => finish(parseFlacHeader(buffer)))
+			response.body(true, 64 * 1024)
+				.then(buffer => finish(parseFlacHeader(buffer) || {flac: false}))
 				.catch(() => finish(null))
 		})
 		.catch(() => finish(null))

@@ -1,17 +1,17 @@
 const test = require('node:test')
 const assert = require('node:assert')
-const { planRoutes, tierOf, modeRank, weightOf, sourceTier, platformOrderFor } = require('../src/provider/lx/routing')
+const { planRoutes, tierOf, sourceTier } = require('../src/provider/lx/routing')
 
 const source = name => ({ name })
 
 test('routes a master request to capable sources before a plain flac source', () => {
 	const flacOnly = source('flac-only')
 	const masterBackup = source('master-backup')
-	const masterActive = source('master-active')
+	const masterSecond = source('master-second')
 	const capability = {
 		[flacOnly.name]: { wy: ['320k', 'flac'] },
 		[masterBackup.name]: { wy: ['320k', 'flac', 'master'] },
-		[masterActive.name]: { wy: ['320k', 'flac', 'master'] },
+		[masterSecond.name]: { wy: ['320k', 'flac', 'master'] },
 	}
 	const supportOf = (item, platform, quality) => {
 		const list = capability[item.name] && capability[item.name][platform]
@@ -23,16 +23,15 @@ test('routes a master request to capable sources before a plain flac source', ()
 
 	const routes = planRoutes({
 		qualityList: ['master', 'flac'],
-		sourceList: [flacOnly, masterBackup, masterActive],
+		sourceList: [flacOnly, masterBackup, masterSecond],
 		platforms: ['wy'],
 		platformOrder: ['wy'],
 		supportOf,
-		activeName: masterActive.name,
 	})
 
 	assert.equal(routes[0].quality, 'master')
-	assert.equal(routes[0].source.name, 'master-active')
-	assert.equal(routes[1].source.name, 'master-backup')
+	assert.equal(routes[0].source.name, 'master-backup')
+	assert.equal(routes[1].source.name, 'master-second')
 	assert.equal(routes[2].source.name, 'flac-only')
 	assert.equal(routes[2].capabilityTier, 2)
 })
@@ -55,7 +54,7 @@ test('keeps unknown capabilities behind known capable sources', () => {
 	assert.equal(routes[1].source.name, 'unknown')
 })
 
-test('orders the platform that declares the target quality first', () => {
+test('keeps the configured platform order and ignores capability-based platform ranking', () => {
 	const item = source('master-source')
 	const supportOf = (sourceItem, platform, quality) => {
 		if (platform === 'wy') return true
@@ -69,9 +68,8 @@ test('orders the platform that declares the target quality first', () => {
 		platformOrder: ['tx', 'wy', 'kg'],
 		supportOf,
 	})
-	assert.equal(routes[0].platform, 'wy')
-	assert.equal(routes[1].platform, 'tx')
-	assert.equal(routes[2].platform, 'kg')
+	assert.deepEqual(routes.map(route => route.platform), ['tx', 'wy', 'kg'])
+	assert.deepEqual(routes.map(route => route.capabilityTier), [1, 0, 2])
 })
 
 test('tierOf normalizes legacy booleans, null, numbers and junk', () => {
@@ -88,64 +86,20 @@ test('tierOf normalizes legacy booleans, null, numbers and junk', () => {
 	assert.equal(tierOf('true'), 2)
 })
 
-test('modeRank and weightOf give prefer/avoid soft ordering with a default weight', () => {
-	assert.equal(modeRank({ mode: 'prefer' }), 0)
-	assert.equal(modeRank({ mode: 'avoid' }), 2)
-	assert.equal(modeRank({ mode: 'auto' }), 1)
-	assert.equal(modeRank({ mode: 'unknown-mode' }), 1)
-	assert.equal(modeRank(null), 1)
-	assert.equal(modeRank(undefined), 1)
-	assert.equal(weightOf(null), 1)
-	assert.equal(weightOf({}), 1)
-	assert.equal(weightOf({ weight: 3 }), 3)
-	assert.equal(weightOf({ weight: 'nope' }), 1)
-})
-
-test('prefer/avoid/weight only reorder within the same capability tier', () => {
-	const list = [
-		source('plain'),          // tier 2, no policy
-		source('avoid-exact'),    // tier 0, avoid
-		source('prefer-exact'),   // tier 0, prefer
-		source('prefer-unknown'), // tier 1, prefer (must stay behind tier 0)
-	]
-	const capability = {
-		plain: { wy: false },
-		'plain-exact': { wy: true },
-		'prefer-exact': { wy: true },
-		'avoid-exact': { wy: true },
-		'prefer-unknown': { wy: null },
-	}
-	const supportOf = (item, platform) => capability[item.name] && capability[item.name][platform]
-	const sourcePolicy = name => {
-		if (name === 'prefer-exact' || name === 'prefer-unknown') return { mode: 'prefer', weight: 1 }
-		if (name === 'avoid-exact') return { mode: 'avoid', weight: 1 }
-		return null
-	}
+test('sourcePolicy and weights no longer affect route order', () => {
+	const list = [source('plain'), source('prefer-exact'), source('avoid-exact')]
+	const supportOf = () => true
 	const routes = planRoutes({
 		qualityList: ['flac'],
 		sourceList: list,
 		platforms: ['wy'],
 		platformOrder: ['wy'],
 		supportOf,
-		sourcePolicy,
+		sourcePolicy: name => name === 'prefer-exact'
+			? { mode: 'prefer', weight: 9 }
+			: (name === 'avoid-exact' ? { mode: 'avoid', weight: 1 } : null),
 	})
-	assert.deepEqual(routes.map(route => route.source.name), [
-		'prefer-exact', 'avoid-exact', 'prefer-unknown', 'plain',
-	])
-})
-
-test('weight orders sources within the same capability tier and policy mode', () => {
-	const capability = { low: { wy: true }, high: { wy: true }, neutral: { wy: true } }
-	const supportOf = (item, platform) => capability[item.name][platform]
-	const routes = planRoutes({
-		qualityList: ['flac'],
-		sourceList: [source('low'), source('high'), source('neutral')],
-		platforms: ['wy'],
-		platformOrder: ['wy'],
-		supportOf,
-		sourcePolicy: name => name === 'neutral' ? null : { mode: 'auto', weight: name === 'high' ? 9 : 1 },
-	})
-	assert.deepEqual(routes.map(route => route.source.name), ['high', 'low', 'neutral'])
+	assert.deepEqual(routes.map(route => route.source.name), ['plain', 'prefer-exact', 'avoid-exact'])
 })
 
 test('supportOf is called once per source×platform and capabilityTier is normalized', () => {
@@ -170,10 +124,8 @@ test('supportOf is called once per source×platform and capabilityTier is normal
 	assert.equal(routes.filter(route => route.platform === 'kg')[0].capabilityTier, 1)
 })
 
-test('sourceTier/platformOrderFor accept optional args without throwing', () => {
+test('sourceTier accepts optional args without throwing', () => {
 	assert.equal(sourceTier(source('x'), 'flac'), 2)
-	const order = platformOrderFor(source('x'), 'flac', ['kg', 'wy'])
-	assert.deepEqual(order, ['kg', 'wy'])
 })
 
 test('isBlocked cells are skipped from the final route list', () => {

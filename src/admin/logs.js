@@ -704,8 +704,6 @@ const flush = () => {
 	}
 }
 
-const writeNow = () => flush()
-
 const notify = () => {
 	if (notifyTimer) return
 	notifyTimer = setTimeout(() => {
@@ -1006,6 +1004,16 @@ const summarize = record => {
 		requestedLevel: record.param && record.param.level
 			? String(record.param.level).toLowerCase()
 			: null,
+		// 旧版 PC 客户端把“超清母带 (Master)”也发成 level=lossless，代理只能靠
+		// LX_UPGRADE_LOSSLESS_TO_MASTER 兼容取母带。把这条兼容标记透出，
+		// 管理台才能区分“客户端真要 lossless”与“界面选 Master、请求却是 lossless”。
+		masterCompat: Boolean(
+			config.switch.upgradeLosslessToMaster
+			&& record.param
+			&& String(record.param.level || '').toLowerCase() === 'lossless'
+			&& firstOk
+			&& String(firstOk.requestedQuality || '').toLowerCase() === 'master'
+		),
 		requestedEncodeType: record.param && record.param.encodeType
 			? String(record.param.encodeType).toLowerCase()
 			: null,

@@ -8,14 +8,14 @@ const path = require('node:path')
 
 const sourcesDir = fs.mkdtempSync(path.join(os.tmpdir(), 'unm-metrics-'))
 process.env.LX_SOURCES_DIR = sourcesDir
-process.env.LX_CIRCUIT_FAILURES = '1'
+process.env.LX_QUALITY_BAN_FAILURES = '1'
 process.env.LX_URL_CACHE_TTL_MS = '60000'
 fs.writeFileSync(path.join(sourcesDir, 'unit.js'), '// fixture source\n')
-fs.writeFileSync(path.join(sourcesDir, '.active'), 'unit.js')
 
 const metrics = require('../src/metrics')
 const cache = require('../src/provider/lx/url-cache')
 const runtimeHealth = require('../src/provider/lx/runtime-health')
+const qualityHealth = require('../src/provider/lx/quality-health')
 
 test.after(() => fs.rmSync(sourcesDir, {recursive: true, force: true}))
 
@@ -24,14 +24,13 @@ test('renders prometheus text format with HELP and TYPE lines', () => {
 	assert.match(out, /# HELP unm_http_requests_total /)
 	assert.match(out, /# TYPE unm_http_requests_total counter/)
 	assert.match(out, /# TYPE unm_admin_requests_total counter/)
-	assert.match(out, /# TYPE unm_source_circuit_state gauge/)
-	assert.match(out, /# TYPE unm_platform_circuit_state gauge/)
+	assert.match(out, /# TYPE unm_source_failures_total counter/)
+	assert.match(out, /# TYPE unm_quality_banned gauge/)
+	assert.match(out, /# TYPE unm_quality_consecutive_failures gauge/)
 	assert.match(out, /# TYPE unm_url_cache_hits_total counter/)
 	assert.match(out, /# TYPE unm_url_cache_misses_total counter/)
 	assert.match(out, /# TYPE unm_url_cache_hit_ratio gauge/)
 	assert.match(out, /unm_sources_total 1/)
-	assert.match(out, /unm_active_source{name="unit\.js"} 1/)
-	assert.match(out, /unm_platform_circuit_state{platform="kg"} 0/)
 })
 
 test('counts proxy requests by method and host', () => {
@@ -75,10 +74,12 @@ test('url cache hits and misses feed counters and ratio', () => {
 	assert.match(out, /unm_url_cache_hit_ratio 0\.5/)
 })
 
-test('an open circuit is exported as state 2', () => {
+test('a banned source×platform×quality cell is exported as state 1', () => {
 	runtimeHealth.recordFailure('unit.js', {error: 'boom'})
+	qualityHealth.recordFailure('unit.js', 'kg', 'flac', {error: 'boom'})
 	const out = metrics.render()
-	assert.match(out, /unm_source_circuit_state{source="unit\.js"} 2/)
+	assert.match(out, /unm_quality_banned{platform="kg",quality="flac",source="unit\.js"} 1/)
+	assert.match(out, /unm_quality_consecutive_failures{platform="kg",quality="flac",source="unit\.js"} 1/)
 	assert.match(out, /unm_source_failures_total{source="unit\.js"} 1/)
 })
 

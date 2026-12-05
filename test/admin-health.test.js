@@ -111,14 +111,14 @@ test('进程崩溃后遗留的 running=true 在加载时恢复为 false', () => 
 	}
 })
 
-test('health payload is cheap and reports no active source safely', () => {
+test('health payload is cheap and no longer exposes a default source', () => {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'unm-health-'))
 	process.env.LX_SOURCES_DIR = dir
 	delete require.cache[adminPath]
 	const admin = require(adminPath)
 	const payload = admin.healthPayload()
 	assert.equal(payload.ok, true)
-	assert.equal(payload.activeSource, null)
+	assert.equal(payload.activeSource, undefined)
 	assert.equal(payload.sourceCount, 0)
 	fs.rmSync(dir, { recursive: true, force: true })
 	delete process.env.LX_SOURCES_DIR

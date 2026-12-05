@@ -190,19 +190,27 @@ const deliveryLabelOf = item => {
   }[item.delivery] || '';
 };
 
-let state = { active: null, sources: [], platforms: [], qualities: [], runtime: {}, runtimeConfig: {}, platformOrder: [], platformRouting: {}, routingConfig: null, qualityMeta: null, routingOptions: null };
+let state = { sources: [], platforms: [], qualities: [], runtime: {}, runtimeConfig: {}, routingConfig: null, qualityMeta: null, qualityBans: null, qualityProbe: null };
 let runtimeFilter = 'all';
+const expandedRuntimeSources = new Set();
 const pickedSources = new Set();
 let sourceQuery = '';
 let sourceFilter = 'all';
 let showDisabled = false;
 let drawerSourceName = null;
 let lastImportResults = [];
+let lastSourceState = null;
 function updatePickHint() {
   const el = $('srcPickHint');
   if (el) el.textContent = `已选 ${pickedSources.size} 个`;
   const bar = $('srcBulkBar');
   if (bar) bar.hidden = pickedSources.size === 0;
+}
+// 搜索/筛选后不再保留筛选外的勾选，避免“看不见的音源”被批量删除或停用。
+function clearPickedSources() {
+  if (!pickedSources.size) return;
+  pickedSources.clear();
+  updatePickHint();
 }
 let sourceUpdates = {};
 let updatePrompted = new Set();
@@ -213,16 +221,40 @@ const testResultKey = (source, platform, quality) => `${source || ''}\u0000${pla
 function rememberTestResult(r) {
   if (!r || !r.source || !r.platform || !r.quality) return;
   latestTestResults.set(testResultKey(r.source, r.platform, r.quality), r);
+  if (r.sourceFile && r.sourceFile !== r.source)
+    latestTestResults.set(testResultKey(r.sourceFile, r.platform, r.quality), r);
 }
 function latestTestResult(source, platform, quality) {
   return latestTestResults.get(testResultKey(source, platform, quality)) || null;
 }
+const testFailureLabels = {
+  unsupported: '不支持',
+  'rate-limit': '限流',
+  budget: '预算用尽',
+  timeout: '超时',
+  http: '接口错误',
+  encrypted: '加密容器',
+  html: '反爬页',
+  network: '网络错误',
+  'anti-theft': '防盗链',
+  'non-audio': '非音频',
+  quality: '档位不符',
+  'source-load': '加载失败',
+  search: '无匹配',
+  probe: '探测失败',
+  upstream: '源接口',
+  source: '取链失败',
+  degraded: '降级',
+};
+function testFailureLabel(r) {
+  return (r && testFailureLabels[r.failureKind]) || '';
+}
 function testResultState(r) {
   if (!r) return { cls: '', text: '' };
-  if (r.skipped) return { cls: 'skip', text: '跳过' };
+  if (r.skipped) return { cls: 'skip', text: testFailureLabel(r) || '跳过' };
   if (r.degraded) return { cls: 'warn', text: '降级可用' };
   if (r.ok) return { cls: 'ok', text: '通过' };
-  return { cls: 'bad', text: '失败' };
+  return { cls: 'bad', text: testFailureLabel(r) || '失败' };
 }
 try {
   const saved = JSON.parse(sessionStorage.getItem('unm-update-prompted') || '[]');
@@ -254,6 +286,79 @@ async function api(path, opts) {
 }
 
 let stateLoadSeq = 0;
+let autoRefreshTimer = null;
+let autoRetryTimer = null;
+const autoNotified = new Set();
+
+function notifyAutoResults() {
+  const auto = state && state.auto;
+  if (!auto) return;
+  const recent = stamp => Number(stamp) > 0 && Date.now() - Number(stamp) < 10 * 60 * 1000;
+  for (const job of auto.jobs || []) {
+    if (job.phase !== 'quarantined' || !recent(job.finishedAt)) continue;
+    const key = `q:${job.name}:${job.finishedAt || 0}`;
+    if (autoNotified.has(key)) continue;
+    autoNotified.add(key);
+    toast(`自动隔离：${job.name} 连续两轮体检全部失败，已移到停用区`, true);
+  }
+  const dedupe = auto.lastDedupe;
+  if (!dedupe || !recent(auto.lastRunAt)) return;
+  for (const item of dedupe.moved || []) {
+    const key = `d:${item.name}:${dedupe.dir || ''}`;
+    if (autoNotified.has(key)) continue;
+    autoNotified.add(key);
+    toast(`自动去重：${item.name} 与 ${item.kept} 重复，已移到停用区`);
+  }
+}
+
+function autoJobOf(name) {
+  const auto = state && state.auto;
+  if (!auto || !Array.isArray(auto.jobs)) return null;
+  return auto.jobs.find(job => job.name === name) || null;
+}
+
+function autoJobPhaseText(job) {
+  if (!job) return '';
+  if (job.phase === 'queued') return '等待自动解析';
+  if (job.phase === 'inspecting') return '正在解析能力';
+  if (job.phase === 'testing') return '正在自动体检';
+  if (job.phase === 'warning') return '体检未通过，等待复测';
+  if (job.phase === 'quarantined') return '已自动隔离';
+  if (job.phase === 'error') return '自动处理失败';
+  return '';
+}
+
+// 流水线在跑时每 2 秒刷新一次；队列清空后自动停，不会无休止轮询。
+// 首轮体检失败会有一个 retryAt，到点前不再高频轮询，只挂一个一次性刷新。
+function scheduleAutoRefresh() {
+  const auto = state && state.auto;
+  const active = Boolean(auto && (auto.running || (auto.pending || []).length));
+  if (active && !autoRefreshTimer) {
+    autoRefreshTimer = setInterval(() => { loadState().catch(() => {}); }, 2000);
+  }
+  if (!active && autoRefreshTimer) {
+    clearInterval(autoRefreshTimer);
+    autoRefreshTimer = null;
+  }
+  if (autoRetryTimer) { clearTimeout(autoRetryTimer); autoRetryTimer = null; }
+  if (!active && auto && auto.nextRetryAt) {
+    const delay = Math.max(1000, Math.min(10 * 60 * 1000, Number(auto.nextRetryAt) - Date.now() + 1000));
+    autoRetryTimer = setTimeout(() => { autoRetryTimer = null; loadState().catch(() => {}); }, delay);
+  }
+}
+function sourceStateMap(sources) {
+  const map = new Map();
+  for (const source of sources || []) {
+    map.set(source.name, `${Number(source.size) || 0}:${Number(source.mtime) || 0}`);
+  }
+  return map;
+}
+function testSourcesChanged(previous, next) {
+  if (!previous) return false;
+  for (const name of previous.keys()) if (!next.has(name)) return true;
+  for (const [name, stamp] of next) if (previous.has(name) && previous.get(name) !== stamp) return true;
+  return false;
+}
 async function loadState() {
   const seq = ++stateLoadSeq;
   const sourceList = $('sourceList');
@@ -262,13 +367,28 @@ async function loadState() {
     const next = await api('/api/state');
     if (seq !== stateLoadSeq) return;
     state = next;
+    const adminPort = $('adminPort');
+    if (adminPort) adminPort.textContent = String(state.adminPort || '—');
+    const proxyPort = $('proxyPort');
+    if (proxyPort) proxyPort.textContent = String(state.proxyPort || '—');
+    const nextSourceState = sourceStateMap(state.sources);
+    const previousSourceState = lastSourceState;
+    lastSourceState = nextSourceState;
     renderSources();
     renderControls();
     renderSwitch();
-    renderRoutingPolicy();
     renderDisabled();
+    notifyAutoResults();
     await loadTestResults();
     if (state.sources.length) renderSources();
+    // 删除、重命名或更新已有音源后，测试页的来源下拉框和结果表也必须跟着变，
+    // 不能继续显示已经不存在的文件名。正在跑的测试会先停止，避免旧任务回写。
+    if (testSourcesChanged(previousSourceState, nextSourceState)) {
+      clearResults();
+      testResultsLoaded = false;
+      await loadTestResults();
+      renderSources();
+    }
     if (drawerSourceName) {
       if (state.sources.some(source => source.name === drawerSourceName)) openSourceDetail(drawerSourceName);
       else closeSourceDrawer();
@@ -277,6 +397,7 @@ async function loadState() {
   finally {
     if (seq === stateLoadSeq && sourceList) sourceList.setAttribute('aria-busy', 'false');
   }
+  scheduleAutoRefresh();
 }
 
 function sourceUpdateBadge(s) {
@@ -340,21 +461,40 @@ function sourceMetaWarnings(s) {
 }
 
 function renderSourceSummary() {
-  const cooling = new Set(Object.values(state.cells || {}).filter(item => item.cooling).map(item => item.source));
+  const bannedPairs = ((state.qualityBans || {}).pairs || []).filter(item => item.banned);
+  const bannedSources = new Set(bannedPairs.map(item => item.source));
   const tested = state.sources.filter(item => item.health && item.health.total > 0).length;
   const available = state.sources.filter(item => !item.runtime || item.runtime.available !== false).length;
   $('statAvailable').textContent = `${available}/${state.sources.length}`;
   $('statTested').textContent = String(tested);
-  $('statCooling').textContent = String(cooling.size);
+  $('statCooling').textContent = String(bannedPairs.length);
   $('statDisabled').textContent = String((state.disabled || []).length);
   $('statAvailable').parentElement.classList.toggle('is-attention', available < state.sources.length);
   $('statTested').parentElement.classList.toggle('is-attention', tested < state.sources.length);
-  $('statCooling').parentElement.classList.toggle('is-danger', cooling.size > 0);
+  $('statCooling').parentElement.classList.toggle('is-danger', bannedPairs.length > 0);
+  $('statCooling').title = bannedSources.size
+    ? `${bannedPairs.length} 个“音源×平台×音质”组合已封禁，影响 ${bannedSources.size} 个音源`
+    : '';
 }
 
 function sourceCapabilitySummary(s) {
   const cap = s.capabilities;
-  if (!cap) return '<strong>尚未读取能力</strong><small>导入后先解析脚本声明</small>';
+  if (!cap) {
+    const job = autoJobOf(s.name);
+    if (job && (job.phase === 'queued' || job.phase === 'inspecting')) {
+      return '<strong>解析中…</strong><small>导入后自动读取平台与音质</small>';
+    }
+    if (job && job.phase === 'testing') {
+      return '<strong>解析完成 · 体检中…</strong><small>正在自动验证直链</small>';
+    }
+    if (job && job.phase === 'warning') {
+      return '<strong>体检未通过</strong><small>等待第二轮复测</small>';
+    }
+    if (job && job.phase === 'error') {
+      return `<strong>自动解析失败</strong><small title="${esc(job.error || '')}">点击详情手动重试</small>`;
+    }
+    return '<strong>尚未读取能力</strong><small>导入后先解析脚本声明</small>';
+  }
   const platforms = Object.keys(cap.platforms || {}).filter(code => code !== 'local');
   if (!platforms.length) return '<strong>未声明可用平台</strong><small>可在详情中查看脚本提示</small>';
   const qualities = new Set();
@@ -366,11 +506,10 @@ function sourceCapabilitySummary(s) {
 }
 
 function sourceHealthSummary(s) {
+  const job = autoJobOf(s.name);
+  if (job && job.phase === 'testing') return '<strong>体检中…</strong><small>自动验证代表档位</small>';
+  if (job && job.phase === 'warning') return '<strong>体检全失败（1/2）</strong><small>稍后自动复测</small>';
   const h = s.health;
-  const runtime = s.runtime;
-  if (runtime && runtime.available === false) {
-    return `<strong class="runtime-error">熔断冷却</strong><small>${fmtDuration(runtime.remainingMs)}后恢复探测</small>`;
-  }
   if (h && h.total > 0) {
     const usable = Number(h.passed || 0) + Number(h.degraded || 0);
     return `<strong>${usable}/${h.total} 可用</strong><small>${h.degraded ? `含降级 ${h.degraded} · ` : ''}${fmtTime(h.at)}</small>`;
@@ -396,13 +535,14 @@ function filteredSources() {
 function sourceBadges(s) {
   const h = s.health;
   const badges = [];
-  if (state.active === s.name) badges.push('<span class="badge on">当前默认</span>');
   if (h && h.total > 0) {
     const cls = h.passed === h.total ? 'on' : ((h.passed || h.degraded) ? 'warn' : 'bad');
     badges.push(`<span class="badge ${cls}">通过 ${h.passed}/${h.total}${h.degraded ? ` · 降级 ${h.degraded}` : ''}</span>`);
   }
   const update = sourceUpdateBadge(s);
   if (update) badges.push(update);
+  const warnings = sourceMetaWarnings(s);
+  if (warnings) badges.push(warnings);
   return badges.join(' ');
 }
 
@@ -463,10 +603,6 @@ async function runSourceAction(action, name) {
     if (action === 'details') { openSourceDetail(name); return; }
     if (action === 'inspect') { await inspectSource(name); return; }
     if (action === 'inspect-test') { await startSourceTest(name, true); return; }
-    if (action === 'activate') {
-      await api('/api/sources/activate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }) });
-      toast('已设为当前默认音源：' + name);
-    }
     else if (action === 'show-alert') {
       const alert = source.capabilities?.updateAlerts?.[0];
       if (!alert) { toast('没有找到脚本更新提示', true); return; }
@@ -553,26 +689,35 @@ function openSourceDetail(name) {
     ['文件大小', fmtSize(source.size)],
     ['导入时间', fmtTime(source.mtime)],
   ];
+  const bannedPairs = ((state.qualityBans || {}).pairs || []).filter(item => item.source === source.name && item.banned);
   const status = [
-    ['路由状态', state.active === source.name ? '当前默认音源' : '参与智能路由'],
+    ['路由状态', bannedPairs.length ? `封禁 ${bannedPairs.length} 个平台×音质组合` : '全部平台与音质参与路由'],
     ['手动测试', health && health.total ? `通过 ${health.passed}/${health.total}${health.degraded ? ` · 降级 ${health.degraded}` : ''}` : '尚未测试'],
     ['运行评分', runtime && Number.isFinite(runtime.score) ? esc(runtime.score) : '—'],
-    ['熔断状态', !runtime ? '—' : (runtime.available ? (runtime.circuit === 'half-open' ? '半开探测' : '正常') : `冷却 ${fmtDuration(runtime.remainingMs)}`)],
+    ['封禁组合', bannedPairs.length ? bannedPairs.map(item => `${platformNameOf(item.platform)} / ${qualityLabel(item.quality)}（连续 ${item.consecutiveFailures} 次）`).join('、') : '无'],
   ];
   const description = source.description ? `<p>${esc(source.description)}</p>` : '<p>脚本未提供描述。</p>';
+  const autoJob = autoJobOf(name);
   const next = source.capabilities
-    ? '<p>能力已解析。建议先测试常用平台与音质，系统会根据真实结果调整路由优先级。</p>'
-    : '<p>下一步：读取脚本声明的平台与音质，然后执行一次测试。导入本身不会自动执行脚本。</p>';
+    ? (autoJob && autoJob.phase === 'testing'
+      ? '<p>能力已解析，正在自动体检；体检结果会直接写入健康度。</p>'
+      : '<p>能力已解析。系统会按真实结果调整路由优先级，也可以手动做一次全量测试。</p>')
+    : (autoJob && ['queued', 'inspecting', 'testing'].includes(autoJob.phase)
+      ? `<p>正在自动处理：${esc(autoJobPhaseText(autoJob))}，完成后无需再点“读取能力”。</p>`
+      : (autoJob && autoJob.phase === 'error'
+        ? `<p>自动解析失败：${esc(autoJob.error || '未知错误')}。可手动重试，或确认脚本是否需要更新。</p>`
+        : '<p>导入后会自动解析能力并体检；如果队列还没开始，也可以手动触发一次。</p>'));
   $('sourceDrawerBody').innerHTML = `
     <section class="drawer-section"><h4>音源信息</h4>${description}<div class="drawer-grid" style="margin-top:12px">${facts.map(([key, value]) => `<span class="k">${key}</span><span class="v">${value}</span>`).join('')}</div></section>
     <section class="drawer-section"><h4>当前状态</h4><div class="drawer-grid">${status.map(([key, value]) => `<span class="k">${key}</span><span class="v">${value}</span>`).join('')}</div></section>
     <section class="drawer-section"><h4>平台与音质</h4>${sourceCapabilitiesHtml(source)}</section>
     <section class="drawer-section"><h4>建议操作</h4>${next}</section>`;
   const actions = [];
-  if (!source.capabilities) actions.push(`<button class="btn primary small" data-detail-act="inspect-test">读取能力并测试</button>`);
-  else actions.push(`<button class="btn primary small" data-detail-act="test">测试音源</button>`);
-  if (state.active !== source.name) actions.push(`<button class="btn ghost small" data-detail-act="activate">设为当前</button>`);
-  actions.push(`<button class="btn ghost small" data-detail-act="check-update">检查更新</button>`);
+  const autoBusy = autoJob && ['queued', 'inspecting', 'testing'].includes(autoJob.phase);
+  if (!source.capabilities && autoBusy) actions.push('<button class="btn primary small" disabled>自动解析中…</button>');
+  else if (!source.capabilities) actions.push('<button class="btn primary small" data-detail-act="inspect-test">解析能力并测试</button>');
+  else actions.push('<button class="btn primary small" data-detail-act="test">测试音源</button>');
+  actions.push('<button class="btn ghost small" data-detail-act="check-update">检查更新</button>');
   actions.push(`<button class="btn ghost small" data-detail-act="rename">重命名</button>`);
   actions.push(`<button class="btn ghost small" data-detail-act="disable">停用</button>`);
   actions.push(`<button class="btn danger small" data-detail-act="delete">删除</button>`);
@@ -603,6 +748,7 @@ function openOnlineModal() {
 }
 
 function closeOnlineModal() {
+  ghStopHarvestWatch();
   $('onlineModalMask').hidden = true;
 }
 
@@ -615,10 +761,10 @@ function renderImportResults(results) {
   box.innerHTML = `<div class="status-line">导入完成：成功 ${successful.length} / ${results.length}</div>` + results.map(item => `
     <div class="import-result">
       <span class="${item.ok ? 'ok' : 'bad'}">${item.ok ? '✓' : '×'}</span>
-      <div><div class="name">${esc(item.name || item.url || item.file || '未知音源')}</div><div class="reason">${esc(item.ok ? (item.autoActivated ? '已自动设为当前默认音源' : '已导入并参与智能路由') : (item.error || '导入失败'))}</div></div>
-    </div>`).join('') + (successful.length ? `<div class="import-next"><button class="btn primary small" id="importNextBtn">读取能力并测试</button><button class="btn ghost small" id="importDoneBtn">完成</button></div>` : '');
+      <div><div class="name">${esc(item.name || item.url || item.file || '未知音源')}</div><div class="reason">${esc(item.ok ? '已导入，正在自动解析能力并体检' : (item.error || '导入失败'))}</div></div>
+    </div>`).join('') + (successful.length ? `<div class="import-next"><button class="btn primary small" id="importNextBtn">去测试</button><button class="btn ghost small" id="importDoneBtn">完成</button></div>` : '');
   if (successful.length) {
-    $('importNextBtn').onclick = () => startSourceTest(successful[0].name, true);
+    $('importNextBtn').onclick = () => startSourceTest(successful[0].name, false);
     $('importDoneBtn').onclick = closeImportModal;
   }
 }
@@ -660,11 +806,16 @@ function qualityBadges(platforms) {
 
 function renderGithubRepos(data) {
   const wrap = $('ghResults');
-  if (!data.items.length) {
-    wrap.innerHTML = '<div class="empty">没有检索到仓库，稍后再试。</div>';
+  if (!wrap) return;
+  const items = (data && Array.isArray(data.items)) ? data.items : [];
+  ghLastDiscoverItems = items;
+  const analyzeBtn = $('ghAnalyzeResultsBtn');
+  if (analyzeBtn) analyzeBtn.disabled = !items.length;
+  if (!items.length) {
+    wrap.innerHTML = '<div class="empty">没有检索到仓库。可以稍后再试，或在上方手动输入 owner/repo。</div>';
     return;
   }
-  wrap.innerHTML = `<div class="gh-list">${data.items.map(item => `
+  wrap.innerHTML = `<div class="gh-list">${items.map(item => `
     <div class="gh-item" data-repo="${esc(item.fullName)}">
       <h3>${esc(item.fullName)}</h3>
       <p class="gh-desc">${esc(item.description || '无描述')}</p>
@@ -674,33 +825,515 @@ function renderGithubRepos(data) {
         <span>评分 ${item.score}</span>
         <span>更新 ${item.updatedAt ? fmtTime(new Date(item.updatedAt).getTime()) : '-'}</span>
         <a href="${esc(safeHttpUrl(item.htmlUrl))}" target="_blank" rel="noopener">GitHub ↗</a>
-        <button class="btn ghost small" data-repo-pull="${esc(item.fullName)}">拉取该仓库</button>
+        <button class="btn ghost small" data-repo-analyze="${esc(item.fullName)}">只分析这个</button>
       </div>
     </div>`).join('')}</div>`;
-  wrap.querySelectorAll('button[data-repo-pull]').forEach(btn => {
-    btn.onclick = () => ghPullRepo(btn.getAttribute('data-repo-pull'), btn);
+  wrap.querySelectorAll('button[data-repo-analyze]').forEach(btn => {
+    btn.onclick = () => ghAnalyzeRepo(btn.getAttribute('data-repo-analyze'), btn);
   });
+  ghUpdateAnalysisControls(ghLastAnalysisJob);
 }
 
 async function ghDiscover() {
   const btn = $('ghDiscoverBtn');
   if (btn && btn.disabled) return;
   if (btn) btn.disabled = true;
+  const analyzeBtn = $('ghAnalyzeResultsBtn');
+  if (analyzeBtn) analyzeBtn.disabled = true;
+  ghLastDiscoverItems = [];
   ghStatus('正在用一组候选关键词检索 GitHub…', false, 'ghDiscoverStatus');
   $('ghResults').innerHTML = '';
+  const searchStartedAt = Date.now();
   try {
     const data = await api('/api/github/discover', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ limit: 20, autoImport: false }),
+      body: JSON.stringify({ limit: 20, autoImport: true }),
     });
     renderGithubRepos(data);
+    ghShowRate(data.rate, data.mirrors);
     const errs = (data.errors || []).length;
-    ghStatus(`检索完成：命中 ${data.total} 个仓库，展示前 ${data.items.length} 个${errs ? `（${errs} 组关键词受限）` : ''}。检索不会自动导入；请从下方选择仓库点「拉取该仓库」。${data.stale ? '（' + (data.note || '当前为上次缓存结果') + '）' : ''}`, false, 'ghDiscoverStatus');
+    const cacheText = data.cached ? '；命中 15 分钟检索缓存，未消耗接口额度' : '';
+    const stale = data.stale ? '当前展示的是上次缓存结果：' + (data.note || '接口暂时不可用') : '';
+    ghStatus(`检索完成：命中 ${data.total || 0} 个仓库，展示 ${(data.items || []).length} 个${errs ? `（${errs} 组关键词受限）` : ''}${cacheText}。正在自动分析并导入可用脚本…${stale}`, false, 'ghDiscoverStatus');
+    ghWatchHarvest(searchStartedAt);
   } catch (e) {
     ghStatus(e.message, true, 'ghDiscoverStatus');
   } finally {
     if (btn) btn.disabled = false;
+  }
+}
+
+let ghHarvestTimer = null;
+
+function ghStopHarvestWatch() {
+  if (ghHarvestTimer) clearInterval(ghHarvestTimer);
+  ghHarvestTimer = null;
+}
+
+// 检索后轮询 harvest：服务端会串行分析仓库、自动导入可用脚本，前端只读进度。
+// searchStartedAt 用来区分“本次检索触发的 harvest”和上一次残留的完成状态。
+function ghWatchHarvest(searchStartedAt) {
+  ghStopHarvestWatch();
+  const tick = async () => {
+    try {
+      const data = await api('/api/github/status');
+      const h = data.harvest || {};
+      if (h.running) {
+        const imported = (h.imported || []).length;
+        ghStatus(`自动处理中 ${h.repoIndex || 0}/${h.totalRepos || 0}${h.currentRepo ? `：${h.currentRepo}` : ''}｜已导入 ${imported} 个｜跳过 ${h.skipped || 0}`, false, 'ghDiscoverStatus');
+        return;
+      }
+      if ((h.finishedAt || 0) >= searchStartedAt) {
+        ghStopHarvestWatch();
+        const names = (h.imported || []).map(item => item.name).filter(Boolean);
+        const failed = (h.failed || []).length;
+        ghStatus(`自动处理完成：分析 ${h.totalRepos || 0} 个仓库，导入 ${names.length} 个${names.length ? `（${names.slice(0, 5).join('、')}${names.length > 5 ? ' 等' : ''}）` : ''}，跳过 ${h.skipped || 0} 个，失败 ${failed} 个。`, false, 'ghDiscoverStatus');
+        loadState().catch(() => {});
+        return;
+      }
+      // 15 秒还没开始，通常是自动导入被配置关掉了，退回手动流程。
+      if (Date.now() - searchStartedAt > 15000) {
+        ghStopHarvestWatch();
+        ghStatus('检索完成。自动导入未启动（可能被 LX_GITHUB_AUTO_IMPORT 关闭），可以手动分析或导入。', false, 'ghDiscoverStatus');
+      }
+    } catch (e) { /* 网络抖动时下一轮再试 */ }
+  };
+  setTimeout(tick, 1200);
+  ghHarvestTimer = setInterval(tick, 2000);
+}
+
+function ghRateSummary(rate, mirrors) {
+  if (!rate) return '';
+  const limit = Number(rate.limit) || 60;
+  const used = Number(rate.used) || 0;
+  const windowSec = Math.max(1, Math.round((Number(rate.windowMs) || 60000) / 1000));
+  const parts = [`本地请求预算已用 ${used}/${limit} 次（${windowSec} 秒窗口）`];
+  if (Number(rate.retryAfterMs) > 0) parts.push(`接口冷却约 ${Math.ceil(Number(rate.retryAfterMs) / 1000)} 秒`);
+  const baseList = Array.isArray(rate.bases) ? rate.bases : [];
+  const baseCount = baseList.length;
+  if (baseCount > 1) {
+    const available = Number(rate.available);
+    parts.push(`API 线路 ${Number.isFinite(available) ? available : baseCount}/${baseCount} 可用`);
+    if (Number(rate.cooling) > 0) parts.push(`${Number(rate.cooling)} 条冷却中`);
+  }
+  if (Number(mirrors) > 0) parts.push(`下载镜像 ${mirrors} 个`);
+  return parts.join('｜');
+}
+
+function ghShowRate(rate, mirrors) {
+  const el = $('ghRateStatus');
+  if (!el) return;
+  el.textContent = ghRateSummary(rate, mirrors) || 'GitHub API 状态未知';
+  el.classList.toggle('err', Number(rate && rate.retryAfterMs) > 0);
+}
+
+// 分析结果 → 脚本清单。只有用户勾选的脚本才会进入导入请求。
+let ghAnalysisData = null;
+let ghAnalysisBusy = false;
+let ghSelectedPaths = new Set();
+let ghShowInvalid = false;
+let ghLastDiscoverItems = [];
+let ghAnalysisBatchWatching = false;
+let ghLastAnalysisJob = null;
+let ghRegistryItems = [];
+
+function ghCanImport(item) {
+  return Boolean(item && item.valid && item.probe && item.probe.ok);
+}
+
+function ghTrackedName(item) {
+  return String((item && item.trackedName) || '').trim();
+}
+
+function ghSetAnalysisStatus(text, isErr) {
+  ghStatus(text, isErr, 'ghAnalysisStatus');
+}
+
+function ghRefreshSelectionState() {
+  const boxes = Array.from(document.querySelectorAll('#ghAnalysis [data-gh-select]'));
+  const enabled = boxes.filter(box => !box.disabled);
+  const selected = enabled.filter(box => box.checked).map(box => box.getAttribute('data-gh-select'));
+  ghSelectedPaths = new Set(selected);
+  const importBtn = $('ghImportSelectedBtn');
+  if (importBtn) {
+    importBtn.disabled = !selected.length;
+    importBtn.textContent = selected.length ? `导入选中（${selected.length}）` : '导入选中';
+  }
+  const allBtn = $('ghSelectAllBtn');
+  if (allBtn) {
+    allBtn.disabled = !enabled.length;
+    allBtn.textContent = enabled.length && enabled.every(box => box.checked) ? '取消全选' : '全选可用';
+  }
+  const clearBtn = $('ghAnalysisClearBtn');
+  if (clearBtn) clearBtn.disabled = !ghAnalysisData;
+}
+
+function renderGhAnalysis(data) {
+  ghAnalysisData = data;
+  ghSelectedPaths = new Set();
+  const wrap = $('ghAnalysis');
+  if (!wrap) return;
+  const items = (data && Array.isArray(data.items)) ? data.items : [];
+  const usable = items.filter(ghCanImport);
+  const importable = usable.filter(item => !ghTrackedName(item));
+  const tracked = usable.length - importable.length;
+  const bad = items.length - usable.length;
+  const total = Math.max(Number(data && data.candidateTotal) || 0, items.length);
+  const analyzedText = total > items.length ? `共 ${total} 个候选脚本｜已分析前 ${items.length} 个` : `共 ${items.length} 个脚本`;
+  // 默认只展示真正可用的脚本；没有可用脚本时先给 3 个错误示例，
+  // 其余不可用项折叠起来，避免一打开就是几十行红字。
+  const visibleItems = ghShowInvalid
+    ? items
+    : (usable.length ? usable : items.filter(item => !ghCanImport(item)).slice(0, 3));
+  const hiddenCount = Math.max(0, items.length - visibleItems.length);
+  const rows = visibleItems.map(item => {
+    const trackedName = ghTrackedName(item);
+    const ok = ghCanImport(item);
+    const name = (item.meta && item.meta.name) || item.path || '未命名脚本';
+    const version = (item.meta && item.meta.version) ? item.meta.version : '';
+    const score = Number(item.score) || 0;
+    const caps = ok ? qualityBadges(item.probe.platforms) : '<span class="badge mute">—</span>';
+    let state = '<span class="badge on">可用</span>';
+    let detail = '';
+    if (trackedName) {
+      state = '<span class="badge mute">已导入</span>';
+      detail = `<span class="gh-inline-mute">${esc(trackedName)}</span>`;
+    }
+    else if (!item.valid) {
+      state = '<span class="badge bad">不可用</span>';
+      detail = item.error ? `<span class="gh-inline-err">${esc(item.error)}</span>` : '';
+    }
+    else if (!ok) {
+      state = '<span class="badge warn">加载失败</span>';
+      detail = item.error ? `<span class="gh-inline-err">${esc(item.error)}</span>` : '';
+    }
+    const disabled = !ok || Boolean(trackedName);
+    const action = trackedName
+      ? '<span class="badge mute">已跟踪</span>'
+      : `<button class="btn ghost small" data-gh-import-one="${esc(item.path)}" ${disabled ? 'disabled' : ''}>导入</button>`;
+    return `<tr>
+      <td class="gh-check"><input type="checkbox" data-gh-select="${esc(item.path)}" aria-label="选择 ${esc(name)}" ${disabled ? 'disabled' : ''} /></td>
+      <td class="gh-script"><strong>${esc(name)}</strong><span class="src-file">${esc(version || '未声明版本')}</span></td>
+      <td class="gh-path" title="${esc(item.path)}">${esc(item.path)}</td>
+      <td class="gh-caps">${caps}</td>
+      <td class="num">${score}</td>
+      <td class="gh-state">${state}${detail}</td>
+      <td class="nowrap">${action}</td>
+    </tr>`;
+  }).join('');
+  if (!items.length) {
+    wrap.innerHTML = '<div class="empty">仓库里没有可识别的 .js 音源脚本。</div>';
+  } else {
+    const foot = hiddenCount
+      ? `<div class="gh-analysis-foot"><span>默认只显示可用脚本；已折叠 ${hiddenCount} 个不可用脚本。</span><button class="btn ghost small" id="ghToggleInvalid">显示不可用（${bad}）</button></div>`
+      : (bad && ghShowInvalid
+        ? '<div class="gh-analysis-foot"><span>已显示全部不可用脚本。</span><button class="btn ghost small" id="ghToggleInvalid">收起不可用</button></div>'
+        : '');
+    wrap.innerHTML = `<div class="gh-analysis-head">
+      <strong>${esc(data.repo || '')}</strong>
+      <span>分支 ${esc(data.branch || '—')}｜${analyzedText}｜可用 ${usable.length} 个${tracked ? `（已导入 ${tracked} 个）` : ''}${bad ? `｜不可用 ${bad} 个` : ''}</span>
+    </div>
+    <div class="table-wrap"><table class="res gh-analysis">
+      <thead><tr><th class="gh-check"></th><th>脚本</th><th>仓库路径</th><th>平台 / 音质</th><th class="num">评分</th><th>状态</th><th></th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div>${foot}`;
+    const toggle = $('ghToggleInvalid');
+    if (toggle) {
+      toggle.onclick = () => {
+        ghShowInvalid = !ghShowInvalid;
+        renderGhAnalysis(ghAnalysisData);
+      };
+    }
+    wrap.querySelectorAll('[data-gh-select]').forEach(box => { box.onchange = ghRefreshSelectionState; });
+    wrap.querySelectorAll('button[data-gh-import-one]').forEach(btn => {
+      btn.onclick = () => ghImportPaths([btn.getAttribute('data-gh-import-one')], btn);
+    });
+  }
+  ghRefreshSelectionState();
+}
+
+async function ghAnalyzeRepo(repo, trigger) {
+  const raw = String(repo || '').trim();
+  if (!raw) {
+    ghSetAnalysisStatus('请先选择仓库，或手动输入 owner/repo。', true);
+    return;
+  }
+  if (ghAnalysisBusy) return;
+  ghAnalysisBusy = true;
+  const label = trigger ? trigger.textContent : '';
+  if (trigger) {
+    trigger.disabled = true;
+    trigger.textContent = '分析中…';
+  }
+  ghSetAnalysisStatus(`正在读取 ${raw} 的仓库文件并逐个探测脚本能力…`, false);
+  const startedAt = Date.now();
+  const progressTimer = setInterval(() => {
+    if (!ghAnalysisBusy) return;
+    const seconds = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+    ghSetAnalysisStatus(`正在读取 ${raw} 的仓库文件并探测脚本能力… 已等待 ${seconds} 秒；仓库较大或 GitHub 直连慢时会久一点。`, false);
+  }, 3000);
+  try {
+    const data = await api('/api/github/analyze', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ repo: raw }),
+    });
+    if (!data || !Array.isArray(data.items)) throw new Error('分析接口没有返回脚本清单');
+    ghShowInvalid = false;
+    renderGhAnalysis(data);
+    const stale = data.stale ? `（${data.warn || '接口暂时不可用'}，这是上次保存的分析结果）` : '';
+    const usable = data.items.filter(ghCanImport).length;
+    const total = Math.max(Number(data.candidateTotal) || 0, data.items.length);
+    const coverage = total > data.items.length ? `共 ${total} 个候选脚本，已分析前 ${data.items.length} 个，可用 ${usable} 个` : `共 ${data.items.length} 个脚本，可用 ${usable} 个`;
+    const next = usable ? '请勾选可用脚本后导入。' : '没有可用脚本；这条仓库记录可以直接移除。';
+    ghSetAnalysisStatus(`分析完成：${data.repo || raw} ${coverage}。${next}${stale}`, Boolean(data.stale));
+    if (data.stale) toast(data.warn || '当前展示缓存分析结果', true);
+    await loadRepoRegistry();
+  } catch (e) {
+    ghSetAnalysisStatus(e.message, true);
+  } finally {
+    clearInterval(progressTimer);
+    ghAnalysisBusy = false;
+    if (trigger) {
+      trigger.disabled = false;
+      trigger.textContent = label || '分析脚本';
+    }
+  }
+}
+
+async function ghImportPaths(paths, trigger) {
+  if (!ghAnalysisData || !ghAnalysisData.repo) {
+    ghSetAnalysisStatus('请先分析一个仓库。', true);
+    return;
+  }
+  const unique = Array.from(new Set((paths || []).filter(Boolean)));
+  if (!unique.length) return;
+  if (trigger && trigger.disabled) return;
+  const label = trigger ? trigger.textContent : '';
+  if (trigger) {
+    trigger.disabled = true;
+    trigger.textContent = '导入中…';
+  }
+  const selectedItems = unique.map(filePath => {
+    const item = (ghAnalysisData.items || []).find(entry => entry.path === filePath) || { path: filePath };
+    const meta = item.meta || {};
+    return { path: filePath, label: meta.name || undefined };
+  });
+  ghSetAnalysisStatus(`正在导入 ${unique.length} 个脚本…`, false);
+  try {
+    const data = await api('/api/github/import', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        repo: ghAnalysisData.repo,
+        branch: ghAnalysisData.branch || undefined,
+        items: selectedItems,
+        dedupeHash: true,
+      }),
+    });
+    const imported = data.imported || [];
+    const failed = data.failed || [];
+    for (const saved of imported) {
+      const item = (ghAnalysisData.items || []).find(entry => entry.path === saved.path);
+      if (item) {
+        item.tracked = true;
+        item.trackedName = saved.name;
+      }
+    }
+    renderGhAnalysis(ghAnalysisData);
+    const names = imported.map(item => item.name + (item.version ? ` ${item.version}` : '')).join('、');
+    let text = imported.length ? `导入完成：成功 ${imported.length} 个${names ? `（${names}）` : ''}` : '没有导入任何脚本';
+    if (failed.length) text += `；${failed.length} 个失败：${failed.slice(0, 2).map(item => (item.path || '') + ' ' + (item.error || '')).join('；')}`;
+    ghSetAnalysisStatus(text, !imported.length);
+    if (imported.length) {
+      toast(`已导入 ${imported.length} 个音源`);
+      await loadState().catch(() => {});
+      await loadRepoRegistry().catch(() => {});
+      await ghRefreshSync().catch(() => {});
+    } else if (failed.length) {
+      toast(failed[0].error || '导入失败', true);
+    }
+  } catch (e) {
+    ghSetAnalysisStatus(e.message, true);
+    toast(e.message, true);
+  } finally {
+    if (trigger && trigger.id === 'ghImportSelectedBtn') {
+      ghRefreshSelectionState();
+    } else if (trigger) {
+      trigger.disabled = false;
+      trigger.textContent = label || '导入';
+    }
+  }
+}
+
+function ghImportSelected() {
+  return ghImportPaths(Array.from(ghSelectedPaths), $('ghImportSelectedBtn'));
+}
+
+function ghClearAnalysis() {
+  ghAnalysisData = null;
+  ghSelectedPaths = new Set();
+  ghShowInvalid = false;
+  const wrap = $('ghAnalysis');
+  if (wrap) wrap.innerHTML = '';
+  ghSetAnalysisStatus('已清空。可以点「分析全部结果」或「分析未分析」批量分析。', false);
+  ghRefreshSelectionState();
+}
+
+const ghHasAnalysis = item => Boolean(item && item.analysis && Array.isArray(item.analysis.items));
+const ghAnalysisFailed = item => Boolean(item && item.analysisError && !ghHasAnalysis(item));
+const ghPendingAnalysisItems = () => ghRegistryItems.filter(item => !ghHasAnalysis(item) && !ghAnalysisFailed(item));
+const ghCleanableAnalysisItems = () => ghRegistryItems.filter(item => !ghHasAnalysis(item));
+const ghMissingAnalysisCount = () => ghPendingAnalysisItems().length;
+const ghCleanableAnalysisCount = () => ghCleanableAnalysisItems().length;
+
+function ghUpdateAnalysisControls(job) {
+  const running = Boolean(job && job.running);
+  const missing = ghMissingAnalysisCount();
+  const cleanable = ghCleanableAnalysisCount();
+  const analyzeBtn = $('ghAnalyzeMissingBtn');
+  if (analyzeBtn) {
+    analyzeBtn.disabled = running || !missing;
+    analyzeBtn.textContent = running
+      ? `分析中 ${Number(job.repoIndex) || 0}/${Number(job.totalRepos) || 0}`
+      : (missing ? `分析未分析（${missing}）` : '没有待分析记录');
+  }
+  const cleanBtn = $('ghCleanUnanalyzedBtn');
+  if (cleanBtn) {
+    cleanBtn.disabled = running || !cleanable;
+    cleanBtn.textContent = cleanable ? `清理未分析（${cleanable}）` : '清理未分析';
+  }
+  const stopBtn = $('ghStopAnalysisBtn');
+  if (stopBtn) stopBtn.hidden = !running;
+  const resultsBtn = $('ghAnalyzeResultsBtn');
+  if (resultsBtn) resultsBtn.disabled = running || !ghLastDiscoverItems.length;
+}
+
+function ghRenderAnalysisBatch(job) {
+  if (job) ghLastAnalysisJob = job;
+  const el = $('ghAnalysisBatchStatus');
+  if (el) {
+    if (!job) el.textContent = '';
+    else if (job.running) {
+      const done = (job.analyzed || []).length;
+      const failed = (job.failed || []).length;
+      const current = job.currentRepo || '准备中';
+      el.textContent = `批量分析中 ${Number(job.repoIndex) || 0}/${Number(job.totalRepos) || 0}：${current}｜完成 ${done} 个${failed ? `，失败 ${failed} 个` : ''}`;
+      el.classList.remove('err');
+    }
+    else if (job.finishedAt && job.totalRepos) {
+      const done = (job.analyzed || []).length;
+      const failed = (job.failed || []).length;
+      const status = job.cancelled ? '已停止' : '完成';
+      el.textContent = `批量分析${status}：完成 ${done}/${job.totalRepos} 个${failed ? `，失败 ${failed} 个` : ''}。`;
+      el.classList.toggle('err', failed > 0);
+    }
+    else if (job.message) {
+      el.textContent = job.message;
+      el.classList.remove('err');
+    }
+  }
+  ghUpdateAnalysisControls(job);
+}
+
+async function ghStartBatchAnalysis(options) {
+  const payload = options || {};
+  try {
+    const data = await api('/api/github/repos/analyze-all', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload.onlyMissing ? { onlyMissing: true } : { repos: payload.repos || [] }),
+    });
+    const job = (data && data.analysis) || (data && data.status && data.status.analysis) || null;
+    ghRenderAnalysisBatch(job);
+    const text = data.message || (data.started === false ? '没有开始新的分析任务' : '已开始批量分析');
+    ghStatus(text, false, 'ghAnalysisBatchStatus');
+    if (data.started !== false) {
+      toast(text);
+      ensureAnalysisBatchWatch();
+    }
+  } catch (e) {
+    ghStatus(e.message, true, 'ghAnalysisBatchStatus');
+    toast(e.message, true);
+  }
+}
+
+async function ghStopBatchAnalysis() {
+  try {
+    const data = await api('/api/github/repos/analyze-all/stop', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    const job = (data && data.analysis) || (data && data.status && data.status.analysis) || null;
+    ghRenderAnalysisBatch(job);
+    ghStatus(data.message || '已请求停止', false, 'ghAnalysisBatchStatus');
+    if (job && job.running) ensureAnalysisBatchWatch();
+  } catch (e) {
+    ghStatus(e.message, true, 'ghAnalysisBatchStatus');
+  }
+}
+
+async function ghCleanUnanalyzed() {
+  const count = ghCleanableAnalysisCount();
+  if (!count) return;
+  if (typeof window !== 'undefined' && typeof window.confirm === 'function'
+    && !window.confirm(`将移除 ${count} 条未分析/分析失败仓库记录；不会删除已保存的音源文件。继续？`)) return;
+  const btn = $('ghCleanUnanalyzedBtn');
+  const label = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = '清理中…'; }
+  try {
+    const data = await api('/api/github/repos/remove-unanalyzed', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    const removed = Array.isArray(data.removed) ? data.removed.length : 0;
+    toast(`已清理 ${removed} 条未分析记录`);
+    await loadRepoRegistry();
+    ghStatus(`已清理 ${removed} 条未分析记录；已保存的音源不受影响。`, false, 'ghAnalysisBatchStatus');
+  } catch (e) {
+    toast(e.message, true);
+    ghStatus(e.message, true, 'ghAnalysisBatchStatus');
+  } finally {
+    if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = label || '清理未分析'; }
+  }
+}
+
+async function ensureAnalysisBatchWatch() {
+  if (ghAnalysisBatchWatching) return;
+  ghAnalysisBatchWatching = true;
+  watchAnalysisBatch()
+    .catch(() => {})
+    .finally(() => { ghAnalysisBatchWatching = false; });
+}
+
+async function watchAnalysisBatch() {
+  const deadline = Date.now() + 15 * 60 * 1000;
+  let last = ghLastAnalysisJob;
+  while (Date.now() < deadline) {
+    let data;
+    try { data = await api('/api/github/status'); } catch (e) { return; }
+    const job = data && data.analysis ? data.analysis : null;
+    if (job) {
+      last = job;
+      ghRenderAnalysisBatch(job);
+    }
+    if (!job || !job.running) {
+      if (job && job.finishedAt && job.totalRepos) {
+        await loadRepoRegistry();
+        ghRenderAnalysisBatch(job);
+        const done = (job.analyzed || []).length;
+        const failed = (job.failed || []).length;
+        toast(`批量分析${job.cancelled ? '已停止' : '完成'}：${done}/${job.totalRepos} 个${failed ? `，失败 ${failed} 个` : ''}`, failed > 0);
+      }
+      return;
+    }
+    await new Promise(resolve => setTimeout(resolve, 2200));
+  }
+  if (last && last.running) {
+    ghStatus('批量分析仍在后台运行，可以稍后刷新查看。', false, 'ghAnalysisBatchStatus');
   }
 }
 
@@ -709,9 +1342,9 @@ async function ghPullRepo(repo, btn) {
   const originText = btn ? btn.textContent : '';
   if (btn) {
     btn.disabled = true;
-    btn.textContent = '拉取中…';
+    btn.textContent = '检查中…';
   }
-  ghStatus(`正在分析 ${repo} 并拉取可用音源…`, false, 'ghPullStatus');
+  ghStatus(`正在检查 ${repo} 已跟踪音源的上游版本…`, false, 'ghPullStatus');
   try {
     const data = await api('/api/github/repos/pull', {
       method: 'POST',
@@ -722,23 +1355,22 @@ async function ghPullRepo(repo, btn) {
       ghStatus(data.message || '已有拉取任务正在运行，请稍候…', false, 'ghPullStatus');
       return;
     }
-    const imported = data.imported || [];
+    if (data.mode === 'analyze') {
+      // 未导入的仓库不再整仓导入；直接展示脚本清单让用户选择。
+      ghShowInvalid = false;
+      renderGhAnalysis(data);
+      ghSetAnalysisStatus(`该仓库尚未导入过，已返回 ${(data.items || []).length} 个脚本。请勾选后导入。`, false);
+      ghStatus('未导入的仓库只做分析，不自动保存。', false, 'ghPullStatus');
+      await loadRepoRegistry();
+      return;
+    }
     const updated = data.updated || [];
     const failed = data.failed || [];
-    const skipped = Array.isArray(data.skipped) ? data.skipped : [];
-    let text;
-    if (data.mode === 'import') {
-      text = imported.length
-        ? `已拉取 ${repo}：导入 ${imported.length} 个音源${imported.map(item => item.name + (item.version ? ` ${item.version}` : '')).join('、')}`
-        : `已分析 ${repo}，没有可导入的可用音源${skipped.length ? `（跳过 ${skipped.length} 个）` : ''}`;
-    } else {
-      text = updated.length
-        ? `${repo}：更新 ${updated.length} 个音源${updated.map(item => item.name + (item.version ? ` ${item.version}` : '')).join('、')}`
-        : `${repo}：已是最新（检查 ${data.checked || 0} 个）`;
-    }
-    if (failed.length) text += `；${failed.length} 个失败`;
-    ghStatus(text, false, 'ghPullStatus');
-    toast(imported.length || updated.length ? `已处理 ${imported.length || updated.length} 个音源` : '没有需要更新的音源');
+    const text = updated.length
+      ? `${repo}：更新 ${updated.length} 个音源${updated.map(item => item.name + (item.version ? ` ${item.version}` : '')).join('、')}`
+      : `${repo}：已是最新（检查 ${data.checked || 0} 个）`;
+    ghStatus(text + (failed.length ? `；${failed.length} 个失败` : ''), false, 'ghPullStatus');
+    toast(updated.length ? `已更新 ${updated.length} 个音源` : '没有需要更新的音源');
     await loadState().catch(() => {});
     await loadRepoRegistry();
     await ghRefreshSync();
@@ -817,8 +1449,11 @@ async function ghRefreshSync() {
       sel.value = '0';
     }
     const last = data.lastRunAt ? fmtTime(data.lastRunAt) : '尚未拉取';
-    $('ghSyncHint').textContent = `已保存音源文件 ${data.tracked || 0} 个｜定时拉取：${enabled ? '开启（' + ghIntervalLabel(intervalMs) + '）' : '已停止后续定时'}｜上次拉取：${last}`;
+    $('ghSyncHint').textContent = `已保存音源文件 ${data.tracked || 0} 个｜定时检查：${enabled ? '开启（' + ghIntervalLabel(intervalMs) + '）' : '已停止后续定时'}｜上次拉取：${last}`;
+    ghShowRate(data.rate, data.mirrors);
+    if (data.analysis) ghRenderAnalysisBatch(data.analysis);
     if (data.harvest && (data.harvest.running || data.harvest.queued)) ensureHarvestWatch();
+    if (data.analysis && data.analysis.running) ensureAnalysisBatchWatch();
   } catch (e) {}
 }
 
@@ -840,7 +1475,29 @@ async function ghSaveAuto(enabled, intervalMs, doneText) {
 }
 
 $('ghDiscoverBtn').onclick = ghDiscover;
+$('ghAnalyzeResultsBtn').onclick = () => {
+  if (!ghLastDiscoverItems.length) return;
+  ghStartBatchAnalysis({ repos: ghLastDiscoverItems.map(item => item.fullName) });
+};
+$('ghAnalyzeMissingBtn').onclick = () => ghStartBatchAnalysis({ onlyMissing: true });
+$('ghCleanUnanalyzedBtn').onclick = ghCleanUnanalyzed;
+$('ghStopAnalysisBtn').onclick = ghStopBatchAnalysis;
 $('ghPullBtn').onclick = ghPull;
+$('ghManualAnalyzeBtn').onclick = () => ghAnalyzeRepo($('ghManualRepo').value, $('ghManualAnalyzeBtn'));
+$('ghManualRepo').addEventListener('keydown', event => {
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    ghAnalyzeRepo($('ghManualRepo').value, $('ghManualAnalyzeBtn'));
+  }
+});
+$('ghSelectAllBtn').onclick = () => {
+  const boxes = Array.from(document.querySelectorAll('#ghAnalysis [data-gh-select]')).filter(box => !box.disabled);
+  const allChecked = boxes.length > 0 && boxes.every(box => box.checked);
+  boxes.forEach(box => { box.checked = !allChecked; });
+  ghRefreshSelectionState();
+};
+$('ghImportSelectedBtn').onclick = ghImportSelected;
+$('ghAnalysisClearBtn').onclick = ghClearAnalysis;
 $('ghAutoPull').onchange = () => {
   const enabled = $('ghAutoPull').checked;
   const current = Number($('ghPullInterval').value);
@@ -859,6 +1516,7 @@ $('ghPullInterval').onchange = () => {
   ghSaveAuto(true, interval, wasEnabled ? '拉取间隔已更新' : null);
 };
 ghRefreshSync();
+ghRefreshSelectionState();
 
 const fmtDay = ts => {
   if (!ts) return '—';
@@ -876,59 +1534,79 @@ async function loadRepoRegistry() {
 
 function renderRepoRegistry(data) {
   const list = (data && data.items) || [];
+  ghRegistryItems = list;
   const hint = $('ghRegistryHint');
   const wrap = $('ghRegistry');
   if (!hint || !wrap) return;
   const saved = list.filter(item => Number(item.originCount) > 0).length;
   const sources = list.reduce((sum, item) => sum + (Number(item.originCount) || 0), 0);
+  const missing = list.filter(item => !ghHasAnalysis(item) && !ghAnalysisFailed(item)).length;
+  const failedCount = list.filter(item => ghAnalysisFailed(item)).length;
   if (!list.length) {
-    hint.textContent = '已收录仓库：0 个。先在上方检索仓库，再点仓库行的「拉取该仓库」保存音源。';
+    hint.textContent = '已收录仓库：0 个。先在上方检索，或手动输入仓库地址后点「分析该仓库」。';
     wrap.innerHTML = '';
+    ghUpdateAnalysisControls(ghLastAnalysisJob);
     return;
   }
-  hint.textContent = `已收录仓库：${list.length} 个，其中 ${saved} 个已保存（共 ${sources} 个音源文件）。定时拉取只更新已保存音源。`;
+  hint.textContent = `已收录仓库：${list.length} 个，其中 ${saved} 个已导入过音源（共 ${sources} 个音源文件）${missing ? `｜未分析 ${missing} 个` : ''}${failedCount ? `｜分析失败 ${failedCount} 个` : ''}${!missing && !failedCount ? '｜全部已分析' : ''}。定时检查只更新已导入并登记来源的音源。`;
   const rows = list.map(item => {
     const analysis = item.analysis || null;
+    const failedAnalysis = ghAnalysisFailed(item);
     const scripts = analysis ? (analysis.items || []) : [];
     const usable = scripts.filter(s => s.valid && s.probe && s.probe.ok);
     const best = usable.slice().sort((a, b) => (b.score || 0) - (a.score || 0))[0];
-    const caps = best ? qualityBadges(best.probe.platforms) : '<span class="badge bad">未分析</span>';
-    const analyzed = analysis ? fmtDay(analysis.at) : '未分析';
+    const failMessage = failedAnalysis ? String((item.analysisError && item.analysisError.message) || '分析失败') : '';
+    const caps = best
+      ? qualityBadges(best.probe.platforms)
+      : `<span class="badge bad"${failMessage ? ` title="${esc(failMessage)}"` : ''}>${failedAnalysis ? '分析失败' : (analysis ? '无可用脚本' : '未分析')}</span>`;
+    const analyzed = analysis ? `上次分析 ${fmtDay(analysis.at)}` : (failedAnalysis ? '分析失败（无 .js）' : '未分析');
     const tracked = Number(item.originCount) || 0;
-    const lastPull = item.lastPullAt ? `｜上次拉取 ${fmtDay(item.lastPullAt)}` : '';
+    const lastPull = item.lastPullAt ? `｜上次检查 ${fmtDay(item.lastPullAt)}` : '';
     const state = tracked
-      ? `已保存 ${tracked} 个音源${lastPull}`
-      : '尚未拉取音源';
+      ? `已导入 ${tracked} 个音源${lastPull}`
+      : '尚未导入音源';
     return `<tr>
       <td><a href="${esc(safeHttpUrl(item.htmlUrl) || safeHttpUrl('https://github.com/' + item.fullName) || '#')}" target="_blank" rel="noopener">${esc(item.fullName)}</a>
-        <div class="src-file">★${item.stars || 0}｜${state}｜上次分析 ${analyzed}${analysis ? `｜${usable.length}/${scripts.length} 个可用` : ''}</div></td>
+        <div class="src-file">★${item.stars || 0}｜${state}｜${analyzed}${analysis ? `｜${usable.length}/${scripts.length} 个可用` : ''}${failMessage ? `｜${esc(failMessage.slice(0, 80))}` : ''}</div></td>
       <td>${caps}</td>
       <td style="white-space:nowrap">
-        <button class="btn ghost small" data-reg-pull="${esc(item.fullName)}">${tracked ? '拉取更新' : '拉取该仓库'}</button>
-        <button class="btn ghost small" data-reg-remove="${esc(item.fullName)}" title="只移除仓库记录，不删除已保存音源">移除记录</button>
+        <button class="btn ghost small" data-reg-analyze="${esc(item.fullName)}">${failedAnalysis ? '重试' : (analysis ? '重新分析' : '分析')}</button>
+        ${tracked ? `<button class="btn ghost small" data-reg-pull="${esc(item.fullName)}">检查更新</button>` : ''}
+        <button class="btn ghost small" data-reg-remove="${esc(item.fullName)}" title="只移除仓库记录，不删除已保存音源">移除</button>
       </td>
     </tr>`;
   }).join('');
-  wrap.innerHTML = `<div class="table-wrap"><table class="res">
+  wrap.innerHTML = `<div class="table-wrap"><table class="res gh-registry">
     <thead><tr><th>仓库</th><th>上次分析的音质能力</th><th></th></tr></thead>
     <tbody>${rows}</tbody>
   </table></div>`;
+  wrap.querySelectorAll('button[data-reg-analyze]').forEach(btn => {
+    btn.onclick = () => ghAnalyzeRepo(btn.getAttribute('data-reg-analyze'), btn);
+  });
   wrap.querySelectorAll('button[data-reg-pull]').forEach(btn => {
     btn.onclick = () => ghPullRepo(btn.getAttribute('data-reg-pull'), btn);
   });
   wrap.querySelectorAll('button[data-reg-remove]').forEach(btn => {
     btn.onclick = async () => {
+      if (btn.disabled) return;
+      const label = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = '移除中…';
       try {
-        await api('/api/github/repos/remove', {
+        const data = await api('/api/github/repos/remove', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ repo: btn.getAttribute('data-reg-remove') }),
         });
-        toast('已从收录列表移除');
+        toast(data && data.removed ? '已移除仓库记录；已保存的音源不受影响' : '记录已不存在，已刷新列表');
         await loadRepoRegistry();
-      } catch (e) { toast(e.message, true); }
+      } catch (e) {
+        toast(e.message, true);
+        if (btn.isConnected) { btn.disabled = false; btn.textContent = label; }
+      }
     };
   });
+  ghUpdateAnalysisControls(ghLastAnalysisJob);
 }
 
 loadRepoRegistry();
@@ -987,14 +1665,19 @@ function renderDisabled() {
   if (title) title.textContent = `已停用音源${list.length ? `（${list.length}）` : ''}`;
   if (!list.length) { $('disabledList').innerHTML = ''; return; }
   $('disabledList').innerHTML = `<div class="table-wrap"><table class="res">
-    <thead><tr><th>音源</th><th>大小</th><th>停用时间</th><th></th></tr></thead>
-    <tbody>${list.map(item => `<tr>
+    <thead><tr><th>音源</th><th>大小</th><th>停用原因</th><th>停用时间</th><th></th></tr></thead>
+    <tbody>${list.map(item => {
+      const job = autoJobOf(item.name);
+      const reason = job && job.phase === 'quarantined' ? '自动体检未通过' : '手动停用 / 重复清理';
+      return `<tr>
       <td>${esc(item.name)}</td>
       <td>${fmtSize(item.size)}</td>
+      <td>${esc(reason)}</td>
       <td>${fmtTime(item.mtime)}</td>
       <td><button class="btn ghost small" data-enable="${esc(item.name)}">恢复</button>
         <button class="btn danger small" data-remove-disabled="${esc(item.name)}">删除</button></td>
-    </tr>`).join('')}</tbody>
+    </tr>`;
+    }).join('')}</tbody>
   </table></div>`;
   $('disabledList').querySelectorAll('button[data-remove-disabled]').forEach(btn => {
     btn.onclick = async () => {
@@ -1211,10 +1894,12 @@ $('srcDisabledBtn').onclick = () => {
 
 $('srcSearch').addEventListener('input', event => {
   sourceQuery = event.target.value;
+  clearPickedSources();
   renderSources();
 });
 $('srcFilter').addEventListener('change', event => {
   sourceFilter = event.target.value;
+  clearPickedSources();
   renderSources();
 });
 $('openImportBtn').onclick = openImportModal;
@@ -1290,10 +1975,10 @@ $('srcBulkDeleteBtn').onclick = async () => {
 };
 
 $('runtimeResetAllBtn').onclick = async () => {
-  if (!confirm('清空所有音源的格子冷却、音源熔断和平台冷却？手动平台顺序不会改变。')) return;
+  if (!confirm('清空所有“音源×平台×音质”封禁和失败记录？')) return;
   try {
     await api('/api/cells/reset', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-    toast('已清空所有冷却');
+    toast('已清空所有平台×音质封禁');
     await loadState();
   } catch (e) { toast(e.message, true); }
 };
@@ -1333,18 +2018,19 @@ function fillSelect(select, html, fallback) {
 }
 
 function renderControls() {  const srcSel = $('testSource');
-  const opts = ['<option value="active">默认音源（评分最高）</option>', '<option value="all">全部音源</option>'];
+  const opts = ['<option value="all">全部音源</option>'];
   state.sources.forEach(s => {
     const label = s.displayName && s.displayName !== s.name ? `${s.displayName}（${s.name}）` : s.name;
     opts.push(`<option value="${esc(s.name)}">${esc(label)}</option>`);
   });
-  fillSelect(srcSel, opts.join(''), 'active');
+  fillSelect(srcSel, opts.join(''), 'all');
 
   fillSelect($('testPlatform'), '<option value="all">全部平台（5 大）</option>' +
     state.platforms.map(p => `<option value="${esc(p.code)}">${esc(p.name)}</option>`).join(''), 'all');
 
+  const qualityLabelOf = q => (qualityMeta().label || {})[q] || q;
   fillSelect($('testQuality'), '<option value="all">全部音质</option>' +
-    state.qualities.map(q => `<option value="${esc(q)}">${esc(q)}</option>`).join(''), 'all');
+    state.qualities.map(q => `<option value="${esc(q)}">${esc(qualityLabelOf(q))}</option>`).join(''), 'all');
 }
 
 function fmtDuration(ms) {
@@ -1356,52 +2042,64 @@ function fmtDuration(ms) {
 
 function runtimeBadge(r) {
   if (!r) return '';
-  if (r.circuit === 'open') return `<span class="badge bad">冷却中 ${fmtDuration(r.remainingMs)}</span>`;
-  if (r.circuit === 'half-open') return '<span class="badge warn">半开探测</span>';
-  if ((r.successes || 0) + (r.failures || 0) === 0) return '';
+  const total = (r.successes || 0) + (r.failures || 0);
+  if (!total) return '<span class="badge">暂无样本</span>';
   if ((r.successes || 0) === 0) return '<span class="badge bad">暂无成功</span>';
-  return '<span class="badge on">正常</span>';
+  const rate = Math.round((r.successes || 0) / total * 100);
+  return `<span class="badge on">成功率 ${rate}%</span>`;
+}
+
+function qualityLabel(q) {
+  return (qualityMeta().label || {})[q] || q;
 }
 
 function renderSwitch() {
   const wrap = $('switchList');
+  if (!wrap) return;
   const runtime = state.runtime || {};
-  const cfg = state.runtimeConfig || {};
-  const list = state.sources.slice().sort((a, b) => {
-    const ra = runtime[a.name] || {};
-    const rb = runtime[b.name] || {};
-    const oa = ra.circuit === 'open' ? 1 : 0;
-    const ob = rb.circuit === 'open' ? 1 : 0;
-    if (oa !== ob) return oa - ob;
-    return (rb.score || 0) - (ra.score || 0) || Number(b.active) - Number(a.active);
-  });
+  const banPayload = state.qualityBans || {};
+  const pairs = (banPayload.pairs || []).filter(item => item && item.source && item.quality);
+  const banned = pairs.filter(item => item.banned);
+  const limit = Number(banPayload.failureLimit) || 3;
+  const list = state.sources.slice();
+  const bannedBySource = new Map();
+  for (const item of pairs) {
+    const bucket = bannedBySource.get(item.source) || [];
+    bucket.push(item);
+    bannedBySource.set(item.source, bucket);
+  }
+  const affected = list.filter(s => (bannedBySource.get(s.name) || []).some(item => item.banned)).length;
+  const expandAll = list.length > 0 && list.every(s => expandedRuntimeSources.has(s.name));
+  const expandBtn = $('runtimeExpandAllBtn');
+  if (expandBtn) expandBtn.textContent = expandAll ? '收起全部' : '展开全部';
 
-  const healthy = list.filter(s => (runtime[s.name] || {}).available !== false).length;
-  const cooling = list.filter(s => (runtime[s.name] || {}).circuit === 'open').length;
-  const half = list.filter(s => (runtime[s.name] || {}).circuit === 'half-open').length;
+  $('runtimeStats').innerHTML = [
+    { label: '参与路由', value: list.length, cls: '' },
+    { label: '封禁组合', value: banned.length, cls: banned.length ? 'is-danger' : '' },
+    { label: '受影响音源', value: affected, cls: affected ? 'is-attention' : '' },
+    { label: '直链缓存', value: fmtDuration((state.runtimeConfig || {}).urlCacheTtlMs || 300000), cls: '' },
+  ].map(item => `<div class="stat ${item.cls}"><span>${item.label}</span><b>${item.value}</b></div>`).join('');
+
   const filters = [
     { key: 'all', label: '全部音源', count: list.length },
-    { key: 'available', label: '可参与路由', count: healthy },
-    { key: 'cooling', label: '冷却中', count: cooling },
-    { key: 'half', label: '半开', count: half },
+    { key: 'banned', label: '有封禁', count: list.filter(s => (bannedBySource.get(s.name) || []).some(item => item.banned)).length },
+    { key: 'healthy', label: '无封禁', count: list.filter(s => !(bannedBySource.get(s.name) || []).some(item => item.banned)).length },
   ];
   $('runtimeSummary').innerHTML = filters.map(item =>
     `<button type="button" class="runtime-pill filter${runtimeFilter === item.key ? ' active' : ''}" data-rfilter="${item.key}" aria-pressed="${runtimeFilter === item.key ? 'true' : 'false'}">${item.label} <b>${item.count}</b></button>`
   ).join('');
 
   if (!list.length) {
-    wrap.innerHTML = '<div class="runtime-empty">还没有音源，请先在“音源管理”导入并设为当前。</div>';
+    wrap.innerHTML = '<div class="runtime-empty">还没有音源，请先在“音源管理”导入音源脚本。</div>';
     return;
   }
 
   const visible = list.filter(s => {
-    const r = runtime[s.name] || {};
-    if (runtimeFilter === 'available') return r.available !== false;
-    if (runtimeFilter === 'cooling') return r.circuit === 'open';
-    if (runtimeFilter === 'half') return r.circuit === 'half-open';
+    const sourcePairs = bannedBySource.get(s.name) || [];
+    if (runtimeFilter === 'banned') return sourcePairs.some(item => item.banned);
+    if (runtimeFilter === 'healthy') return !sourcePairs.some(item => item.banned);
     return true;
   });
-
   if (!visible.length) {
     wrap.innerHTML = '<div class="runtime-empty">当前筛选没有匹配的音源，点“全部音源”恢复。</div>';
   }
@@ -1411,20 +2109,75 @@ function renderSwitch() {
       const total = (r.successes || 0) + (r.failures || 0);
       const rate = total ? Math.round((r.successes || 0) / total * 100) : null;
       const score = Math.round((r.score || 0) * 100);
-      const cls = r.circuit === 'open' ? ' open' : r.circuit === 'half-open' ? ' half' : '';
       const last = r.lastSuccessAt || r.lastFailureAt;
-      const coolingCells = Object.values(state.cells || {}).filter(c => c.source === s.name && c.cooling);
-      const needReset = r.circuit === 'open' || r.circuit === 'half-open' || coolingCells.length > 0;
+      const sourcePairs = bannedBySource.get(s.name) || [];
+      const bannedCount = sourcePairs.filter(item => item.banned).length;
+      const expanded = expandedRuntimeSources.has(s.name);
+      const groups = new Map();
+      for (const item of sourcePairs) {
+        const platform = item.platform || '';
+        const bucket = groups.get(platform) || [];
+        bucket.push(item);
+        groups.set(platform, bucket);
+      }
+      for (const items of groups.values()) {
+        items.sort((a, b) => qualityRank(a.quality) - qualityRank(b.quality)
+          || a.quality.localeCompare(b.quality));
+      }
+      const platformOrder = (state.platforms || []).map(item => item.code);
+      const groupedPairs = Array.from(groups.entries()).sort((a, b) => {
+        const ia = platformOrder.indexOf(a[0]);
+        const ib = platformOrder.indexOf(b[0]);
+        return (ia < 0 ? 999 : ia) - (ib < 0 ? 999 : ib) || a[0].localeCompare(b[0]);
+      });
+
+      const platformBadges = groupedPairs.map(([platform, items]) => {
+        const badgeBans = items.filter(item => item.banned).length;
+        const hint = items.map(item => qualityLabel(item.quality)
+          + (item.banned ? ' 已封禁' : ` 连续失败 ${item.consecutiveFailures}/${limit}`)).join('；');
+        return `<span class="rt-platform-badge ${badgeBans ? 'bad' : 'warn'}" title="${esc(platformNameOf(platform) + '：' + hint)}">${esc(platformShortNameOf(platform))}<b>${badgeBans || items.length}</b></span>`;
+      }).join('');
+
+      const health = sourcePairs.length
+        ? `<div class="rt-ban-summary">
+            <div class="rt-ban-line">
+              <span class="rt-ban-number ${bannedCount ? 'bad' : ''}"><b>${bannedCount}</b> 个封禁</span>
+              <span class="rt-note">${sourcePairs.length} 条失败记录</span>
+              <button type="button" class="rt-detail-toggle" data-rtoggle="${esc(s.name)}" aria-expanded="${expanded}">${expanded ? '收起' : '详情'}<i>${expanded ? '▴' : '▾'}</i></button>
+            </div>
+            <div class="rt-platform-badges">${platformBadges}</div>
+          </div>`
+        : '<span class="rt-ok">全部平台与音质参与路由</span>';
+
+      const detailRows = groupedPairs.map(([platform, items]) => `
+        <div class="rt-platform-row">
+          <span class="ban-platform">${esc(platformNameOf(platform))}</span>
+          <div class="ban-chips">${items.map(item => `
+            <button type="button" class="ban-pair ${item.banned ? 'bad' : 'warn'}" data-rprobe-pair data-source="${esc(s.name)}" data-platform="${esc(platform)}" data-quality="${esc(item.quality)}" title="${esc(`点击探测：${platformNameOf(platform)} / ${qualityLabel(item.quality)}`)}">
+              <span class="bp-quality">${esc(qualityLabel(item.quality))}</span>
+              <small>${item.banned ? '已封禁' : `连续 ${item.consecutiveFailures}/${limit}`}</small>
+            </button>`).join('')}</div>
+          <button type="button" class="btn ghost small rt-platform-reset" data-rreset-platform data-source="${esc(s.name)}" data-platform="${esc(platform)}">重置平台</button>
+        </div>`).join('');
+      const detail = sourcePairs.length ? `
+        <div class="rt-detail" ${expanded ? '' : 'hidden'}>
+          <div class="rt-platforms">${detailRows}</div>
+          <p class="rt-detail-hint">点击音质标签探测该组合；探测成功只解封对应的“平台×音质”。</p>
+        </div>` : '';
+
+      const actions = sourcePairs.length
+        ? `<button type="button" class="btn ghost small" data-rprobe-source="${esc(s.name)}" title="逐个探测该音源当前失败的平台×音质组合">探测失败组合</button>
+           <button type="button" class="btn ghost small" data-ract="reset" data-name="${esc(s.name)}" title="清空该音源所有平台的音质失败记录">重置全部</button>`
+        : '';
       return `
-        <div class="runtime-item${cls}">
+        <div class="runtime-item${bannedCount ? ' has-ban' : ''}${expanded ? ' expanded' : ''}">
           <div class="runtime-name rt-source">
-            <span class="nm" title="${esc(s.name)}">${esc(s.name)}</span>
+            <span class="nm" title="${esc(s.name)}">${esc(s.displayName || s.name)}</span>
             ${runtimeBadge(r)}
-            <span class="badge on">参与路由</span>
           </div>
-          <div class="rt-cell rt-score" data-label="评分">
+          <div class="rt-cell rt-score" data-label="历史成功率">
             <b>${score}%</b>
-            <div class="runtime-meter" role="meter" aria-label="路由评分" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.max(0, Math.min(100, score))}"><i style="width:${Math.max(0, Math.min(100, score))}%"></i></div>
+            <div class="runtime-meter" role="meter" aria-label="历史成功率（不参与路由排序）" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.max(0, Math.min(100, score))}"><i style="width:${Math.max(0, Math.min(100, score))}%"></i></div>
             ${total ? '' : '<span class="rt-note">初始</span>'}${r.consecutiveFailures ? `<span class="rt-note">连续失败 ${r.consecutiveFailures}</span>` : ''}
           </div>
           <div class="rt-cell rt-rate" data-label="成功率">
@@ -1433,207 +2186,18 @@ function renderSwitch() {
           </div>
           <div class="rt-cell rt-latency" data-label="耗时"><b>${r.avgLatencyMs ? fmtDuration(r.avgLatencyMs) : '—'}</b></div>
           <div class="rt-cell rt-last" data-label="最近活动"><b>${last ? fmtTime(last) : '—'}</b></div>
-          <div class="rt-cell rt-health" data-label="冷却与错误">
-            <b>${r.circuit === 'open' ? fmtDuration(r.remainingMs) + ' / ' + fmtDuration(r.cooldownMs) : '—'}</b>
-            ${r.lastError ? `<span class="runtime-error" title="${esc(r.lastError)}">${esc(r.lastError)}</span>` : ''}
-          </div>
-          ${needReset ? `<div class="rt-actions"><button class="btn ghost small" data-ract="reset" data-name="${esc(s.name)}" title="${esc(coolingCells.length ? `重置该音源的 ${coolingCells.length} 个格子冷却` : '重置该音源熔断与冷却')}">重置冷却</button></div>` : ''}
+          <div class="rt-cell rt-health" data-label="封禁概览">${health}</div>
+          <div class="rt-actions">${actions}</div>
+          ${detail}
         </div>`;
     }).join('');
     wrap.innerHTML = `<div class="runtime-head">
-      <span>音源</span><span>评分</span><span>成功率</span><span>耗时</span><span>最近活动</span><span>冷却与错误</span><span>操作</span>
+      <span>音源</span><span>评分</span><span>成功率</span><span>耗时</span><span>最近活动</span><span>封禁概览</span><span>操作</span>
     </div>` + rows;
   }
 
-  $('switchHint').innerHTML = `路由先遵守音质档位屏障，再按能力声明、近期成功率、延迟和手动策略评分；平台故障只降低排序，不全局封锁。音源连续失败 <b>${cfg.failureThreshold || 3}</b> 次进入指数冷却（<b>${fmtDuration(cfg.baseCooldownMs || 300000)}</b> 起，最长 <b>${fmtDuration(cfg.maxCooldownMs || 1800000)}</b>），结束后仅放行 <b>1</b> 次半开探测；单元格另有独立冷却与限流。直链缓存 <b>${fmtDuration(cfg.urlCacheTtlMs || 300000)}</b>，命中前重新校验当前策略。`;
-
-  const routingBox = $('platformRouting');
-  const routing = state.platformRouting || {};
-  const platformNames = {};
-  (state.platforms || []).forEach(item => { platformNames[item.code] = item.name; });
-  const orderList = (state.platformOrder && state.platformOrder.length)
-    ? state.platformOrder.filter(code => routing[code])
-    : Object.keys(routing).sort((a, b) => (Number(routing[a] && routing[a].order) || 99) - (Number(routing[b] && routing[b].order) || 99));
-  Object.keys(routing).forEach(code => { if (!orderList.includes(code)) orderList.push(code); });
-  const platformEnabled = (state.routingConfig && state.routingConfig.platforms) || {};
-  if (!orderList.length) {
-    routingBox.innerHTML = '';
-    return;
-  }
-  routingBox.innerHTML = orderList.map((code, index) => {
-    const item = routing[code] || {};
-    const attempts = Number(item.successes || 0) + Number(item.failures || 0);
-    const rate = attempts ? Math.round(Number(item.successes || 0) / attempts * 100) : null;
-    const score = Math.round(Number(item.score || 0) * 100);
-    const cooling = item.available === false;
-    const disabled = platformEnabled[code] === false;
-    return `
-      <div class="platform-item${cooling ? ' cooling' : ''}${disabled ? ' disabled' : ''}" draggable="${disabled ? 'false' : 'true'}" data-code="${esc(code)}"${disabled ? '' : ` tabindex="0" role="group" aria-label="${esc(platformNames[code] || code)}，可拖动或按 Alt 加方向键调整顺序"`}>
-        <span class="handle" aria-hidden="true">⠿</span>
-        <div class="pname">
-          <span>${esc(platformNames[code] || code)}</span>
-          <span class="porder">${disabled ? '已关闭' : (cooling ? '冷却' : '第 ' + (index + 1) + ' 顺位')}</span>
-        </div>
-        <div class="pbar" role="meter" aria-label="${esc(platformNames[code] || code)}评分" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.max(0, Math.min(100, score))}"><i style="width:${Math.max(0, Math.min(100, score))}%"></i></div>
-        <div>${disabled ? '取链策略已关闭该平台' : rate == null ? '暂无样本' : `成功率 ${rate}%（${Number(item.successes || 0)}/${attempts}）`}${!disabled && item.avgLatencyMs ? ' · ' + fmtDuration(item.avgLatencyMs) : ''}</div>
-        <div>${disabled ? '在“取链策略”里重新启用后恢复参与' : item.lastError ? '最后错误：' + esc(String(item.lastError).slice(0, 42)) : (cooling ? '冷却中，暂不参与路由' : '拖动调整优先级，健康平台按此顺序尝试')}</div>
-      </div>`;
-  }).join('');
-  initPlatformDrag(routingBox);
-}
-
-// ---- 路由策略（只保留关键功能）----
-function renderRoutingPolicy() {
-  const wrap = $('routingPolicy');
-  const hint = $('routingPolicyHint');
-  if (!wrap) return;
-  const cfg = state.routingConfig || {};
-  const presets = cfg.presets || {};
-  const quality = cfg.quality || {};
-  const platformEnabled = cfg.platforms || {};
-  const currentPreset = cfg.preset || 'balanced';
-  const presetLabel = currentPreset === 'custom' ? '自定义' : ((presets[currentPreset] && presets[currentPreset].label) || currentPreset);
-  const presetOptions = Object.entries(presets).map(([key, item]) =>
-    `<option value="${esc(key)}"${currentPreset === key ? ' selected' : ''}>${esc(item.label || key)} — ${esc(item.note || '')}</option>`
-  ).join('') + (currentPreset === 'custom'
-    ? `<option value="custom" selected>当前自定义（仅保留平台与音质）</option>`
-    : '');
-
-  const routingOptions = state.routingOptions || { floors: [], preferences: [] };
-  const floorOptions = routingOptions.floors.map(item =>
-    `<option value="${esc(item.value)}"${(quality.floor || '') === item.value ? ' selected' : ''}>${esc(item.label)}</option>`
-  ).join('');
-
-  const preferenceOptions = routingOptions.preferences.map(item =>
-    `<option value="${esc(item.value)}"${(quality.preference || 'follow') === item.value ? ' selected' : ''}>${esc(item.label)}</option>`
-  ).join('');
-
-  const platformChecks = (state.platforms || []).map(item =>
-    `<label class="routing-check"><input type="checkbox" data-rplatform="${esc(item.code)}"${platformEnabled[item.code] !== false ? ' checked' : ''} />${esc(item.name)}</label>`
-  ).join('');
-
-  wrap.innerHTML = `
-    <div class="routing-top">
-      <label>策略预设</label>
-      <select id="routingPreset">${presetOptions}</select>
-      <button class="btn ghost small" id="applyRoutingPreset" type="button">应用预设</button>
-      <span class="runtime-pill">当前 <b>${esc(presetLabel)}</b></span>
-      <span class="runtime-pill">音源 <b>${state.sources.length}</b></span>
-    </div>
-    <div class="routing-grid">
-      <div class="routing-box">
-        <h3>平台开关</h3>
-        <div class="routing-checkline">${platformChecks}</div>
-        <div class="routing-empty">关闭的平台不会进入候选生成；至少保留一个平台。</div>
-      </div>
-      <div class="routing-box">
-        <h3>音质策略</h3>
-        <div class="field"><label>服务端最低音质</label><select data-rquality-floor>${floorOptions}</select></div>
-        <div class="field"><label>无损请求偏好</label><select data-rquality-pref>${preferenceOptions}</select></div>
-        <div class="routing-empty">客户端决定请求档位；低于最低音质的请求会从该档开始。把无损请求偏好设为“母带优先”，客户端即使只发 lossless，也会先尝试母带链路。</div>
-      </div>
-    </div>`;
-  if (hint) {
-    hint.innerHTML = '保存后立即生效；页面只展示预设、平台开关和音质策略。请求预算、熔断冷却、音源权重、源×平台黑名单已从界面移除，旧导入文件里的这些字段仍由后端兼容，不会覆盖音源文件、平台健康、格子冷却或 URL 缓存。';
-  }
-}
-
-// ---- 平台顺序拖拽 ----
-// The card text is not re-rendered while dragging, so the "第 N 顺位" badge has
-// to be recomputed from the live DOM order after every reorder.
-function refreshPlatformOrderLabels(box) {
-  if (!box) return;
-  Array.from(box.querySelectorAll('.platform-item')).forEach((el, index) => {
-    const badge = el.querySelector('.porder');
-    if (!badge) return;
-    badge.textContent = el.classList.contains('disabled') ? '已关闭' : (el.classList.contains('cooling') ? '冷却' : '第 ' + (index + 1) + ' 顺位');
-  });
-}
-
-function initPlatformDrag(box) {
-  if (!box) return;
-  box.querySelectorAll('.platform-item[draggable]').forEach(el => {
-    if (el.getAttribute('draggable') === 'false') return;
-    el.addEventListener('dragstart', e => {
-      el.classList.add('dragging');
-      try { e.dataTransfer.setData('text/plain', el.dataset.code || ''); } catch (err) {}
-      e.dataTransfer.effectAllowed = 'move';
-    });
-    el.addEventListener('dragend', () => {
-      el.classList.remove('dragging');
-      box.querySelectorAll('.platform-item').forEach(x => x.classList.remove('over'));
-      refreshPlatformOrderLabels(box);
-    });
-    el.addEventListener('dragover', e => {
-      e.preventDefault();
-      e.dataTransfer.dropEffect = 'move';
-      const dragging = box.querySelector('.platform-item.dragging');
-      if (!dragging || dragging === el) return;
-      const rect = el.getBoundingClientRect();
-      const before = (e.clientY - rect.top) < rect.height / 2;
-      box.querySelectorAll('.platform-item').forEach(x => x.classList.remove('over'));
-      el.classList.add('over');
-      if (before) box.insertBefore(dragging, el);
-      else box.insertBefore(dragging, el.nextSibling);
-      refreshPlatformOrderLabels(box);
-    });
-    el.addEventListener('drop', e => {
-      e.preventDefault();
-      box.querySelectorAll('.platform-item').forEach(x => x.classList.remove('over'));
-      refreshPlatformOrderLabels(box);
-      savePlatformOrder();
-    });
-    el.addEventListener('keydown', e => {
-      if (!e.altKey || !['ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown'].includes(e.key)) return;
-      e.preventDefault();
-      const previous = el.previousElementSibling;
-      const next = el.nextElementSibling;
-      const moveEarlier = e.key === 'ArrowLeft' || e.key === 'ArrowUp';
-      if ((moveEarlier && !previous) || (!moveEarlier && !next)) return;
-      if (moveEarlier) box.insertBefore(el, previous);
-      else box.insertBefore(el, next.nextSibling);
-      refreshPlatformOrderLabels(box);
-      savePlatformOrder();
-      el.focus();
-    });
-  });
-  // Dropping on empty space inside the grid still commits the new order.
-  if (!box.dataset.dropBound) {
-    box.dataset.dropBound = '1';
-    box.addEventListener('dragover', e => { if (e.target === box) e.preventDefault(); });
-    box.addEventListener('drop', e => {
-      if (e.target !== box) return;
-      e.preventDefault();
-      refreshPlatformOrderLabels(box);
-      savePlatformOrder();
-    });
-  }
-}
-
-let platformOrderSaveSeq = 0;
-async function savePlatformOrder() {
-  const box = $('platformRouting');
-  const codes = Array.from(box.querySelectorAll('.platform-item'))
-    .map(el => el.dataset.code)
-    .filter(Boolean);
-  if (!codes.length) return;
-  const seq = ++platformOrderSaveSeq;
-  try {
-    const data = await api('/api/platform/order', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ order: codes }),
-    });
-    if (seq !== platformOrderSaveSeq) return;
-    state.platformOrder = data.order || codes;
-    if (data.state && data.state.platformRouting) state.platformRouting = data.state.platformRouting;
-    toast('平台路由顺序已保存');
-  }
-  catch (err) {
-    if (seq !== platformOrderSaveSeq) return;
-    toast('保存平台顺序失败', true);
-    renderSwitch();
-  }
+  const probe = state.qualityProbe || {};
+  $('switchHint').innerHTML = `路由按客户端请求的档位逐级尝试，只按“音源×平台×音质”封禁：同一个音源在同一个平台的同一个音质连续 ${limit} 次失败后跳过，任意一次该平台该音质成功立即清零；不会因为一个平台失败而封掉同音源的其他平台。后台探测${probe.enabled === false ? '已关闭' : `每 ${fmtDuration(probe.intervalMs || 300000)} 跑 ${probe.batch || 3} 个组合`}，手动“探测”只验证对应平台/音质。直链缓存 <b>${fmtDuration((state.runtimeConfig || {}).urlCacheTtlMs || 300000)}</b>。`;
 }
 
 // ---- 客户端请求日志 ----
@@ -1692,7 +2256,7 @@ function renderLogFilters(counts, stats) {
     failed: '尝试了外部音源，但没有取到可用地址，或没有交付成功（不含从未调用音源的请求）',
     upstream: '从未调用外部音源的失败请求：网易上游 4xx/5xx、响应解析失败、客户端中断等',
     direct: '网易原曲直接可用，或普通 API 透传，没有触发换源',
-    blocked: '未启用音源，播放请求被 403 拦截',
+    blocked: '没有可用音源，播放请求被 403 拦截',
     pending: '请求仍在处理中',
     noise: '客户端自动发起的后台轮询（自动续费、播放状态上报、时间校准等），已按分钟聚合，与音源无关',
   };
@@ -1895,7 +2459,7 @@ function matchStateLabel(item) {
     'no-data': '响应无歌曲数据，无法进入音源',
     'parse-error': '响应解析失败，无法进入音源',
     'match-error': '音源匹配失败：未拿到歌曲信息或可用地址',
-    blocked: '未启用音源，请求被 403 拦截',
+    blocked: '没有可用音源，请求被 403 拦截',
     pending: '处理中',
     matching: '正在匹配音源',
     interrupted: '请求中断：客户端断开或未收到完整响应',
@@ -2000,10 +2564,15 @@ function logRowHtml(item) {
     const sourceTitle = item.source || (attemptedSources.length ? attemptedSources.join(' → ') : directNoteOf(item));
     const directNote = directNoteOf(item);
     const requestedLevel = String(item.requestedLevel || '').trim();
-    const qualityLine = [
-      item.quality ? item.quality : '',
-      requestedLevel ? '请求 ' + requestedLevel : '',
-    ].filter(Boolean).join(' · ');
+    const masterCompat = item.masterCompat === true;
+    const qualityLine = masterCompat
+      ? (item.quality === 'master' || item.quality === 'jymaster'
+        ? 'Master（兼容）'
+        : `Master → ${item.quality || '—'}（兼容）`)
+      : [
+        item.quality ? item.quality : '',
+        requestedLevel ? '请求 ' + requestedLevel : '',
+      ].filter(Boolean).join(' · ');
     const deliveryNote = deliveryLabelOf(item);
     const deliveryLine = deliveryNote && (item.outcome !== 'direct' || item.delivery === 'origin-degraded')
       ? `<div class="log-subline">交付: ${esc(deliveryNote)}</div>`
@@ -2258,6 +2827,10 @@ function openLogDetail(item) {
     html += detailRow('音源判定', matchStateLabel({matchState: detailState}) || '');
   }
   html += detailRow('交付结果', deliveryLabelOf(item));
+  if (item.masterCompat) {
+    html += detailRow('母带兼容', '客户端请求 level=lossless，已按超清母带 (Master) 取链');
+  }
+  if (item.quality) html += detailRow('实际音质', item.quality);
   html += detailRow('Host', item.host || '');
   html += detailRow('HTTP 状态', item.status ? String(item.status) : '');
   html += detailRow(isAggregate ? '平均耗时' : '耗时', item.durationMs != null ? fmtMs(item.durationMs) : '');
@@ -2284,7 +2857,7 @@ function openLogDetail(item) {
   }
   if (!matches.length && !ordinary) {
     let noMatchText = '本次请求没有触发音源匹配。';
-    if (item.outcome === 'blocked') noMatchText = '未启用音源，请求被 403 拦截';
+    if (item.outcome === 'blocked') noMatchText = '没有可用音源，请求被 403 拦截';
     else if (detailState === 'interrupted') noMatchText = '请求中断：客户端断开或未收到完整响应。';
     else if (item.outcome === 'pending') noMatchText = '请求仍在处理中，尚未返回音源匹配结果。';
     else if (isAggregate) noMatchText = '该接口是客户端高频轮询，已按分钟聚合；它不经过音源匹配，保留请求次数和时间跨度供后续分析。';
@@ -2627,6 +3200,15 @@ $('clearLogs').onclick = async () => {
   finally { if (!logPaused) setLogPolling(true); }
 };
 
+function revealImportedSources(results) {
+  if (!results.some(item => item.ok)) return;
+  sourceQuery = '';
+  sourceFilter = 'all';
+  if ($('srcSearch')) $('srcSearch').value = '';
+  if ($('srcFilter')) $('srcFilter').value = 'all';
+  clearPickedSources();
+}
+
 async function importFiles(files) {
   const results = [];
   for (const file of files) {
@@ -2637,6 +3219,7 @@ async function importFiles(files) {
     } catch (e) { results.push({ file: file.name, ok: false, error: e.message }); }
   }
   renderImportResults(results);
+  revealImportedSources(results);
   await loadState();
 }
 
@@ -2647,6 +3230,7 @@ async function importUrls() {
   try {
     const data = await api('/api/sources/import-url', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ urls: raw }) });
     renderImportResults(data.results || []);
+    revealImportedSources(data.results || []);
     if (raw.every(url => (data.results || []).some(item => item.url === url && item.ok))) $('urlInput').value = '';
     await loadState();
   } catch (e) { toast(e.message, true); }
@@ -2726,6 +3310,15 @@ const stopActiveTest = message => {
 $('testSource').addEventListener('change', () => {
   if (stopActiveTest()) $('statusLine').textContent = '已停止上一轮测试，可以测试当前选择的音源。';
 });
+// 平台、档位或关键词在测试运行中被修改时，旧 SSE 仍在跑旧条件，界面会显示
+// 新条件但结果对不上。发现条件变化就停掉旧任务，下一次开始测试重新建立参数。
+['testPlatform', 'testQuality', 'testKeyword', 'testKeywordWy'].forEach(id => {
+  const element = $(id);
+  if (!element) return;
+  element.addEventListener(id === 'testKeyword' || id === 'testKeywordWy' ? 'input' : 'change', () => {
+    if (stopActiveTest()) $('statusLine').textContent = '测试条件已更改，已停止上一轮测试。';
+  });
+});
 const syncTestProgress = () => {
   const bar = $('progressBar');
   const progress = $('testProgress');
@@ -2781,14 +3374,19 @@ function restoreTestResults(data) {
   results.forEach(item => addResult(item));
   const done = data.done;
   if (done) {
+    const passed = Number(done.passed) || 0;
     const degraded = Number(done.degraded) || 0;
+    const failed = Number(done.failed) || 0;
     const skipped = Number(done.skipped) || 0;
-    const usable = (Number(done.passed) || 0) + degraded;
-    const summary = degraded
-      ? `可用 ${usable} / 共 ${Number(done.total) || 0}（成功 ${Number(done.passed) || 0} · 降级 ${degraded}）`
-      : `成功 ${Number(done.passed) || 0} / 共 ${Number(done.total) || 0}`;
-    $('statusLine').textContent = `已恢复上次测试：${summary}${skipped ? ` · 跳过 ${skipped}` : ''} · 耗时 ${(Number(done.ms || 0) / 1000).toFixed(1)}s`;
-    $('progressBar').style.width = '100%';
+    const usable = passed + degraded;
+    const aborted = Boolean(done.aborted);
+    const completed = Number(done.completed) || (Number(done.total) || 0) + skipped;
+    const planned = Number(done.planned) || completed;
+    const summary = `可用 ${usable} / 已测 ${Number(done.total) || 0}（通过 ${passed} · 降级 ${degraded} · 失败 ${failed}）`;
+    $('statusLine').textContent = aborted
+      ? `已恢复上次中止的测试：完成 ${completed} / 计划约 ${planned} · 失败 ${failed}${skipped ? ` · 跳过 ${skipped}` : ''} · 耗时 ${(Number(done.ms || 0) / 1000).toFixed(1)}s`
+      : `已恢复上次测试：${summary}${skipped ? ` · 跳过 ${skipped}` : ''} · 耗时 ${(Number(done.ms || 0) / 1000).toFixed(1)}s`;
+    $('progressBar').style.width = aborted ? Math.min(100, Math.round(completed / Math.max(1, planned) * 100)) + '%' : '100%';
   }
   else {
     $('statusLine').textContent = data.error
@@ -2826,23 +3424,48 @@ const modalMask = $('modalMask');
 function openModal(r) {
   const url = safeHttpUrl(r.url);
   modalResult = Object.assign({}, r, { url });
-  $('mQuality').textContent = r.quality || '—';
+  $('mQuality').textContent = (qualityMeta().label || {})[r.quality] || r.quality || '—';
   const st = $('mStatus');
+  const reason = testFailureLabel(r);
 
   // Single-source results follow the LX-M checker: open the modal to inspect
   // the probe size, measured bitrate, detected format and validation reason.
   st.className = 'pill ' + (r.skipped ? 'warn' : (r.degraded ? 'warn' : (r.ok ? 'ok' : 'bad')));
-  st.textContent = r.skipped ? '跳过' : (r.degraded ? '降级可用' : (r.ok ? '成功' : (/格式不符/.test(r.error || '') ? '格式不符' : (/音质不符/.test(r.error || '') ? '音质不符' : '失败'))));
-  const failedLabel = /格式不符/.test(r.error || '') ? '格式不符' : (/音质不符/.test(r.error || '') ? '音质不符' : '不可用');
+  const statusText = r.skipped ? (reason ? `跳过 · ${reason}` : '跳过')
+    : (r.degraded ? (r.verified ? '降级（大小核对）' : '降级可用')
+      : (r.ok ? (r.verified ? '档位核对通过' : '成功（码率校验）')
+        : (reason || (/防盗/.test(r.error || '') ? '防盗链'
+          : (/不是音频/.test(r.error || '') ? '非音频'
+            : (/格式不符/.test(r.error || '') ? '格式不符'
+              : (/音质不符|无法匹配|疑似/.test(r.error || '') ? '音质不符' : '失败')))))));
+  st.textContent = statusText;
+  const failedLabel = reason || '不可用';
+  const labelOf = qualityMeta().label || {};
+  const actualLabel = r.actualQuality ? (labelOf[r.actualQuality] || r.actualQuality) : '—';
+  const verifiedResult = r.ok || r.degraded || r.verified || r.actualQuality;
+  const judgment = r.skipped
+    ? (r.failureKind === 'unsupported' ? '未测试（卡密/权限不支持该平台或音质）'
+      : r.failureKind === 'search' ? '未测试（搜索无匹配）'
+        : r.failureKind === 'rate-limit' || r.failureKind === 'budget' ? '未测试（本轮不消耗预算/限流）'
+          : '未测试（源未声明或不适用）')
+    : r.degraded ? '可播放，但实际档位低于请求；客户端可用，但不是目标档位'
+      : r.ok ? (r.verified ? '音质匹配（大小已核对）' : '音质匹配（码率校验）')
+        : failedLabel;
   const rows = [
+    ['原因分类', reason || '—'],
     ['大小', r.size ? fmtSize(r.size) : '—'],
     ['实测码率', r.kbps ? `${r.kbps} kbps` : '未测得'],
     ['格式', r.format || '—'],
+    ['实际档位', actualLabel],
+    ['档位核对', (r.skipped || !verifiedResult) ? '未测试（未获得可验证链接）' : (r.verified ? (r.actualQuality ? `按声明大小比对（${actualLabel}）` : '已比对声明大小') : '无声明大小，按码率/格式校验')],
+    ...(r.expectedSize != null ? [['预期大小', `${r.expectedSize} MB`]] : []),
+    ...(r.actualSize != null ? [['实测大小', `${r.actualSize} MB`]] : []),
     ...(r.range ? [['码率区间', r.range]] : []),
     ['耗时', r.ms != null ? r.ms + ' ms' : '—'],
     ['HTTP 状态', r.status ? String(r.status) : '—'],
-    ['判定', r.skipped ? '未测试（源未声明或搜索无匹配）' : (r.degraded ? '可播放，但格式/音质与声明不符' : (r.ok ? '音质匹配' : failedLabel)), !r.ok && !r.degraded && !r.skipped],
-    ['说明', r.ok ? '音频可正常访问，码率与请求档位匹配' : (r.error || '取链失败'), !r.ok && !r.degraded && !r.skipped],
+    ['判定', judgment, !r.ok && !r.degraded && !r.skipped],
+    ['原始错误', r.error || (r.ok ? '无' : '—'), !r.ok && !r.degraded && !r.skipped],
+    ...(r.hint ? [['处理建议', r.hint + (r.retryable ? '；该错误可重试' : '；该错误不建议直接重试')]] : []),
   ];
   $('mBody').innerHTML = rows.map(([k, v, isErr]) => `<div class="kv${isErr ? ' err' : (r.degraded && k === '判定' ? ' warn' : '')}"><span class="k">${esc(k)}</span><span class="v">${esc(v)}</span></div>`).join('');
   const hasUrl = Boolean(url);
@@ -2913,6 +3536,11 @@ function openDetail(g, idx) {
 function platformNameOf(code) {
   const item = state.platforms.find(platform => platform.code === code);
   return item ? item.name : (code || '—');
+}
+
+function platformShortNameOf(code) {
+  const name = platformNameOf(code);
+  return name.replace(/音乐$/, '') || name;
 }
 
 // ---- 按音源折叠：一个音源只占一行摘要，默认收起明细 ----
@@ -3092,19 +3720,30 @@ function addResult(r) {
   const chip = document.createElement('button');
   chip.type = 'button';
   const skipped = Boolean(r.skipped);
+  const failed = !skipped && !r.degraded && !r.ok;
+  const reason = testFailureLabel(r);
   chip.className = 'qchip ' + (skipped ? 'warn' : (r.degraded ? 'warn' : (r.ok ? 'ok' : 'bad')));
   chip.dataset.idx = String(idx);
   chip.dataset.quality = r.quality || '';
-  const noMatch = skipped && /搜索/.test(r.error || '');
-  const skipLabels = { circuit: '熔断', 'half-open': '半开', platform: '平台冷却', cell: '格子冷却' };
-  const skipLabel = skipLabels[r.skipReason] || (noMatch ? '无匹配' : '不支持');
+  const shortLabel = q => (qualityMeta().label || {})[q] || q;
+  const skipLabel = reason || (/搜索/.test(r.error || '') ? '无匹配' : '跳过');
+  const baseLabel = r.quality
+    ? shortLabel(r.quality)
+    : (failed && reason ? reason : (/搜索/.test(r.error || '') ? '无结果' : '加载失败'));
   const qualityLabel = skipped
-    ? (r.quality ? r.quality + ' · ' : '') + skipLabel
-    : (r.quality || (/搜索/.test(r.error || '') ? '无结果' : '加载失败'));
-  // The small chips stay compact: quality only. Measured bitrate remains
-  // available in the tooltip and the detail panel.
+    ? (r.quality ? shortLabel(r.quality) + ' · ' : '') + skipLabel
+    : baseLabel + (failed && reason && r.quality ? ' · ' + reason : '');
+  // The small chips stay compact: quality + a short failure category. Measured
+  // bitrate and the full hint remain available in the tooltip and detail panel.
   chip.textContent = qualityLabel + (r.degraded ? ' ↓' : '');
-  chip.title = [r.format, r.kbps ? `${r.kbps} kbps` : '', r.error].filter(Boolean).join(' · ');
+  chip.title = [
+    reason,
+    r.format,
+    r.kbps ? `${r.kbps} kbps` : '',
+    r.actualQuality ? `实际 ${shortLabel(r.actualQuality)}` : '',
+    r.error,
+    r.hint,
+  ].filter(Boolean).join(' · ');
   g.chips.push(chip);
 
   g.chips.sort((a, b) => {
@@ -3133,7 +3772,6 @@ function startTest() {
     quality: $('testQuality').value,
     keyword: $('testKeyword').value || '晴天',
     keywordWy: $('testKeywordWy').value || '十年',
-    skipCooling: $('testSkipCooling').checked ? 'true' : 'false',
     replace: replacePending ? 'true' : 'false',
   });
   $('startTest').disabled = true;
@@ -3162,8 +3800,9 @@ function startTest() {
     if (!isCurrent()) return;
     const p = JSON.parse(e.data);
     prepareGrid(p.sources, p.platforms);
-    total = p.sources.length * p.platforms.length * (p.quality === 'all' ? (state.qualities.length || 4) : 1);
-    $('statusLine').textContent = `计划：${p.sources.length} 个音源 × ${p.platforms.length} 个平台 · 并发 ${p.concurrency || 6}${p.skipCooling ? ' · 跳过生产冷却' : ' · 强制检查'}`;
+    total = Number(p.planned) || p.sources.length * p.platforms.length * (p.quality === 'all' ? (state.qualities.length || 4) : 1);
+    const qualityHint = p.quality === 'all' ? `全部音质（最多 ${p.qualityCount || state.qualities.length} 档）` : (qualityMeta().label || {})[p.quality] || p.quality;
+    $('statusLine').textContent = `计划：${p.sources.length} 个音源 × ${p.platforms.length} 个平台 × ${qualityHint} · 最多 ${total} 项 · 并发 ${p.concurrency || 6}`;
   });
   stream.addEventListener('search', e => {
     if (!isCurrent()) return;
@@ -3177,21 +3816,30 @@ function startTest() {
     done++;
     addResult(r);
     if (total) { $('progressBar').style.width = Math.min(100, Math.round(done / total * 100)) + '%'; }
-    $('statusLine').textContent = `已测 ${done} 项…`;
+    $('statusLine').textContent = `已测 ${done}${total ? ' / 约 ' + total : ''} 项…`;
   });
   stream.addEventListener('done', e => {
     if (!isCurrent()) return;
     const s = JSON.parse(e.data);
-    const degraded = s.degraded || 0;
-    const skipped = s.skipped || 0;
-    const usable = s.passed + degraded;
-    const summary = degraded
-      ? `可用 ${usable} / 共 ${s.total}（成功 ${s.passed} · 降级 ${degraded}）`
-      : `成功 ${s.passed} / 共 ${s.total}`;
-    $('progressBar').style.width = '100%';
-    if (finish(`完成：${summary}${skipped ? ` · 跳过 ${skipped}` : ''} · 耗时 ${(s.ms / 1000).toFixed(1)}s`)) {
-      loadState().catch(() => {});
-    }
+    const passed = Number(s.passed) || 0;
+    const degraded = Number(s.degraded) || 0;
+    const failed = Number(s.failed) || 0;
+    const skipped = Number(s.skipped) || 0;
+    const testedTotal = Number(s.total) || 0;
+    const usable = passed + degraded;
+    const completed = Number(s.completed) || testedTotal + skipped;
+    const planned = Number(s.planned) || total || completed;
+    const aborted = Boolean(s.aborted);
+    const kindTop = Object.entries(s.failureKinds || {})
+      .filter(([kind]) => kind && kind !== 'degraded')
+      .sort((a, b) => b[1] - a[1]).slice(0, 3)
+      .map(([kind, count]) => `${testFailureLabels[kind] || kind} ${count}`).join(' · ');
+    const summary = `可用 ${usable} / 已测 ${testedTotal}（通过 ${passed} · 降级 ${degraded} · 失败 ${failed}）`;
+    $('progressBar').style.width = (aborted ? Math.min(100, Math.round(completed / Math.max(1, planned) * 100)) : 100) + '%';
+    const message = aborted
+      ? `已中止：完成 ${completed} / 计划约 ${planned}${skipped ? ` · 跳过 ${skipped}` : ''} · 失败 ${failed} · 剩余约 ${Number(s.remaining) || Math.max(0, planned - completed)} · 耗时 ${(s.ms / 1000).toFixed(1)}s${kindTop ? ` · 分类 ${kindTop}` : ''}`
+      : `完成：${summary}${skipped ? ` · 跳过 ${skipped}` : ''} · 耗时 ${(s.ms / 1000).toFixed(1)}s${kindTop ? ` · 分类 ${kindTop}` : ''}`;
+    if (finish(message)) loadState().catch(() => {});
   });
   stream.addEventListener('error', e => {
     let msg = '连接中断';
@@ -3209,7 +3857,7 @@ const cmdkList = $('cmdkList');
 const CMDK_ITEMS = [
   { label: '音源管理', hint: '导入 / 在线音源 / 停用', run: () => switchTab('manage') },
   { label: '音源测试', hint: '按音源、平台、音质测试', run: () => switchTab('test') },
-  { label: '取链路由', hint: '平台顺序、音质保底与熔断状态', run: () => switchTab('switch') },
+  { label: '音质封禁', hint: '按音源×平台×音质封禁与后台探测', run: () => switchTab('switch') },
   { label: '客户端日志', hint: '请求、耗时、失败分析', run: () => switchTab('logs') },
   { label: '检查音源更新', hint: '拉取脚本更新提示', run: () => { switchTab('manage'); $('checkAllUpdates').click(); } },
   { label: '停用不可用音源', hint: '按最近测试结果清理', run: () => { switchTab('manage'); $('ghPruneBtn').click(); } },
@@ -3293,123 +3941,82 @@ $('runtimeSummary').addEventListener('click', event => {
 });
 
 $('switchList').addEventListener('click', async event => {
-  const btn = event.target.closest('button[data-ract="reset"]');
-  if (!btn) return;
-  const name = btn.getAttribute('data-name');
-  if (!name || !confirm('清空「' + name + '」的所有冷却、失败与熔断记录？')) return;
-  btn.disabled = true;
+  const toggleBtn = event.target.closest('button[data-rtoggle]');
+  if (toggleBtn) {
+    const name = toggleBtn.getAttribute('data-rtoggle');
+    if (name) {
+      if (expandedRuntimeSources.has(name)) expandedRuntimeSources.delete(name);
+      else expandedRuntimeSources.add(name);
+      renderSwitch();
+    }
+    return;
+  }
+  const resetBtn = event.target.closest('button[data-ract="reset"]');
+  if (resetBtn) {
+    const name = resetBtn.getAttribute('data-name');
+    if (!name || !confirm('清空「' + name + '」所有平台、所有音质的失败与封禁记录？')) return;
+    resetBtn.disabled = true;
+    try {
+      await api('/api/cells/reset', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ source: name }) });
+      toast('已重置：' + name);
+      await loadState();
+    } catch (e) { toast(e.message, true); }
+    finally { resetBtn.disabled = false; }
+    return;
+  }
+  const platformReset = event.target.closest('button[data-rreset-platform]');
+  if (platformReset) {
+    const source = platformReset.getAttribute('data-source');
+    const platform = platformReset.getAttribute('data-platform');
+    if (!source || !platform || !confirm(`只清空「${source}」在 ${platformNameOf(platform)} 平台的失败与封禁记录？`)) return;
+    platformReset.disabled = true;
+    try {
+      await api('/api/cells/reset', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source, platform }),
+      });
+      toast(`已重置：${source} · ${platformNameOf(platform)}`);
+      await loadState();
+    } catch (e) { toast(e.message, true); }
+    finally { platformReset.disabled = false; }
+    return;
+  }
+  const probeOne = event.target.closest('button[data-rprobe-pair]');
+  const probeSource = event.target.closest('button[data-rprobe-source]');
+  if (!probeOne && !probeSource) return;
+  const source = probeOne ? probeOne.getAttribute('data-source') : probeSource.getAttribute('data-rprobe-source');
+  if (!source) return;
+  const pairs = ((state.qualityBans || {}).pairs || []).filter(item => item.source === source
+    && (probeOne
+      ? item.quality === probeOne.getAttribute('data-quality') && item.platform === probeOne.getAttribute('data-platform')
+      : true));
+  if (!pairs.length) { toast('该音源没有需要探测的组合'); return; }
+  const trigger = probeOne || probeSource;
+  trigger.disabled = true;
+  let recovered = 0;
   try {
-    await api('/api/cells/reset', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ source: name }) });
-    toast('已重置冷却：' + name);
+    for (const item of pairs) {
+      const data = await api('/api/quality-bans/probe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source: item.source, platform: item.platform, quality: item.quality }),
+      });
+      if (data.result && data.result.ok) recovered += 1;
+    }
+    toast(recovered ? `探测完成，${recovered} 个平台×音质组合已解封` : '探测完成，仍未恢复，继续封禁');
     await loadState();
   } catch (e) { toast(e.message, true); }
-  finally { btn.disabled = false; }
+  finally { trigger.disabled = false; }
 });
-
-function collectRoutingPolicy() {
-  const quality = {
-    floor: (document.querySelector('[data-rquality-floor]') || {}).value || '',
-    preference: (document.querySelector('[data-rquality-pref]') || {}).value || 'follow',
-  };
-  const platforms = {};
-  document.querySelectorAll('#routingPolicy [data-rplatform]').forEach(input => {
-    platforms[input.getAttribute('data-rplatform')] = Boolean(input.checked);
-  });
-  if (!Object.values(platforms).some(Boolean)) throw new Error('至少需要启用一个平台');
-  const preset = (document.querySelector('#routingPreset') || {}).value || 'balanced';
-  return { preset, quality, platforms };
-}
-
-async function saveRoutingPolicy() {
-  const btn = $('saveRoutingPolicy');
-  if (btn) btn.disabled = true;
-  try {
-    const body = collectRoutingPolicy();
-    const data = await api('/api/routing/config', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    if (data.state) state = data.state;
-    renderSwitch();
-    renderRoutingPolicy();
-    toast('取链策略已保存，立即生效');
-  }
-  catch (e) { toast('保存失败：' + e.message, true); }
-  finally { if (btn) btn.disabled = false; }
-}
-
-async function applyRoutingPreset() {
-  const select = $('routingPreset');
-  if (!select) return;
-  const preset = select.value;
-  if (preset === 'custom') { toast('请选择均衡、速度、音质或稳定中的一个预设'); return; }
-  try {
-    const data = await api('/api/routing/config', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ preset }),
-    });
-    if (data.state) state = data.state;
-    renderSwitch();
-    renderRoutingPolicy();
-    toast('已应用预设：' + preset);
-  }
-  catch (e) { toast('应用预设失败：' + e.message, true); }
-}
-
-$('saveRoutingPolicy').onclick = saveRoutingPolicy;
-$('routingPolicy').addEventListener('click', event => {
-  if (event.target.closest('#applyRoutingPreset')) applyRoutingPreset();
-});
-$('exportRoutingPolicy').onclick = async () => {
-  try {
-    const data = await api('/api/routing/config/export');
-    const text = JSON.stringify(data.config, null, 2);
-    const blob = new Blob([text], { type: 'application/json' });
-    const link = document.createElement('a');
-    link.href = URL.createObjectURL(blob);
-    link.download = `routing-policy-${new Date().toISOString().slice(0, 10)}.json`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
-    toast('取链策略已导出');
-  }
-  catch (e) { toast('导出失败：' + e.message, true); }
-};
-$('importRoutingPolicy').onclick = () => $('routingImportFile').click();
-$('routingImportFile').onchange = async event => {
-  const file = event.target.files && event.target.files[0];
-  event.target.value = '';
-  if (!file) return;
-  try {
-    const config = JSON.parse(await file.text());
-    const data = await api('/api/routing/config/import', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ config }),
-    });
-    if (data.state) state = data.state;
-    renderSwitch();
-    renderRoutingPolicy();
-    toast('取链策略已导入，立即生效');
-  }
-  catch (e) { toast('导入失败：' + e.message, true); }
-};
-$('resetRoutingPolicy').onclick = async () => {
-  if (!confirm('恢复默认取链策略？会清空预设、预算、冷却、平台开关、最低音质、无损请求偏好、源权重和黑名单，但不会删除音源文件。')) return;
-  try {
-    const data = await api('/api/routing/config/reset', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-    if (data.state) state = data.state;
-    renderSwitch();
-    renderRoutingPolicy();
-    toast('已恢复默认取链策略');
-  }
-  catch (e) { toast('恢复失败：' + e.message, true); }
-};
 
 loadState();
+$('runtimeExpandAllBtn').onclick = () => {
+  const allExpanded = state.sources.length > 0 && state.sources.every(source => expandedRuntimeSources.has(source.name));
+  expandedRuntimeSources.clear();
+  if (!allExpanded) state.sources.forEach(source => expandedRuntimeSources.add(source.name));
+  renderSwitch();
+};
 $('refreshRuntime').onclick = async () => {
   try { await loadState(); toast('运行时状态已刷新'); }
   catch (e) { toast('刷新失败：' + e.message, true); }

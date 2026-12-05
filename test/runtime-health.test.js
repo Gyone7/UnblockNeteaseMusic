@@ -8,6 +8,7 @@ const path = require('node:path')
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'unm-runtime-health-'))
 process.env.LX_SOURCES_DIR = dir
+process.env.LX_CIRCUIT_ENABLED = 'true'
 process.env.LX_CIRCUIT_FAILURES = '2'
 process.env.LX_CIRCUIT_COOLDOWN_MS = '60000'
 const healthPath = require.resolve('../src/provider/lx/runtime-health')
@@ -17,6 +18,7 @@ const health = require(healthPath)
 test.after(() => {
 	fs.rmSync(dir, { recursive: true, force: true })
 	delete process.env.LX_SOURCES_DIR
+	delete process.env.LX_CIRCUIT_ENABLED
 	delete process.env.LX_CIRCUIT_FAILURES
 	delete process.env.LX_CIRCUIT_COOLDOWN_MS
 	delete require.cache[healthPath]
@@ -52,10 +54,9 @@ test('a success closes the circuit again', () => {
 
 test('snapshot exposes manual health as a prior', () => {
 	const snapshot = health.snapshot(['source-a', 'source-b'], {
-		active: 'source-a',
 		health: { 'source-a': { total: 10, rate: 0.9 } },
 	})
 	assert.equal(snapshot['source-a'].manualRate, 0.9)
-	assert.equal(snapshot['source-a'].active, true)
+	assert.equal(snapshot['source-a'].active, undefined)
 	assert.equal(snapshot['source-b'].manualRate, null)
 })

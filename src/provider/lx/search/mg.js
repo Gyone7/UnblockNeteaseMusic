@@ -1,6 +1,26 @@
 const request = require('../../../request')
 const { miguSign, MIGU_DEVICE_ID } = require('../sign')
 const { decodeName, formatSingerName, toNumber } = require('../utils')
+const { typeEntry } = require('../size')
+
+// 咪咕搜索返回 audioFormats，formatType 对应档位：
+// PQ=128k、HQ=320k、SQ=flac、ZQ24=hires（参考项目 mg/musicSearch.js）。
+const QUALITY_BY_FORMAT = { PQ: '128k', HQ: '320k', SQ: 'flac', ZQ24: 'hires' }
+
+const parseTypes = formats => {
+	const types = []
+	const _types = {}
+	;(formats || []).forEach(format => {
+		if (!format) return
+		const quality = QUALITY_BY_FORMAT[format.formatType]
+		if (!quality) return
+		const entry = typeEntry(Number(format.asize || format.isize))
+		if (!entry) return
+		types.push(Object.assign({ type: quality }, entry))
+		_types[quality] = entry
+	})
+	return { types, _types }
+}
 
 // Search on Migu. Ported from lx-music-desktop mg/musicSearch.js.
 const search = async (keyword, page = 1, limit = 20) => {
@@ -30,6 +50,7 @@ const search = async (keyword, page = 1, limit = 20) => {
 	groups.forEach(group => {
 		(group || []).forEach(item => {
 			if (!item || !item.songId) return
+			const { types, _types } = parseTypes(item.audioFormats)
 			result.push({
 				source: 'mg',
 				name: decodeName(item.name),
@@ -39,10 +60,12 @@ const search = async (keyword, page = 1, limit = 20) => {
 				songmid: item.songId,
 				songId: item.songId,
 				copyrightId: item.copyrightId,
+				types,
+				_types,
 			})
 		})
 	})
 	return result
 }
 
-module.exports = { search }
+module.exports = { search, parseTypes }

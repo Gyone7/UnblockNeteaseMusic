@@ -3,9 +3,8 @@
 // 页面/后端解耦回归测试：验证声明式路由表 + 补齐的 8 条缺失路由 +
 // /api/state 下发的音质元数据与路由策略选项（前端解耦的单一数据来源）。
 //
-// 隔离策略：所有持久化模块（sources / routing-config / cell-health /
-// runtime-health / platform-health）都通过 LX_SOURCES_DIR 与
-// LX_ROUTING_CONFIG_FILE 落到临时目录，不污染真实 sources/。
+// 隔离策略：所有持久化模块（sources / routing-config / runtime-health）都通过
+// LX_SOURCES_DIR 与 LX_ROUTING_CONFIG_FILE 落到临时目录，不污染真实 sources/。
 
 const test = require('node:test')
 const assert = require('node:assert/strict')
@@ -66,7 +65,7 @@ const teardown = dir => {
 	delete require.cache[adminPath]
 }
 
-test('statePayload 下发 qualityMeta / routingOptions / routingConfig / cells', () => {
+test('statePayload 下发 qualityMeta / qualityBans，不再下发平台顺序与格子冷却', () => {
 	const { dir, admin } = setup()
 	try {
 		const payload = admin.statePayload()
@@ -77,24 +76,31 @@ test('statePayload 下发 qualityMeta / routingOptions / routingConfig / cells',
 		assert.ok(Array.isArray(payload.qualityMeta.order))
 		assert.equal(payload.qualityMeta.rank.flac, 6)
 		assert.equal(payload.qualityMeta.rank.master, 10)
-		assert.equal(payload.qualityMeta.label.flac, '无损', '前端删除硬编码后中文标签应由后端下发')
+		assert.equal(payload.qualityMeta.label.flac, 'FLAC', '前端删除硬编码后中文标签应由后端下发')
 		assert.equal(payload.qualityMeta.label.hires, 'Hi-Res')
+		assert.equal(payload.qualityMeta.label.atmos_plus, 'Atmos+')
 		// order 按 rank 升序
 		const rank = payload.qualityMeta.rank
 		const sorted = [...payload.qualityMeta.order].sort((a, b) => (rank[a] - rank[b]) || a.localeCompare(b))
 		assert.deepEqual(payload.qualityMeta.order, sorted)
-		// 路由策略下拉框选项：值来自 routing-config 权威列表
-		assert.ok(Array.isArray(payload.routingOptions.floors))
-		assert.ok(Array.isArray(payload.routingOptions.preferences))
-		assert.equal(payload.routingOptions.floors[0].value, '')
-		assert.equal(payload.routingOptions.floors[0].label, '不限制')
-		assert.ok(payload.routingOptions.floors.some(item => item.value === 'jymaster'))
-		assert.ok(payload.routingOptions.preferences.some(item => item.value === 'master'))
-		// 前端 renderSwitch / renderRoutingPolicy 依赖的快照不再为 null
-		assert.equal(typeof payload.routingConfig, 'object')
-		assert.equal(typeof payload.cells, 'object')
-		assert.equal(typeof payload.routingConfig.presets, 'object')
-		assert.ok(payload.routingConfig.presets.balanced, '预设按名称索引为对象，含 balanced')
+		// 前端已不再渲染路由策略下拉框，state 里也不再下发这份死数据
+		assert.equal('routingOptions' in payload, false)
+		// 管理台端口以实际配置为准，前端不再硬编码 8088
+		assert.equal(payload.adminPort, 8088)
+		assert.equal(payload.proxyPort, '8080')
+		// 音源×音质封禁是唯一路由排除来源
+		assert.equal(typeof payload.qualityBans, 'object')
+		assert.ok(Array.isArray(payload.qualityBans.pairs))
+		assert.equal(payload.qualityBans.failureLimit, 3)
+		assert.equal(typeof payload.qualityProbe, 'object')
+		assert.ok('intervalMs' in payload.qualityProbe)
+		// 导入后的自动流水线状态随 state 下发，前端据此显示解析中/体检中/已隔离
+		assert.equal(typeof payload.auto, 'object')
+		assert.ok(Array.isArray(payload.auto.jobs))
+		assert.equal(payload.auto.enabled, true)
+		assert.equal('platformOrder' in payload, false)
+		assert.equal('platformRouting' in payload, false)
+		assert.equal('cells' in payload, false)
 	} finally {
 		teardown(dir)
 	}
@@ -120,6 +126,35 @@ test('声明式路由：未注册路径返回 404 而非抛错', async () => {
 	} finally {
 		teardown(dir)
 	}
+})
+
+test('URL 导入按脚本 @name 命名，且不同脚本同名时不覆盖已有文件', async t => {
+	const { dir, admin } = setup()
+	const updates = require('../src/admin/updates')
+	const bodies = {
+		'https://example.com/api/script/lx?key=a': '/** @name 甲音源 */\nglobalThis.lx = { request() {} }\n',
+		'https://example.com/api/script/lx?key=b': '/** @name 甲音源 */\nglobalThis.lx = { request() { return 2 } }\n',
+	}
+	t.mock.method(updates, 'fetchPublicText', async target => ({ text: bodies[target] }))
+	try {
+		const first = await invoke(admin, 'POST', '/api/sources/import-url', {
+			body: JSON.stringify({ urls: ['https://example.com/api/script/lx?key=a'] }),
+		})
+		assert.equal(first.json.ok, true)
+		assert.equal(first.json.results[0].name, '甲音源.js')
+
+		const second = await invoke(admin, 'POST', '/api/sources/import-url', {
+			body: JSON.stringify({ urls: ['https://example.com/api/script/lx?key=b'] }),
+		})
+		assert.equal(second.json.ok, true)
+		assert.equal(second.json.results[0].name, '甲音源-2.js')
+		assert.deepEqual(
+			fs.readdirSync(dir).filter(name => name.endsWith('.js')).sort(),
+			['甲音源-2.js', '甲音源.js'],
+		)
+		assert.match(fs.readFileSync(path.join(dir, '甲音源.js'), 'utf8'), /request\(\) \{\}/)
+	}
+	finally { teardown(dir) }
 })
 
 test('URL 导入使用安全下载器并限制批量数量', async t => {

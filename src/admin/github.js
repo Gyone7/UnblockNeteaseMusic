@@ -14,6 +14,7 @@ const os = require('os')
 const path = require('path')
 const crypto = require('crypto')
 const config = require('../config')
+const githubClient = require('./github-client')
 const sources = require('./sources')
 const sourceService = require('./source-service')
 const scriptInfo = require('../provider/lx/script-info')
@@ -34,8 +35,26 @@ const QUERIES = [
 ]
 
 const IGNORE_PATH = /(^|\/)(node_modules|\.git|dist|build|test|tests|docs?|\.github)(\/|$)/i
-const PROBE_TIMEOUT = 15000
-const MAX_ANALYZE_FILES = 6
+const PROBE_TIMEOUT = 8000
+const MAX_ANALYZE_FILES = 12
+const PROBE_CONCURRENCY = 3
+
+const mapLimit = async (items, limit, worker) => {
+	const list = Array.isArray(items) ? items : []
+	if (!list.length) return []
+	const results = new Array(list.length)
+	let next = 0
+	const width = Math.max(1, Math.min(Number(limit) || 1, list.length))
+	await Promise.all(Array.from({length: width}, async () => {
+		for (;;) {
+			const index = next
+			next += 1
+			if (index >= list.length) return
+			results[index] = await worker(list[index], index)
+		}
+	}))
+	return results
+}
 
 const fail = (message, status) => {
 	const error = new Error(message)
@@ -43,20 +62,31 @@ const fail = (message, status) => {
 	return error
 }
 
-const apiBase = () => String(config.github.apiBase || 'https://api.github.com').replace(/\/+$/, '')
-
-const apiHeaders = (accept) => {
-	const headers = {
-		Accept: accept || 'application/vnd.github+json',
-		'User-Agent': 'unblockneteasemusic-admin',
-		'X-GitHub-Api-Version': '2022-11-28',
+const parseRepoRef = input => {
+	const raw = String(input == null ? '' : input).trim()
+	if (!raw) return null
+	const urlMatch = raw.match(/github\.com\/([^/\s]+)\/([^/#?\s]+)/i)
+	if (urlMatch) {
+		const repo = `${urlMatch[1]}/${urlMatch[2].replace(/\.git$/i, '')}`
+		return REPO_RE.test(repo) ? repo : null
 	}
-	const token = config.github.token
-	if (token) headers.Authorization = 'Bearer ' + token
-	return headers
+	if (REPO_RE.test(raw)) return raw
+	return null
 }
 
-// 结果缓存：GitHub 未登录只有 60 次/小时，重复点击按钮不应该重复消耗额度。
+// Registry keys are GitHub full names. GitHub treats owner/repo as
+// case-insensitive, so look up the existing key before writing/removing;
+// otherwise a record saved as "Owner/Repo" cannot be removed via a lower-case
+// URL or an older UI value.
+const findRepoKey = (registry, input) => {
+	const repo = parseRepoRef(input) || String(input == null ? '' : input).trim()
+	if (!repo) return null
+	if (registry[repo]) return repo
+	const lower = repo.toLowerCase()
+	return Object.keys(registry).find(key => key.toLowerCase() === lower) || null
+}
+
+// 结果缓存：GitHub 搜索接口额度很低，重复点击按钮不应该重复消耗额度。
 const CACHE_TTL = 15 * 60 * 1000
 const CACHE_LIMIT = 40
 const cache = new Map()
@@ -87,6 +117,23 @@ const readRepoRegistry = () => {
 const writeRepoRegistry = registry => {
 	try { fs.writeFileSync(repoRegistryFile(), JSON.stringify(registry, null, '\t')) }
 	catch (e) {}
+	return registry
+}
+
+// 删除记录必须写成功后再告诉前端；否则 UI 刷新时旧记录还在，看起来就是
+// “点了移除但删不掉”。临时文件 + rename 避免写到一半留下坏 JSON。
+const writeRepoRegistryChecked = registry => {
+	const target = repoRegistryFile()
+	const temporary = `${target}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`
+	try {
+		fs.mkdirSync(path.dirname(target), { recursive: true })
+		fs.writeFileSync(temporary, JSON.stringify(registry, null, '\t'), 'utf8')
+		fs.renameSync(temporary, target)
+	}
+	catch (error) {
+		try { fs.unlinkSync(temporary) } catch (e) {}
+		throw fail(`保存仓库登记失败：${(error && error.message) || '未知错误'}`, 500)
+	}
 	return registry
 }
 
@@ -138,17 +185,29 @@ const repoList = () => {
 }
 
 const removeRepo = name => {
-	const repo = parseRepoRef(name) || String(name || '')
 	const registry = readRepoRegistry()
-	delete registry[repo]
-	return writeRepoRegistry(registry)
+	const key = findRepoKey(registry, name)
+	if (key) delete registry[key]
+	writeRepoRegistryChecked(registry)
+	return {
+		removed: key ? 1 : 0,
+		code: key ? 'removed' : 'not-found',
+		total: Object.keys(registry).length,
+	}
 }
 
-const attachAnalysis = (repo, result) => {
+const attachAnalysis = (repo, result, options = {}) => {
 	const registry = readRepoRegistry()
-	const prev = registry[repo] || { fullName: repo }
-	registry[repo] = Object.assign(prev, {
-		fullName: repo,
+	const key = findRepoKey(registry, repo)
+	// A user can remove a record while its analysis is still running. In that
+	// case the record was already in the registry when analysis started, so do
+	// not recreate it when the late result arrives.
+	if (options.skipIfRemoved && !key) return false
+	const targetKey = key || repo
+	const prev = registry[targetKey] || { fullName: targetKey }
+	if (registry[targetKey]) delete registry[targetKey].analysisError
+	registry[targetKey] = Object.assign(prev, {
+		fullName: targetKey,
 		lastAnalyzedAt: Date.now(),
 		analysis: {
 			at: Date.now(),
@@ -166,11 +225,39 @@ const attachAnalysis = (repo, result) => {
 		},
 	})
 	writeRepoRegistry(registry)
+	return true
+}
+
+const recordAnalysisFailure = (repo, error) => {
+	const registry = readRepoRegistry()
+	const key = findRepoKey(registry, repo)
+	// A record removed while analysis was running must stay removed. Only mark
+	// an existing registry entry; never recreate it from a late failure.
+	if (!key) return false
+	registry[key].analysisError = {
+		at: Date.now(),
+		message: String((error && error.message) || error || '分析失败').slice(0, 500),
+	}
+	writeRepoRegistryChecked(registry)
+	return true
+}
+
+const removeUnanalyzed = () => {
+	const registry = readRepoRegistry()
+	const removed = []
+	for (const [key, item] of Object.entries(registry)) {
+		if (item && item.analysis && Array.isArray(item.analysis.items)) continue
+		delete registry[key]
+		removed.push(key)
+	}
+	writeRepoRegistryChecked(registry)
+	return { removed, total: Object.keys(registry).length }
 }
 
 const storedAnalysis = repo => {
-	const key = parseRepoRef(repo) || String(repo || '')
-	const entry = readRepoRegistry()[key]
+	const registry = readRepoRegistry()
+	const key = findRepoKey(registry, repo)
+	const entry = key ? registry[key] : null
 	if (!entry || !entry.analysis || !Array.isArray(entry.analysis.items)) return null
 	return {
 		repo: key,
@@ -184,50 +271,32 @@ const storedAnalysis = repo => {
 	}
 }
 
-let rateLimitedUntil = 0
-
-const requestJson = async (pathname) => {
-	if (Date.now() < rateLimitedUntil) throw fail('GitHub 接口限流中，请稍后再试', 429)
-	const controller = new AbortController()
-	const timer = setTimeout(() => controller.abort(), config.github.timeoutMs)
+// Analysis results are cached, but tracking state changes whenever the user
+// imports or removes a source. Recompute the cheap "already imported" marker
+// on every read instead of persisting a stale flag into the analysis cache.
+const trackedRepoPaths = repo => {
+	const paths = new Map()
 	try {
-		const res = await fetch(apiBase() + pathname, {
-			headers: apiHeaders(),
-			redirect: 'follow',
-			signal: controller.signal,
-		})
-		const text = await res.text()
-		let data = null
-		try { data = JSON.parse(text) } catch (e) {}
-		if (!res.ok) {
-			const message = (data && data.message) || `GitHub 返回 HTTP ${res.status}`
-			const limited = res.status === 403 && /rate limit/i.test(message)
-			if (limited) rateLimitedUntil = Date.now() + 60000
-			const hint = limited
-				? '（未登录限流 60 次/小时，可在 LX_GITHUB_TOKEN 配置只读 token）'
-				: ''
-			throw fail(message + hint, res.status === 404 ? 404 : 502)
+		for (const [name, origin] of Object.entries(readOrigins())) {
+			if (origin && origin.repo === repo && origin.path) paths.set(origin.path, name)
 		}
-		return data
 	}
-	catch (error) {
-		if (error.name === 'AbortError') throw fail('GitHub 请求超时', 504)
-		throw error.status ? error : fail((error && error.message) || 'GitHub 请求失败', 502)
-	}
-	finally { clearTimeout(timer) }
+	catch (e) {}
+	return paths
 }
 
-const parseRepoRef = input => {
-	const raw = String(input == null ? '' : input).trim()
-	if (!raw) return null
-	const urlMatch = raw.match(/github\.com\/([^/\s]+)\/([^/#?\s]+)/i)
-	if (urlMatch) {
-		const repo = `${urlMatch[1]}/${urlMatch[2].replace(/\.git$/i, '')}`
-		return REPO_RE.test(repo) ? repo : null
-	}
-	if (REPO_RE.test(raw)) return raw
-	return null
+const decorateAnalysis = result => {
+	if (!result || !result.repo) return result
+	const tracked = trackedRepoPaths(result.repo)
+	return Object.assign({}, result, {
+		items: (result.items || []).map(item => Object.assign({}, item, {
+			trackedName: tracked.get(item.path) || null,
+			tracked: Boolean(tracked.get(item.path)),
+		})),
+	})
 }
+
+const requestJson = githubClient.requestJson
 
 const mapRepo = item => ({
 	fullName: item.full_name,
@@ -268,7 +337,12 @@ const discover = async (options = {}) => {
 	const cacheKey = `discover:${limit}`
 	const diskKey = limit
 	const cachedHit = cacheGet(cacheKey)
-	if (cachedHit && !options.refresh) return cachedHit
+	if (cachedHit && !options.refresh) {
+		// 命中缓存也要继续自动导入：否则第一次检索用过缓存后，后续点击永远
+		// 走不到 autoHarvest。节流函数内部会拦掉 5 分钟内的重复触发。
+		if (options.autoImport === true) scheduleAutoHarvest(cachedHit.items)
+		return Object.assign({}, cachedHit, {cached: true})
+	}
 	const startedAt = Date.now()
 	const byRepo = new Map()
 	const errors = []
@@ -291,7 +365,7 @@ const discover = async (options = {}) => {
 		}
 		catch (error) {
 			errors.push({ query, error: (error && error.message) || '搜索失败' })
-			if (Date.now() < rateLimitedUntil) break
+			if (error.status === 429 || githubClient.rateStatus().retryAfterMs > 0) break
 		}
 	}
 	const items = Array.from(byRepo.values())
@@ -304,6 +378,8 @@ const discover = async (options = {}) => {
 			return Object.assign(persisted, {
 				stale: true,
 				errors,
+				rate: githubClient.rateStatus(),
+				mirrors: (config.github.mirrors || []).length,
 				note: 'GitHub 接口暂时限流或不可用，先展示上次检索结果',
 			})
 		}
@@ -312,6 +388,8 @@ const discover = async (options = {}) => {
 	const payload = cacheSet(cacheKey, {
 		queries: QUERIES,
 		errors,
+		rate: githubClient.rateStatus(),
+		mirrors: (config.github.mirrors || []).length,
 		total: byRepo.size,
 		ms: Date.now() - startedAt,
 		cached: false,
@@ -319,14 +397,7 @@ const discover = async (options = {}) => {
 		items,
 	})
 	if (items.length) writeDiscoverCache(payload)
-	if (items.length && config.github.autoImport && options.autoImport === true) {
-		Promise.resolve()
-			.then(() => autoHarvest(items))
-			.catch(error => {
-				harvest.running = false
-				harvest.failed.push({ repo: '-', error: (error && error.message) || '自动分析失败' })
-			})
-	}
+	if (options.autoImport === true) scheduleAutoHarvest(items)
 	return payload
 }
 
@@ -353,7 +424,7 @@ const writeDiscoverCache = payload => {
 	catch (e) {}
 }
 
-const pickJsFiles = (tree = []) => {
+const rankJsFiles = (tree = []) => {
 	const files = tree.filter(item => item.type === 'blob'
 		&& /\.js$/i.test(item.path)
 		&& !/\.min\.js$/i.test(item.path)
@@ -368,52 +439,37 @@ const pickJsFiles = (tree = []) => {
 			return { path: item.path, size: item.size || 0, depth, hinted, rank: hinted * 100 - depth * 10 + Math.min(40, Math.round((item.size || 0) / 1024 / 8)) }
 		})
 		.sort((a, b) => b.rank - a.rank)
-		.slice(0, MAX_ANALYZE_FILES)
 }
+
+const selectJsFiles = (ranked = [], limit = MAX_ANALYZE_FILES) => {
+	const primary = []
+	const rest = []
+	const dirs = new Set()
+	for (const item of ranked) {
+		const slash = item.path.lastIndexOf('/')
+		const dir = slash >= 0 ? item.path.slice(0, slash) : ''
+		if (/\/latest\.js$/i.test('/' + item.path) || /^latest\.js$/i.test(item.path)) {
+			if (dirs.has(dir)) continue
+			dirs.add(dir)
+			primary.push(item)
+		}
+		else rest.push(item)
+	}
+	const fill = rest.filter(item => {
+		const slash = item.path.lastIndexOf('/')
+		return !dirs.has(slash >= 0 ? item.path.slice(0, slash) : '')
+	})
+	return primary.concat(fill).slice(0, Math.max(0, Number(limit) || MAX_ANALYZE_FILES))
+}
+
+const pickJsFiles = (tree = [], limit = MAX_ANALYZE_FILES) =>
+	selectJsFiles(rankJsFiles(tree), limit)
 
 const rawUrl = (repo, branch, filePath) =>
 	`https://raw.githubusercontent.com/${repo}/${encodeURIComponent(branch)}/${filePath.split('/').map(encodeURIComponent).join('/')}`
 
-const fetchDownload = async (url, timeoutMs, label) => {
-	const controller = new AbortController()
-	const timer = setTimeout(() => controller.abort(), timeoutMs)
-	try {
-		const res = await fetch(url, { headers: { 'User-Agent': 'unblockneteasemusic-admin' }, redirect: 'follow', signal: controller.signal })
-		if (!res.ok) throw fail(`下载${label}失败：HTTP ${res.status}`, 502)
-		const declared = Number(res.headers.get('content-length')) || 0
-		if (declared > config.github.maxDownloadBytes) throw fail(`${label}体积超过上限，已拒绝`, 413)
-		// Stream into bounded chunks instead of arrayBuffer(): a chunked or
-		// deceptive response must not allocate beyond the configured budget.
-		const reader = res.body && res.body.getReader ? res.body.getReader() : null
-		const chunks = []
-		let size = 0
-		if (reader) {
-			for (;;) {
-				const { done, value } = await reader.read()
-				if (done) break
-				size += value.length
-				if (size > config.github.maxDownloadBytes) {
-					await reader.cancel().catch(() => {})
-					throw fail(`${label}体积超过上限，已拒绝`, 413)
-				}
-				chunks.push(Buffer.from(value))
-			}
-		}
-		else {
-			const buffer = Buffer.from(await res.arrayBuffer())
-			if (buffer.length > config.github.maxDownloadBytes) throw fail(`${label}体积超过上限，已拒绝`, 413)
-			chunks.push(buffer)
-		}
-		return Buffer.concat(chunks, size)
-	}
-	catch (error) {
-		if (error.name === 'AbortError') throw fail(`下载${label}超时`, 504)
-		throw error.status ? error : fail((error && error.message) || `下载${label}失败`, 502)
-	}
-	finally { clearTimeout(timer) }
-}
-
-const downloadText = url => fetchDownload(url, Math.max(20000, config.github.timeoutMs * 2), '脚本')
+const fetchDownload = githubClient.fetchDownload
+const downloadText = githubClient.downloadText
 
 const silentLogger = { log() {}, info() {}, warn() {}, error() {}, debug() {}, trace() {} }
 
@@ -459,24 +515,10 @@ const capabilityScore = probe => {
 
 const zipUrl = (repo, branch) => `https://codeload.github.com/${repo}/zip/refs/heads/${encodeURIComponent(branch)}`
 
-const downloadBuffer = url => fetchDownload(url, Math.max(30000, config.github.timeoutMs * 4), '仓库包')
+const downloadBuffer = githubClient.downloadBuffer
 
 // 文件树接口受限流影响；此时退回 “下载仓库 zip 再自己扫 .js”，
 // codeload 不计入 API 限额，保证按钮在限流时也能用。
-const collectFromZip = async (repo, branch) => {
-	const buffer = await downloadBuffer(zipUrl(repo, branch))
-	const entries = readZip(buffer)
-	const files = entries
-		.filter(entry => /\.js$/i.test(entry.name)
-			&& !/\.min\.js$/i.test(entry.name)
-			&& !IGNORE_PATH.test(entry.name)
-			&& entry.data.length >= 8 * 1024
-			&& entry.data.length <= 4 * 1024 * 1024)
-		.map(entry => ({ path: entry.name.replace(/^[^/]+\//, ''), size: entry.data.length, data: entry.data }))
-	const picked = pickJsFiles(files.map(item => ({ type: 'blob', path: item.path, size: item.size })))
-	return picked.map(item => Object.assign({}, item, { data: files.find(file => file.path === item.path).data }))
-}
-
 const probeZipOnce = async (repo, branch) => {
 	try {
 		const buffer = await downloadBuffer(zipUrl(repo, branch))
@@ -488,8 +530,11 @@ const probeZipOnce = async (repo, branch) => {
 				&& entry.data.length >= 8 * 1024
 				&& entry.data.length <= 4 * 1024 * 1024)
 			.map(entry => ({ path: entry.name.replace(/^[^/]+\//, ''), size: entry.data.length, data: entry.data }))
+		const ranked = rankJsFiles(files.map(item => ({ type: 'blob', path: item.path, size: item.size })))
 		const picked = pickJsFiles(files.map(item => ({ type: 'blob', path: item.path, size: item.size })))
-		return picked.map(item => Object.assign({}, item, { data: (files.find(file => file.path === item.path) || {}).data })).filter(item => item.data)
+			.map(item => Object.assign({}, item, { data: (files.find(file => file.path === item.path) || {}).data }))
+			.filter(item => item.data)
+		return { picked, total: ranked.length }
 	}
 	catch (error) {
 		throw fail('读取仓库文件失败：' + ((error && error.message) || '未知错误'), 502)
@@ -499,20 +544,32 @@ const probeZipOnce = async (repo, branch) => {
 const analyzeRepo = async (options = {}) => {
 	const repo = parseRepoRef(options.repo || options.input)
 	if (!repo) throw fail('请输入 owner/repo 或 GitHub 仓库链接', 400)
+	const existedBefore = Boolean(findRepoKey(readRepoRegistry(), repo))
+	const skipIfMissing = Boolean(options.skipIfMissing)
 	const cacheKey = `analyze:${repo}:${options.branch ? encodeURIComponent(options.branch) : 'auto'}`
 	const cached = cacheGet(cacheKey)
-	if (cached) return cached
+	if (cached) {
+		// A cached analysis of a newly-typed repo still needs to create its
+		// registry record; an existing record removed mid-flight must stay gone.
+		if (!existedBefore && !skipIfMissing) {
+			try { attachAnalysis(repo, cached) } catch (e) {}
+		}
+		return decorateAnalysis(cached)
+	}
 
 	// 优先下载仓库 zip 自己扫：codeload 不计入 GitHub API 限额，
-	// 未登录（60 次/小时）时这是唯一还能稳定工作的路径。
+	// 未登录时这是最稳定的路径；本地限流也不会被 codeload 消耗。
 	let picked = []
+	let candidateTotal = 0
 	let usedBranch = options.branch || null
 	let source = 'zip'
 	const branches = usedBranch ? [usedBranch] : ['main', 'master']
 	let zipError = null
 	for (const branch of branches) {
 		try {
-			picked = await probeZipOnce(repo, branch)
+			const result = await probeZipOnce(repo, branch)
+			picked = result.picked
+			candidateTotal = result.total
 			usedBranch = branch
 			break
 		}
@@ -527,8 +584,9 @@ const analyzeRepo = async (options = {}) => {
 		usedBranch = usedBranch || (meta && meta.default_branch) || 'main'
 		try {
 			const treeData = await requestJson(`/repos/${repo}/git/trees/${encodeURIComponent(usedBranch)}?recursive=1`)
-			const files = pickJsFiles(treeData.tree || [])
-			picked = files.map(item => ({ path: item.path, size: item.size, data: null }))
+			const ranked = rankJsFiles(treeData.tree || [])
+			candidateTotal = ranked.length
+			picked = selectJsFiles(ranked, MAX_ANALYZE_FILES).map(item => ({ path: item.path, size: item.size, data: null }))
 		}
 		catch (error) {
 			throw fail((zipError && zipError.message) || (error && error.message) || '读取仓库失败', 502)
@@ -536,15 +594,13 @@ const analyzeRepo = async (options = {}) => {
 	}
 	if (!picked.length) throw fail('该仓库没有可用的 .js 音源脚本（可能只发布压缩包或子目录过深）', 404)
 
-	const items = []
-	for (const file of picked) {
+	const items = await mapLimit(picked, PROBE_CONCURRENCY, async file => {
 		const startedAt = Date.now()
 		let buffer = file.data
 		if (!buffer) {
 			try { buffer = await downloadText(rawUrl(repo, usedBranch, file.path)) }
 			catch (error) {
-				items.push({ path: file.path, size: file.size, valid: false, error: (error && error.message) || '下载失败', probe: null, meta: null, ms: Date.now() - startedAt })
-				continue
+				return { path: file.path, size: file.size, valid: false, error: (error && error.message) || '下载失败', probe: null, meta: null, ms: Date.now() - startedAt }
 			}
 		}
 		const text = buffer.toString('utf8')
@@ -554,7 +610,7 @@ const analyzeRepo = async (options = {}) => {
 		try { sources.validateSourceContent(text) }
 		catch (problem) { valid = false; error = (problem && problem.message) || '校验失败' }
 		const probe = valid ? await probeContent(text, `${repo}:${file.path}`) : { ok: false, platforms: {}, best: null, error: '校验未通过，跳过加载' }
-		items.push({
+		return {
 			path: file.path,
 			size: buffer.length,
 			valid,
@@ -563,8 +619,8 @@ const analyzeRepo = async (options = {}) => {
 			probe: { ok: probe.ok, platforms: probe.platforms, best: probe.best },
 			score: capabilityScore(probe),
 			ms: Date.now() - startedAt,
-		})
-	}
+		}
+	})
 	items.sort((a, b) => b.score - a.score || Number(b.valid) - Number(a.valid))
 	const result = cacheSet(cacheKey, {
 		repo,
@@ -574,10 +630,13 @@ const analyzeRepo = async (options = {}) => {
 		stars: (meta && meta.stargazers_count) || 0,
 		updatedAt: (meta && meta.updated_at) || null,
 		at: Date.now(),
+		candidateTotal: Math.max(candidateTotal, items.length),
+		analyzedCount: items.length,
+		truncated: Math.max(candidateTotal, items.length) > items.length,
 		items,
 	})
-	try { attachAnalysis(repo, result) } catch (e) {}
-	return result
+	try { attachAnalysis(repo, result, { skipIfRemoved: existedBefore || skipIfMissing }) } catch (e) {}
+	return decorateAnalysis(result)
 }
 
 const originFile = () => path.join(config.sources.dir, '.github-origin.json')
@@ -676,6 +735,7 @@ const importItemsUnlocked = async (options = {}) => {
 	const origins = readOrigins()
 	for (const target of targets) {
 		const filePath = String(target.path || target)
+		const requestedLabel = target && target.label ? String(target.label).trim().slice(0, 80) : ''
 		try {
 			let buffer = null
 			let usedBranch = branch
@@ -695,7 +755,7 @@ const importItemsUnlocked = async (options = {}) => {
 			}
 			const header = scriptInfo.parseHeader(text)
 			const probe = await probeContent(text, `${repo}:${filePath}`)
-			const label = (probe.meta && probe.meta.name) || header.name || path.basename(filePath, '.js')
+			const label = requestedLabel || (probe.meta && probe.meta.name) || header.name || path.basename(filePath, '.js')
 			let savedName
 			await sourceService.withMutationLock(`source:${sources.sanitizeName(label) || label}`, () => {
 				const saved = uniqueName(label)
@@ -724,68 +784,6 @@ const importItemsUnlocked = async (options = {}) => {
 // The origin registry is read-modify-write. Serialize complete import batches
 // with pulls so concurrent requests cannot overwrite each other's tracking data.
 const importItems = options => sourceService.withMutationLock('github:origins', () => importItemsUnlocked(options))
-
-// 单个仓库：先分析，再把可用脚本逐个导入并登记来源。
-// 这是“检索结果”里每个仓库自己的拉取动作，不会影响其它仓库，
-// 也不会把检索结果批量自动导入。
-const importRepo = async (options = {}) => {
-	const repo = parseRepoRef(options.repo || options.input)
-	if (!repo) throw fail('请输入 owner/repo 或 GitHub 仓库链接', 400)
-	const analysis = await analyzeRepo({ repo, branch: options.branch || null })
-	const hashIndex = sourceHashIndex()
-	const imported = []
-	const failed = []
-	const skipped = []
-	const limit = Math.max(1, Number(options.limit) || config.github.autoImportLimit)
-	for (const item of analysis.items || []) {
-		if (imported.length >= limit) break
-		if (!item.valid || !item.probe || !item.probe.ok) {
-			skipped.push({ path: item.path, error: '脚本未通过可用性探测' })
-			continue
-		}
-		if ((item.score || 0) < config.github.autoImportMinScore) {
-			skipped.push({ path: item.path, error: '脚本评分低于自动导入阈值' })
-			continue
-		}
-		const label = (item.meta && item.meta.name) || item.path
-		const skip = alreadyImported(repo, item.path, label)
-		if (skip) {
-			skipped.push({ path: item.path, error: skip })
-			continue
-		}
-		try {
-			const result = await importItems({
-				repo,
-				branch: analysis.branch,
-				items: [{ path: item.path }],
-				dedupeHash: true,
-				hashIndex,
-			})
-			if (result.imported.length) {
-				const saved = result.imported[0]
-				imported.push(Object.assign({ repo }, saved))
-			}
-			const failure = (result.failed || [])[0]
-			if (failure) {
-				if (String(failure.error || '').includes('完全相同')) skipped.push(failure)
-				else failed.push(failure)
-			}
-		}
-		catch (error) {
-			failed.push({ path: item.path, error: (error && error.message) || '导入失败' })
-		}
-	}
-	return {
-		repo,
-		branch: analysis.branch,
-		analysisAt: Date.now(),
-		items: analysis.items || [],
-		imported,
-		skipped,
-		failed,
-		ok: imported.length > 0,
-	}
-}
 
 const pullUnlocked = async (options = {}) => {
 	const origins = pruneOrigins()
@@ -882,6 +880,27 @@ const harvest = {
 	skipped: 0,
 	failed: [],
 	notes: [],
+}
+
+// 检索缓存 15 分钟，自动导入不能每次点击都重新分析；5 分钟节流足够覆盖
+// “搜一次、补一次”的日常操作，又不会把 GitHub 接口额度打空。
+const AUTO_HARVEST_THROTTLE_MS = 5 * 60 * 1000
+let lastAutoHarvestAt = 0
+
+function scheduleAutoHarvest(items) {
+	if (!config.github.autoImport) return false
+	if (!Array.isArray(items) || !items.length) return false
+	if (harvest.running) return false
+	const at = Date.now()
+	if (at - lastAutoHarvestAt < AUTO_HARVEST_THROTTLE_MS) return false
+	lastAutoHarvestAt = at
+	Promise.resolve()
+		.then(() => autoHarvest(items))
+		.catch(error => {
+			harvest.running = false
+			harvest.failed.push({ repo: '-', error: (error && error.message) || '自动分析失败' })
+		})
+	return true
 }
 
 const harvestSnapshot = () => Object.assign({}, harvest, {
@@ -983,6 +1002,10 @@ const autoHarvest = async (repos = [], options = {}) => {
 				}
 			}
 		}
+		const importedNames = harvest.imported.map(item => item && item.name).filter(Boolean)
+		if (importedNames.length) {
+			try { require('./auto-pipeline').enqueue(importedNames) } catch (error) {}
+		}
 	}
 	finally {
 		harvest.running = false
@@ -991,6 +1014,120 @@ const autoHarvest = async (repos = [], options = {}) => {
 		harvest.currentScript = null
 	}
 	return harvestSnapshot()
+}
+
+// ---- 批量分析（只分析，不自动导入） ----
+// 用来替代“一个仓库一个仓库点分析”。任务在服务端串行跑，关掉弹窗或刷新
+// 页面都不会中断；前端只轮询进度，完成后再刷新收录列表。
+const batchAnalysis = {
+	running: false,
+	startedAt: 0,
+	finishedAt: 0,
+	totalRepos: 0,
+	repoIndex: 0,
+	currentRepo: null,
+	analyzed: [],
+	failed: [],
+	cancelled: false,
+}
+
+const batchAnalysisSnapshot = () => Object.assign({}, batchAnalysis, {
+	analyzed: batchAnalysis.analyzed.slice(),
+	failed: batchAnalysis.failed.slice(),
+})
+
+const startBatchAnalysis = (options = {}) => {
+	if (batchAnalysis.running) {
+		return Object.assign(batchAnalysisSnapshot(), {
+			started: false,
+			message: '已有分析任务正在运行，请稍候。',
+		})
+	}
+	const all = repoList()
+	let list
+	if (Array.isArray(options.repos)) {
+		const byName = new Map(all.map(item => [String(item.fullName || '').toLowerCase(), item]))
+		list = options.repos
+			.map(item => (typeof item === 'string' ? item : (item && item.fullName)))
+			.map(parseRepoRef)
+			.filter(Boolean)
+			.map(repo => {
+				const existing = byName.get(repo.toLowerCase())
+				return existing
+					? { fullName: existing.fullName, defaultBranch: existing.defaultBranch || null, fromRegistry: true }
+					: { fullName: repo, defaultBranch: null, fromRegistry: false }
+			})
+	}
+	else {
+		list = all
+			.filter(item => !options.onlyMissing || (!item.analysis && !item.analysisError))
+			.map(item => ({ fullName: item.fullName, defaultBranch: item.defaultBranch || null, fromRegistry: true }))
+	}
+	list = list.filter((item, index, arr) => item && item.fullName
+		&& arr.findIndex(other => other.fullName.toLowerCase() === item.fullName.toLowerCase()) === index)
+	if (!list.length) {
+		return Object.assign(batchAnalysisSnapshot(), {
+			started: false,
+			message: '没有需要分析的仓库。',
+		})
+	}
+	Object.assign(batchAnalysis, {
+		running: true,
+		startedAt: Date.now(),
+		finishedAt: 0,
+		totalRepos: list.length,
+		repoIndex: 0,
+		currentRepo: null,
+		analyzed: [],
+		failed: [],
+		cancelled: false,
+	})
+	Promise.resolve().then(async () => {
+		try {
+			for (const item of list) {
+				if (batchAnalysis.cancelled) break
+				batchAnalysis.repoIndex += 1
+				batchAnalysis.currentRepo = item.fullName
+				try {
+					const result = await analyzeRepo({ repo: item.fullName, branch: item.defaultBranch, skipIfMissing: item.fromRegistry })
+					batchAnalysis.analyzed.push({
+						repo: item.fullName,
+						items: (result.items || []).length,
+						usable: (result.items || []).filter(entry => entry.valid && entry.probe && entry.probe.ok).length,
+					})
+				}
+				catch (error) {
+					const message = (error && error.message) || '分析失败'
+					batchAnalysis.failed.push({ repo: item.fullName, error: message })
+					if (item.fromRegistry) {
+						try { recordAnalysisFailure(item.fullName, message) } catch (e) {}
+					}
+				}
+			}
+		}
+		finally {
+			batchAnalysis.running = false
+			batchAnalysis.finishedAt = Date.now()
+			batchAnalysis.currentRepo = null
+		}
+	}).catch(error => {
+		batchAnalysis.running = false
+		batchAnalysis.finishedAt = Date.now()
+		batchAnalysis.currentRepo = null
+		batchAnalysis.failed.push({ repo: '-', error: (error && error.message) || '批量分析失败' })
+	})
+	return Object.assign(batchAnalysisSnapshot(), {
+		started: true,
+		message: `已开始分析 ${list.length} 个仓库，后台顺序执行。`,
+	})
+}
+
+const stopBatchAnalysis = () => {
+	if (!batchAnalysis.running) {
+		return Object.assign(batchAnalysisSnapshot(), { stopped: false, message: '当前没有分析任务。' })
+	}
+	batchAnalysis.cancelled = true
+	return Object.assign(batchAnalysisSnapshot(), { stopped: true, message: '正在停止，当前仓库完成分析后停止。' })
 }
 
 const status = () => {
@@ -1003,6 +1140,9 @@ const status = () => {
 		lastResult: state.lastResult,
 		tracked: Object.keys(pruneOrigins()).length,
 		harvest: harvestSnapshot(),
+		analysis: batchAnalysisSnapshot(),
+		rate: githubClient.rateStatus(),
+		mirrors: (config.github.mirrors || []).length,
 	}
 }
 
@@ -1012,7 +1152,14 @@ const pullRepo = async (options = {}) => {
 	const origins = pruneOrigins()
 	const tracked = Object.keys(origins).filter(name => origins[name].repo === repo)
 	if (!tracked.length) {
-		return Object.assign({ mode: 'import', repo }, await importRepo({ repo, branch: options.branch }))
+		// An untracked repository is a discovery candidate, not a confirmation
+		// to import the whole repo. Return its analysis so the UI can show the
+		// script list and let the user choose exactly what to import.
+		const analysis = await analyzeRepo({ repo, branch: options.branch })
+		return Object.assign({ mode: 'analyze', repo }, analysis, {
+			ok: true,
+			message: '仓库未导入过，已返回脚本分析结果；请选择需要导入的脚本。',
+		})
 	}
 	const result = await pull({ repo, persist: false })
 	return Object.assign({ mode: 'pull', repo }, result, {
@@ -1065,22 +1212,39 @@ module.exports = {
 	discover,
 	analyzeRepo,
 	importItems,
-	importRepo,
 	pull,
 	pullRepo,
 	runPull,
 	runRepoPull,
 	status,
+	decorateAnalysis,
 	startAutoPull,
 	stopAutoPull,
 	setAuto,
 	parseRepoRef,
 	repoList,
 	removeRepo,
+	removeUnanalyzed,
+	recordAnalysisFailure,
+	startBatchAnalysis,
+	stopBatchAnalysis,
+	batchAnalysisSnapshot,
 	mergeRepoRegistry,
 	renameOrigin,
 	storedAnalysis,
 	harvestSnapshot,
 	autoHarvest,
-	__testing: { fetchDownload, probeContent },
+	__testing: {
+		fetchDownload,
+		probeContent,
+		rankJsFiles,
+		selectJsFiles,
+		requestJson,
+		attachAnalysis,
+		readRepoRegistry,
+		writeRepoRegistry,
+		downloadCandidates: githubClient.downloadCandidates,
+		rateStatus: githubClient.rateStatus,
+		resetRate: githubClient.resetRate,
+	},
 }

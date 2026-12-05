@@ -30,6 +30,8 @@ const search = async (keyword, page = 1, limit = 30) => {
 				'128k': item.FileHash,
 				'320k': item.HQFileHash || item.FileHash,
 				flac: item.SQFileHash || item.FileHash,
+				// ResFileHash 指向 55MB 左右的高码率文件（酷狗 detail 里标为 high/hires）。
+				hires: item.ResFileHash || item.SQFileHash || item.FileHash,
 				flac24bit: item.ResFileHash || item.FileHash,
 			},
 		})

@@ -64,12 +64,23 @@ const check = (url, duration, trace) => {
 		// a FLAC served from a URL without a .flac suffix is mislabeled MP3 by
 		// the response patcher, and the client refuses the Hi-Res switch.
 		if (/flac/i.test(type)) song.codec = 'flac'
+		// 部分 CDN 把 .flac 标成 audio/mpeg 或 octet-stream；URL 后缀仍是可靠信号，
+		// 否则下面的 MP3 码率回填会把无损文件误标成 320k，进而让客户端显示错误档位。
+		if (!song.codec && /\.flac(?:[?#]|$)/i.test(url)) song.codec = 'flac'
 		if (url.includes('qq.com'))
 			song.md5 = response.headers['server-md5']
 		else if (url.includes('xiami.net') || url.includes('qianqian.com'))
 			song.md5 = String(response.headers['etag'] || '').replace(/"/g, '').toLowerCase()
 		song.size = parseInt((response.headers['content-range'] || '').split('/').pop() || response.headers['content-length']) || 0
 		song.url = response.url.href
+		// 30 秒试听经常伪装成正常 200：文件只有几十 KB，但 duration 仍是整首歌。
+		// 用“文件大小 + 歌曲时长”反算实际码率，低于 24kbps 直接判为截断/试听，
+		// 不能把它交给客户端当成一首完整歌曲。
+		if (song.size && duration > 0) {
+			const seconds = duration > 1000 ? duration / 1000 : duration
+			const kbps = Math.round(song.size * 8 / seconds / 1000)
+			if (kbps < 24) return Promise.reject(new Error(`疑似试听/截断：文件仅约 ${kbps} kbps`))
+		}
 		// 不能只看 content-length 字符串是否严格等于 '8192'：CDN 常用 chunked、
 		// 压缩或返回更长的 range，一旦不等于就整段 decode 被跳过，song.br /
 		// song.level 全部丢失，hook.js 会把它回退成 128000/standard，客户端
@@ -83,6 +94,7 @@ const check = (url, duration, trace) => {
 			song.codec = decoded.codec
 			song.sampleRate = decoded.sampleRate
 			song.bitsPerSample = decoded.bitsPerSample
+			song.channels = decoded.channels
 			song.br = decoded.bitrate || null
 			// FLAC 的码率不是常量；用完整文件大小和歌曲时长估算，
 			// 这样 24bit/192kHz 母带不会被一律标成 999kbps/lossless。
@@ -91,22 +103,44 @@ const check = (url, duration, trace) => {
 				song.br = Math.round(song.size * 8 / seconds)
 			}
 			if (song.codec === 'flac') {
-				if (song.bitsPerSample >= 24 && song.sampleRate >= 176400) song.level = 'jymaster'
+				// 24bit/96kHz 的 FLAC 既满足 Hi-Res，也正好是客户端「高清臻音」
+				// (jyeffect) 的规格。之前这里只按位深/采样率映射到 hires，客户端
+				// 点「高清臻音」时收到 level=hires，就判定切档失败并继续显示
+				// Hi-Res。点名 jyeffect 且实测 ≥96kHz/24bit 时回显 jyeffect。
+				const askedJyeffect = String(wantedLevel || '').toLowerCase() === 'jyeffect'
+				// 沉浸环绕声（sky）按真实声道数认定：音源的 atmos 文件是 6 声道
+				// 16bit/44.1kHz，按位深会被判成 lossless，客户端就永远显示无损。
+				const askedSky = String(wantedLevel || '').toLowerCase() === 'sky'
+				if (askedSky && song.channels >= 6) song.level = 'sky'
+				else if (song.bitsPerSample >= 24 && song.sampleRate >= 176400) song.level = 'jymaster'
+				else if (askedJyeffect && song.bitsPerSample >= 24 && song.sampleRate >= 96000) song.level = 'jyeffect'
 				else if (song.bitsPerSample >= 24 && song.sampleRate >= 48000) song.level = 'hires'
 				else song.level = 'lossless'
 			}
 		}
-		if (!song.level && /flac/i.test(responseType)) {
-			// 响应声明是 FLAC 但 range 头不足以解析 STREAMINFO 时，至少按
-			// 无损标记，避免客户端拿到 standard/128k 的错误档位。
-			song.codec = song.codec || 'flac'
-			song.level = song.level || wantedLevel || 'lossless'
+		if (!song.level && song.codec === 'flac') {
+			// 响应声明/后缀是 FLAC 但 range 头不足以解析 STREAMINFO 时，按无损
+			// 保守标记；不再回填请求档位，避免把普通 FLAC 标成 hires/master。
+			song.level = 'lossless'
 			if (!song.br && song.size && duration > 0) {
 				const seconds = duration > 1000 ? duration / 1000 : duration
 				song.br = Math.round(song.size * 8 / seconds)
 			}
 		}
-		if (!song.level && wantedLevel) song.level = wantedLevel
+		if (!song.level) {
+			// MP3 的档位必须由实测码率决定。以前这里直接用 wantedLevel 兜底，
+			// 会把 128k MP3 标成 higher，客户端和日志都误以为切到了 192k。
+			if (song.codec === 'mp3' || /audio\/mpeg|octet-stream/i.test(responseType)) {
+				const seconds = duration > 0 ? (duration > 1000 ? duration / 1000 : duration) : 0
+				const kbps = song.br ? song.br / 1000 : (song.size && seconds ? Math.round(song.size * 8 / seconds / 1000) : 0)
+				if (kbps >= 320) song.level = '320k'
+				else if (kbps >= 256) song.level = '256k'
+				else if (kbps >= 192) song.level = '192k'
+				else if (kbps >= 128) song.level = '128k'
+				else if (kbps >= 64) song.level = '64k'
+				else if (kbps > 0) song.level = '32k'
+			}
+		}
 	})
 	.catch(() => {
 		if (response && typeof response.destroy === 'function') response.destroy()

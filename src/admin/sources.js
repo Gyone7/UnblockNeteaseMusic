@@ -15,7 +15,9 @@ const ensureDir = () => {
 
 // Keep the file inside the sources directory and force a .js extension.
 const sanitizeName = name => {
-	const base = path.basename(String(name || '').trim())
+	// Split on both separators so a Windows-style path behaves the same on Linux
+	// (path.basename only understands the host platform's separator).
+	const base = String(name || '').trim().split(/[\\/]/).pop()
 	if (!base || base === '.' || base === '..' || base.endsWith('.')) return null
 	const clean = base.replace(/[\\/:*?"<>|]/g, '_').replace(/^[.\s]+/, '').replace(/[. ]+$/, '_')
 	if (!clean) return null
@@ -42,14 +44,34 @@ const findSameContent = content => {
 	return null
 }
 
+// 归一化脚本正文：去掉开头的官方元数据注释（@name / @version 等）和所有空白。
+// 两份脚本只有头部版本号/描述不同、代码完全一致时，内容哈希不同但 bodyHash
+// 相同——这类“换皮重复”社区里很常见。
+const normalizeBody = text => {
+	let body = String(text == null ? '' : text).replace(/^\uFEFF/, '').trim()
+	for (let i = 0; i < 4; i += 1) {
+		const before = body
+		body = body.replace(/^\s*\/\*[\s\S]*?\*\/\s*/, '')
+		if (body === before) break
+	}
+	body = body.replace(/^(?:\s*\/\/[^\n]*(?:\n|$))+/, '')
+	body = body.replace(/\s+/g, ' ').trim()
+	return body
+}
+
+const bodyHashText = text => hashText(normalizeBody(text))
+const bodyHashFile = file => bodyHashText(fs.readFileSync(file, 'utf8'))
+
 // 返回重复组：同一份内容的多份文件，保留最早导入的那份。
-const duplicateGroups = () => {
+// options.fuzzy=true 时按 bodyHash 分组，用来抓“只改了版本号/描述”的重复。
+const duplicateGroups = (options = {}) => {
+	const fuzzy = Boolean(options && options.fuzzy)
 	const map = new Map()
 	let entriesList = []
 	try { entriesList = entries() } catch (error) { return [] }
 	for (const entry of entriesList) {
 		try {
-			const hash = hashFile(entry.path)
+			const hash = fuzzy ? bodyHashFile(entry.path) : hashFile(entry.path)
 			if (!map.has(hash)) map.set(hash, [])
 			map.get(hash).push(entry)
 		}
@@ -82,8 +104,8 @@ const forgetHealth = name => {
 }
 
 // 一键去重：多余的同内容文件移到 .disabled/dedupe-<时间>/，不直接删。
-const dedupe = () => {
-	const groups = duplicateGroups()
+const dedupe = (options = {}) => {
+	const groups = duplicateGroups(options)
 	const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 12)
 	const dest = path.join(disabledDir(), `dedupe-${stamp}`)
 	const moved = []
@@ -125,18 +147,6 @@ const removeMany = names => {
 	return { removed, failed }
 }
 
-// Returns the activated source name, or null when nothing is activated.
-const getActiveName = () => {
-	const d = dir()
-	const marker = path.join(d, '.active')
-	try {
-		const name = fs.readFileSync(marker, 'utf8').trim()
-		if (name && fs.existsSync(path.join(d, name))) return name
-	}
-	catch (error) {}
-	return null
-}
-
 const entries = () => {
 	const result = []
 	const d = dir()
@@ -149,20 +159,30 @@ const entries = () => {
 			})
 	}
 
-	// 已取消“启用某个音源”的设定：目录里所有 .js 都参与路由。
-	return result
-		.map(entry => Object.assign({}, entry, { active: true }))
-		.sort((a, b) => b.mtime - a.mtime)
-}
-
-// 兼容接口：优先 .active 标记，否则返回排序后的第一个音源。
-const activeEntry = () => {
-	const active = getActiveName()
-	const list = entries()
-	return (active && list.find(item => item.name === active)) || list[0] || null
+	// 已取消“启用/当前默认音源”的设定：目录里所有 .js 都参与路由。
+	return result.sort((a, b) => b.mtime - a.mtime)
 }
 
 const resolveEntry = name => entries().find(item => item.name === name) || null
+
+const displayNameCache = new Map()
+// The admin UI and the test reports should talk about the source by its
+// `@name` (the friendly name shown in "重命名"), never by the .js filename.
+const displayNameOf = name => {
+	const entry = typeof name === 'string' ? resolveEntry(name) : name
+	if (!entry) return String(name || '')
+	const cached = displayNameCache.get(entry.path)
+	if (cached && cached.mtime === entry.mtime) return cached.name
+	let friendly = null
+	try {
+		const header = scriptInfo.parseHeader(fs.readFileSync(entry.path, 'utf8').slice(0, 8192))
+		friendly = header && header.name ? String(header.name).trim() : null
+	}
+	catch (error) {}
+	const result = friendly || entry.name
+	displayNameCache.set(entry.path, { mtime: entry.mtime, name: result })
+	return result
+}
 
 // Lightweight health bookkeeping. It is written after a test run and read by the
 // runtime failover logic, so a broken source quietly loses priority.
@@ -251,15 +271,15 @@ const removeCapabilities = name => {
 	catch (error) {}
 }
 
-// Health first, then current source, then freshness. Untested sources go last so
-// a pile of freshly imported scripts does not push known-good ones down.
+// Health first, then freshness. Untested sources go last so a pile of freshly
+// imported scripts does not push known-good ones down.
 const sortedEntries = () => {
 	const health = readHealth()
 	const rate = entry => {
 		const record = health[entry.name]
 		return record && record.total ? record.rate : -1
 	}
-	return entries().sort((a, b) => rate(b) - rate(a) || Number(b.active) - Number(a.active) || b.mtime - a.mtime)
+	return entries().sort((a, b) => rate(b) - rate(a) || b.mtime - a.mtime)
 }
 
 // Reject files that cannot be a desktop LX custom source. The official format
@@ -306,26 +326,40 @@ const save = (name, content) => {
 	return clean
 }
 
-const selectFallbackActive = () => {
-	const remaining = sortedEntries()
-	const next = remaining.find(item => {
-		const record = healthOf(item.name)
-		return !record || record.ok !== false
-	}) || remaining[0]
-	const marker = path.join(dir(), '.active')
-	if (next) fs.writeFileSync(marker, next.name + '\n')
-	else {
-		try { fs.unlinkSync(marker) } catch (error) {}
+// URL-imported scripts often share a generic basename (`/api/script/lx?...`),
+// so prefer the script's own official @name and, when a different script already
+// occupies that filename, pick a free suffix instead of silently overwriting it.
+const suggestedName = content => {
+	const meta = scriptInfo.parseHeader(content)
+	if (!meta.name) return null
+	return sanitizeName(meta.name)
+}
+
+const uniqueName = (name, content) => {
+	const clean = sanitizeName(name)
+	if (!clean) return null
+	const entry = resolveEntry(clean)
+	if (!entry) return clean
+	// Same bytes mean the same source: keep the name so the duplicate check can
+	// report it by name instead of creating another copy.
+	try {
+		if (hashFile(entry.path) === hashText(content)) return clean
 	}
-	return next ? next.name : null
+	catch (error) {
+		return clean
+	}
+	const base = clean.replace(/\.js$/i, '')
+	for (let index = 2; index < 100; index += 1) {
+		const candidate = `${base}-${index}.js`
+		if (!resolveEntry(candidate)) return candidate
+	}
+	return clean
 }
 
 const remove = name => {
 	const entry = resolveEntry(name)
 	if (!entry) throw new Error('source not found')
-	const wasActive = getActiveName() === entry.name
 	fs.unlinkSync(entry.path)
-	if (wasActive) selectFallbackActive()
 	removeCapabilities(entry.name)
 	forgetHealth(entry.name)
 	return entry.name
@@ -340,9 +374,8 @@ const removeDisabled = name => {
 	return clean
 }
 
-// Rename the script file while keeping active/health state attached. The runtime
-// resolves the active source from `.active` on every request, so writing the new
-// filename there is enough for a running container to pick it up immediately.
+// Rename the script file while keeping health/capability state attached. All
+// sources participate in routing, so there is no active marker to migrate.
 const rename = (name, nextName) => {
 	const entry = resolveEntry(name)
 	if (!entry) throw new Error('source not found')
@@ -352,9 +385,7 @@ const rename = (name, nextName) => {
 	const target = path.join(dir(), clean)
 	if (fs.existsSync(target)) throw new Error('同名音源已存在: ' + clean)
 
-	const wasActive = getActiveName() === entry.name
 	fs.renameSync(entry.path, target)
-	if (wasActive) fs.writeFileSync(path.join(dir(), '.active'), clean + '\n')
 
 	const health = readHealth()
 	if (health[entry.name]) {
@@ -381,16 +412,7 @@ const rename = (name, nextName) => {
 	return clean
 }
 
-const activate = name => {
-	const entry = resolveEntry(name)
-	if (!entry) throw new Error('source not found')
-	ensureDir()
-	fs.writeFileSync(path.join(dir(), '.active'), entry.name + '\n')
-	return entry.name
-}
-
 // 停用而不是删除：测试不通过的音源移到 .disabled/，随时可以恢复。
-// 若停用的正好是当前音源，自动选一个最近测试可用的顶上，避免服务直接断掉。
 const disabledDir = () => path.join(dir(), '.disabled')
 
 const listDisabled = () => {
@@ -412,11 +434,9 @@ const disable = name => {
 	fs.mkdirSync(disabledDir(), { recursive: true })
 	if (fs.existsSync(target)) throw new Error('停用目录已有同名文件: ' + entry.name)
 
-	const wasActive = getActiveName() === entry.name
 	fs.renameSync(entry.path, target)
 	removeCapabilities(entry.name)
 
-	if (wasActive) selectFallbackActive()
 	return entry.name
 }
 
@@ -433,8 +453,9 @@ const enable = name => {
 }
 
 module.exports = {
-	dir, ensureDir, sanitizeName, getActiveName, entries, sortedEntries, activeEntry, resolveEntry,
-	validateSourceContent, save, remove, removeDisabled, removeMany, rename, activate, readHealth, recordHealth, healthOf, forgetHealth,
+	dir, ensureDir, sanitizeName, entries, sortedEntries, resolveEntry,
+	displayNameOf,
+	validateSourceContent, save, remove, removeDisabled, removeMany, rename, readHealth, recordHealth, healthOf, forgetHealth,
 	readCapabilities, capabilitiesOf, recordCapabilities, removeCapabilities, disabledDir, listDisabled,
-	disable, enable, duplicateGroups, dedupe, hashText,
+	disable, enable, duplicateGroups, dedupe, hashText, bodyHashText, suggestedName, uniqueName,
 }

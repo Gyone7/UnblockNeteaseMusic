@@ -1,5 +1,36 @@
 const request = require('../../../request')
 const { decodeName, formatSinger, toNumber } = require('../utils')
+const { parseSizeToMB } = require('../size')
+
+// 酷我搜索的 N_MINFO 字段自带各档大小，参考项目直接在搜索阶段解析，
+// 不需要额外请求。level 5 位数字与档位的对应关系保持一致。
+const QUALITY_BY_BITRATE = {
+	20900: 'master',
+	20501: 'atmos_plus',
+	20201: 'atmos',
+	4000: 'hires',
+	2000: 'flac',
+	320: '320k',
+	128: '128k',
+}
+
+const parseMinfo = minfo => {
+	const types = []
+	const _types = {}
+	String(minfo || '').split(';').forEach(segment => {
+		const match = segment.match(/level:(\w+),bitrate:(\d+),format:(\w+),size:([\w.]+)/)
+		if (!match) return
+		const quality = QUALITY_BY_BITRATE[match[2]]
+		if (!quality) return
+		const size = match[4] ? match[4].toUpperCase() : null
+		const mb = parseSizeToMB(size)
+		types.push({ type: quality, size, mb })
+		_types[quality] = { size, mb }
+	})
+	// 参考项目会 reverse，让高码率档位排在前面。
+	types.reverse()
+	return { types, _types }
+}
 
 // Tolerate both plain JSON and a JSONP wrapper.
 const parseBody = text => {
@@ -30,6 +61,7 @@ const search = async (keyword, page = 1, limit = 30) => {
 	lists.forEach(item => {
 		const rid = String(item.MUSICRID || '').replace('MUSIC_', '')
 		if (!rid) return
+		const { types, _types } = parseMinfo(item.N_MINFO)
 		result.push({
 			source: 'kw',
 			name: decodeName(item.SONGNAME),
@@ -38,9 +70,11 @@ const search = async (keyword, page = 1, limit = 30) => {
 			interval: toNumber(item.DURATION),
 			songmid: rid,
 			songId: rid,
+			types,
+			_types,
 		})
 	})
 	return result
 }
 
-module.exports = { search }
+module.exports = { search, parseMinfo }

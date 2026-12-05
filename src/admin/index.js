@@ -9,15 +9,16 @@ const metrics = require('../metrics')
 const sources = require('./sources')
 const sourceService = require('./source-service')
 const tester = require('./tester')
+const autoPipeline = require('./auto-pipeline')
 const testResults = require('./test-results')
 const github = require('./github')
 const logs = require('./logs')
 const runtimeHealth = require('../provider/lx/runtime-health')
-const platformHealth = require('../provider/lx/platform-health')
-const cellHealth = require('../provider/lx/cell-health')
+const qualityHealth = require('../provider/lx/quality-health')
 const urlCache = require('../provider/lx/url-cache')
 const updates = require('./updates')
 const scheduler = require('./scheduler')
+const qualityProbe = require('./quality-probe')
 const routingConfig = require('../routing-config')
 const quality = require('../provider/lx/quality')
 
@@ -69,41 +70,19 @@ const json = (res, code, data) => {
 
 // 音质元数据单一来源：rank 取自 provider/lx/quality.js 的 QUALITY_RANK（前后端
 // 不再各自硬编码一份），label 是 UI 呈现文本，收敛在后端下发给前端。
-const QUALITY_LABEL = {
-	'32k': '32k', '64k': '64k', '128k': '128k', '192k': '192k', '256k': '256k', '320k': '320k',
-	flac: '无损', flac24bit: '24bit', '24bit': '24bit', jyeffect: '高清臻音',
-	atmos: '空间音频', atmos_plus: '全景声', sky: '沉浸环绕', vivid: '全景声',
-	hires: 'Hi-Res', master: '母带', jymaster: '母带',
-}
-
-// 路由策略下拉框的呈现文案（与音质 badge 的短标签不同，独立一份）。
-const FLOOR_LABEL = {
-	'128k': '128k 及以上',
-	'192k': '192k 及以上',
-	'320k': '320k 及以上',
-	flac: 'FLAC 及以上',
-	flac24bit: 'FLAC 24bit 及以上',
-	hires: 'Hi-Res 及以上',
-	jymaster: '母带（master）',
-}
-const PREFERENCE_LABEL = {
-	follow: '跟随客户端请求',
-	flac: '无损请求优先 FLAC',
-	hires: '无损请求优先 Hi-Res',
-	master: '无损请求优先母带',
-}
+// 音质展示名统一由 quality.js 维护（与参考项目 QUALITY_LABELS 对齐），
+// 管理台不再维护第二份，避免新增档位时前端缺中文名。
+const QUALITY_LABEL = quality.QUALITY_LABELS
 
 // Docker health probes must stay cheap. Do not call tester/update/probe here:
 // /health is liveness, not a source test.
 const healthPayload = () => {
-	const activeName = sources.getActiveName()
 	let sourceCount = 0
 	try { sourceCount = sources.entries().length } catch (error) {}
 	return {
 		ok: true,
 		status: 'ok',
 		uptimeSec: Math.round(process.uptime()),
-		activeSource: activeName,
 		sourceCount,
 		updateCheck: scheduler.snapshot(),
 		now: new Date().toISOString(),
@@ -111,18 +90,17 @@ const healthPayload = () => {
 }
 
 const statePayload = () => {
-	const activeName = (sources.activeEntry() || {}).name || null
 	const entries = sources.sortedEntries()
 	const health = sources.readHealth()
-	const runtime = runtimeHealth.snapshot(entries.map(entry => entry.name), { active: activeName, health })
+	const runtime = runtimeHealth.snapshot(entries.map(entry => entry.name), { health })
 	return {
-		active: activeName,
-		allActive: true,
+		adminPort: config.admin.port,
+		proxyPort: String(config.proxy.port || '').split(':')[0],
 		sources: entries.map(entry => {
 			const meta = updates.metaOf(entry.name) || {}
 			const capabilities = sources.capabilitiesOf(entry.name)
 			return Object.assign({
-				name: entry.name, size: entry.size, mtime: entry.mtime, active: entry.active,
+				name: entry.name, size: entry.size, mtime: entry.mtime,
 				displayName: meta.name || entry.name,
 				description: meta.description || null,
 				author: meta.author || null,
@@ -136,34 +114,24 @@ const statePayload = () => {
 		platforms: tester.PLATFORMS.map(code => ({ code, name: tester.PLATFORM_NAMES[code] || code })),
 		qualities: tester.QUALITIES,
 		runtime,
-		// Platform-level routing order learned from real playback results.
-		platformOrder: platformHealth.getOrder(tester.PLATFORMS),
-		platformRouting: platformHealth.snapshot(tester.PLATFORMS),
-		platformConfig: platformHealth.CONFIG,
+		// Source×quality bans: the only routing exclusion in the admin UI.
+		qualityBans: qualityHealth.snapshot(),
+		qualityProbe: qualityProbe.status(),
 		disabled: sources.listDisabled(),
+		// 导入后的自动流水线状态：前端据此显示“解析中 / 体检中 / 待复测 / 已隔离”。
+		auto: autoPipeline.snapshot(),
 		runtimeConfig: Object.assign({}, runtimeHealth.CONFIG, {
 			urlCacheTtlMs: urlCache.TTL,
 			maxAttempts: config.switch.maxAttempts,
 			maxPerSource: config.switch.sourceTries,
 		}),
-		// 路由策略与格子冷却快照：前端取链路由页与音源卡片此前读 null，功能降级。
 		routingConfig: routingConfig.publicSnapshot(),
-		cells: cellHealth.snapshot(),
 		// 音质元数据：rank/label/order 单一来源，前端不再硬编码排序与中文名。
 		qualityMeta: {
 			rank: quality.QUALITY_RANK,
 			label: QUALITY_LABEL,
 			order: Object.keys(quality.QUALITY_RANK)
 				.sort((a, b) => (quality.QUALITY_RANK[a] - quality.QUALITY_RANK[b]) || a.localeCompare(b)),
-		},
-		// 路由策略下拉框选项：值来自 routing-config 的权威列表，文案由后端提供。
-		routingOptions: {
-			floors: [{ value: '', label: '不限制' }].concat(
-				routingConfig.QUALITY_FLOORS.map(value => ({ value, label: FLOOR_LABEL[value] || value }))
-			),
-			preferences: routingConfig.QUALITY_PREFERENCES.map(value => ({
-				value, label: PREFERENCE_LABEL[value] || value,
-			})),
 		},
 	}
 }
@@ -234,14 +202,22 @@ for (const [pathname, asset] of ASSET_FILES) {
 
 on('GET', '/api/state', ({ res }) => json(res, 200, statePayload()))
 
-on('GET', '/api/platform/order', ({ res }) =>
-	json(res, 200, { ok: true, order: platformHealth.getOrder(tester.PLATFORMS) })
+// ---- Source×platform×quality bans ----
+on('GET', '/api/quality-bans', ({ res }) =>
+	json(res, 200, Object.assign({ ok: true }, qualityHealth.snapshot()))
 )
 
-on('POST', '/api/platform/order', async ({ req, res }) => {
+on('POST', '/api/quality-bans/reset', async ({ req, res }) => {
 	const body = await readJson(req)
-	const order = platformHealth.setOrder(body.order || [])
-	return json(res, 200, { ok: true, order, state: statePayload() })
+	qualityHealth.reset(body.source || null, body.platform || null, body.quality || null)
+	return json(res, 200, { ok: true, state: statePayload() })
+})
+
+on('POST', '/api/quality-bans/probe', async ({ req, res }) => {
+	const body = await readJson(req)
+	if (!body.source || !body.quality) return json(res, 400, { ok: false, error: 'source and quality are required' })
+	const result = await tester.probeQuality(body.source, body.platform || null, body.quality, { sourceTimeout: body.sourceTimeout })
+	return json(res, 200, { ok: true, result, state: statePayload() })
 })
 
 // ---- GitHub 音源发现 / 分析 / 导入 / 定时拉取 ----
@@ -262,9 +238,27 @@ on('GET', '/api/github/repos', ({ res }) => {
 
 on('POST', '/api/github/repos/remove', async ({ req, res }) => {
 	const body = await readJson(req)
-	if (!body.repo) return json(res, 400, { ok: false, error: '缺少 repo' })
-	github.removeRepo(body.repo)
-	return json(res, 200, { ok: true, total: github.repoList().length })
+	const names = Array.isArray(body.repos) ? body.repos : (body.repo ? [body.repo] : [])
+	if (!names.length) return json(res, 400, { ok: false, error: '缺少 repo' })
+	let removed = 0
+	for (const name of names) removed += github.removeRepo(name).removed
+	return json(res, 200, { ok: true, removed, total: github.repoList().length })
+})
+
+on('POST', '/api/github/repos/remove-unanalyzed', ({ res }) => {
+	const result = github.removeUnanalyzed()
+	return json(res, 200, Object.assign({ ok: true, total: github.repoList().length }, result))
+})
+
+on('POST', '/api/github/repos/analyze-all', async ({ req, res }) => {
+	const body = await readJson(req)
+	const result = github.startBatchAnalysis(body || {})
+	return json(res, 200, Object.assign({ ok: true, status: github.status() }, result))
+})
+
+on('POST', '/api/github/repos/analyze-all/stop', ({ res }) => {
+	const result = github.stopBatchAnalysis()
+	return json(res, 200, Object.assign({ ok: true, status: github.status() }, result))
 })
 
 on('POST', '/api/github/analyze', async ({ req, res }) => {
@@ -277,7 +271,7 @@ on('POST', '/api/github/analyze', async ({ req, res }) => {
 	catch (error) {
 		// 网络/限流失效时退回登记簿里上次的分析结果，保证按钮永远有反馈
 		const stored = github.storedAnalysis(body.repo)
-		if (stored) return json(res, 200, Object.assign({ ok: true, stale: true, warn: (error && error.message) || '分析失败' }, stored))
+		if (stored) return json(res, 200, Object.assign({ ok: true, stale: true, warn: (error && error.message) || '分析失败' }, github.decorateAnalysis(stored)))
 		throw error
 	}
 })
@@ -288,6 +282,8 @@ on('POST', '/api/github/import', async ({ req, res }) => {
 		return json(res, 400, { ok: false, error: '缺少 repo 或待导入脚本' })
 	}
 	const result = await github.importItems(body)
+	const imported = (result.imported || []).map(item => item.name).filter(Boolean)
+	if (imported.length) autoPipeline.enqueue(imported)
 	return json(res, 200, Object.assign({ state: statePayload() }, result))
 })
 
@@ -310,9 +306,6 @@ on('POST', '/api/github/auto', async ({ req, res }) => {
 })
 
 // ---- 音源管理 ----
-on('GET', '/api/sources/disabled', ({ res }) =>
-	json(res, 200, { ok: true, items: sources.listDisabled() })
-)
 
 const batchNames = body => {
 	const names = (Array.isArray(body.names) ? body.names : [body.name]).filter(name => typeof name === 'string' && name)
@@ -336,6 +329,7 @@ on('POST', '/api/sources/enable', async ({ req, res }) => {
 		try { enabled.push(sourceService.enableSource(name)) }
 		catch (error) { failed.push({ name, error: (error && error.message) || '恢复失败' }) }
 	}
+	if (enabled.length) autoPipeline.enqueue(enabled)
 	return json(res, 200, { ok: enabled.length > 0, enabled, failed, state: statePayload() })
 })
 
@@ -370,7 +364,10 @@ on('POST', '/api/sources/update', async ({ req, res }) => {
 	if (!body.name) return json(res, 400, { ok: false, error: '缺少音源名称' })
 	try {
 		const result = await updates.applyUpdate(body.name)
-		if (result.ok) urlCache.clear()
+		if (result.ok) {
+			urlCache.clear()
+			autoPipeline.enqueue([body.name])
+		}
 		return json(res, 200, Object.assign({ state: statePayload() }, result))
 	}
 	catch (error) {
@@ -383,6 +380,7 @@ on('PUT', '/api/sources', async ({ query, req, res }) => {
 	const body = await readBody(req)
 	try {
 		const result = sourceService.importSource(name, body)
+		autoPipeline.enqueue([result.name])
 		return json(res, 200, { ok: true, ...result, meta: updates.metaOf(result.name), state: statePayload() })
 	}
 	catch (error) {
@@ -397,7 +395,6 @@ on('POST', '/api/sources/import-url', async ({ req, res }) => {
 	const results = []
 	for (const raw of urls) {
 		try {
-			const name = body.name || filenameFromUrl(raw)
 			const target = importableUrl(raw)
 			if (!target) throw new Error('仅支持 http/https 导入地址')
 			const response = await updates.fetchPublicText(target, {
@@ -407,6 +404,10 @@ on('POST', '/api/sources/import-url', async ({ req, res }) => {
 			})
 			const text = response.text
 			if (!text || text.length < 10) throw new Error('响应内容为空')
+			// Derive the filename from the script's @name (falling back to the URL
+			// path) and never overwrite an unrelated script that shares it.
+			const requested = body.name || sources.suggestedName(text) || filenameFromUrl(raw)
+			const name = body.name ? requested : (sources.uniqueName(requested, text) || requested)
 			const result = sourceService.importSource(name, text)
 			results.push({ url: raw, ok: true, ...result, meta: updates.metaOf(result.name) })
 		}
@@ -414,15 +415,9 @@ on('POST', '/api/sources/import-url', async ({ req, res }) => {
 			results.push({ url: raw, ok: false, error: error && error.message })
 		}
 	}
+	const imported = results.filter(item => item.ok && item.name).map(item => item.name)
+	if (imported.length) autoPipeline.enqueue(imported)
 	return json(res, 200, { ok: results.some(item => item.ok), results, state: statePayload() })
-})
-
-on('POST', '/api/sources/activate', async ({ req, res }) => {
-	const body = await readJson(req)
-	const target = sources.resolveEntry(body.name)
-	if (!target) return json(res, 404, { ok: false, error: '音源不存在: ' + body.name })
-	const active = sources.activate(body.name)
-	return json(res, 200, { ok: true, active, state: statePayload() })
 })
 
 on('POST', '/api/sources/rename', async ({ req, res }) => {
@@ -461,22 +456,13 @@ on('POST', '/api/sources/dedupe', ({ res }) => {
 	return json(res, 200, Object.assign({ ok: true }, result, { state: statePayload() }))
 })
 
-// ---- 冷却 / 熔断重置 ----
-// 无 source：清空格子冷却 + 音源熔断 + 平台冷却（不动手动平台顺序）。
-// 有 source：只重置该音源的格子冷却与熔断。
+// ---- Source×platform×quality ban reset ----
+// No source: clear every ban. With source: clear every banned cell of that
+// source. `platform` narrows it to that platform; `quality` to one cell.
 on('POST', '/api/cells/reset', async ({ req, res }) => {
 	const body = await readJson(req)
 	const source = body.source || body.name || null
-	if (!source) {
-		cellHealth.reset()
-		sources.sortedEntries().forEach(entry => runtimeHealth.reset(entry.name))
-		platformHealth.reset()
-	}
-	else {
-		cellHealth.reset(source, body.platform || null, body.quality || null)
-		runtimeHealth.reset(source)
-		platformHealth.removeSource(source)
-	}
+	qualityHealth.reset(source, body.platform || null, body.quality || null)
 	return json(res, 200, { ok: true, state: statePayload() })
 })
 
@@ -619,7 +605,12 @@ on('GET', '/api/test/stream', async ({ query, req, res }) => {
 		'Connection': 'keep-alive',
 	})
 	const requestedTimeout = Number(q.totalTimeout)
-	const totalTimeout = Number.isFinite(requestedTimeout) ? Math.max(1000, Math.min(300000, requestedTimeout)) : 180000
+	// An all-source sweep now runs each source's platforms serially at a
+	// rate-limit-safe pace. Ten sources can legitimately take ~3 minutes when
+	// several upstreams hit their 12s timeout, so leave a little more room than
+	// the old single-source default without weakening the per-source cap.
+	const fallbackTimeout = (q.source || 'all') === 'all' ? 240000 : 180000
+	const totalTimeout = Number.isFinite(requestedTimeout) ? Math.max(1000, Math.min(300000, requestedTimeout)) : fallbackTimeout
 	const control = { aborted: false }
 	token.control = control
 	let finished = false
@@ -657,13 +648,12 @@ on('GET', '/api/test/stream', async ({ query, req, res }) => {
 	}
 	res.on('close', onClose)
 	const options = {
-		scope: q.source || 'active',
+		scope: q.source || 'all',
 		platform: q.platform || 'all',
 		quality: q.quality || 'all',
 		keyword: q.keyword || '晴天',
 		keywordWy: q.keywordWy || '十年',
 		totalTimeout,
-		skipCooling: q.skipCooling !== 'false' && q.force !== 'true',
 		concurrency: Math.max(1, Math.min(16, Number(q.concurrency) || 6)),
 	}
 	try {
@@ -710,7 +700,10 @@ const start = () =>
 		const server = http.createServer(handle)
 		server.on('error', reject)
 		server.listen(adminConfig.port, adminConfig.bind, () => {
+			try { sourceService.reconcileTestResults() } catch (error) {}
 			scheduler.start()
+			qualityProbe.start()
+			try { autoPipeline.start() } catch (error) {}
 			try { github.startAutoPull() } catch (error) {}
 			console.log(`LX admin UI running @ http://${adminConfig.bind}:${adminConfig.port}`)
 			resolve(server)

@@ -98,7 +98,11 @@ const proxy = {
 				.then(() => proxy.mitm.request(ctx))
 				.then(() => hook.request.after(ctx))
 				.then(() => proxy.mitm.response(ctx))
-				.catch(() => {
+				.catch(error => {
+					ctx.error = error
+					// 已经改写并缓存到 body 的响应优先发送，避免因为后续日志/头处理
+					// 异常把整段响应丢掉（客户端会表现为空响应、歌单灰、音质不可选）。
+					if (ctx.proxyRes && ctx.proxyRes.body !== undefined) return proxy.mitm.response(ctx)
 					if (hook.request.fallback(ctx)) return proxy.mitm.response(ctx)
 					return proxy.mitm.close(ctx)
 				})
@@ -207,11 +211,16 @@ const proxy = {
 		}),
 		response: ctx => {
 			const {res, proxyRes} = ctx
+			if (!proxyRes) {
+				res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' })
+				res.end('upstream response missing')
+				return
+			}
 			proxyRes.on('error', () => proxy.abort(proxyRes.socket, 'proxyRes'))
 			// body 阶段也按空闲超时释放 socket；持续传输的正常音频/大文件不会误伤。
-			if (typeof proxyRes.setTimeout === 'function') proxyRes.setTimeout(config.proxy.connectTimeoutMs, () => proxyRes.destroy(Object.assign(new Error('upstream body timeout'), {code: 'ETIMEDOUT'})))
-			res.writeHead(proxyRes.statusCode, proxyRes.headers)
-			if (proxyRes.readable) {
+			if (proxyRes.socket && typeof proxyRes.setTimeout === 'function') proxyRes.setTimeout(config.proxy.connectTimeoutMs, () => proxyRes.destroy(Object.assign(new Error('upstream body timeout'), {code: 'ETIMEDOUT'})))
+			if (proxyRes.readable && proxyRes.body === undefined) {
+				res.writeHead(proxyRes.statusCode, proxyRes.headers)
 				const capture = responseCapture(ctx)
 				const tap = new Transform({
 					transform(chunk, encoding, callback) {
@@ -229,7 +238,19 @@ const proxy = {
 				const capture = responseCapture(ctx)
 				capture.push(proxyRes.body)
 				capture.finish()
-				res.end(proxyRes.body)
+				// 改写后的 JSON 长度通常和上游 Content-Length 不一致（去掉了
+				// 16 位 id 的引号）。必须重算长度，否则客户端按旧长度读取会
+				// 提前断开，表现为歌单灰、音质菜单不可用。
+				const body = Buffer.isBuffer(proxyRes.body)
+					? proxyRes.body
+					: Buffer.from(proxyRes.body == null ? '' : String(proxyRes.body))
+				const headers = Object.assign({}, proxyRes.headers)
+				for (const key of Object.keys(headers)) {
+					if (/^(content-length|transfer-encoding|content-encoding)$/i.test(key)) delete headers[key]
+				}
+				headers['content-length'] = String(body.length)
+				res.writeHead(proxyRes.statusCode, headers)
+				res.end(body)
 			}
 		},
 		close: ctx => {
@@ -360,6 +381,26 @@ const isNeteaseHost = req => {
 
 // 启动保护：音源还没完成 inited 时，播放取链直接失败，避免客户端拿到
 // 网易的 30 秒试听并写进本地缓存。普通接口不受影响。
+//
+// 但容器刚重启时音源初始化通常只要一两秒，直接回 503 会被客户端当成「不可播」
+// 并把歌单标灰。所以先短暂等待初始化完成，只有超过等待上限仍没就绪才回 503。
+const STARTUP_GUARD_WAIT_MS = () => {
+	const value = Number(process.env.LX_STARTUP_GUARD_WAIT_MS)
+	return Number.isFinite(value) && value >= 0 ? value : 8000
+}
+const STARTUP_GUARD_POLL_MS = 100
+const waitForStartup = () => {
+	const deadline = Date.now() + STARTUP_GUARD_WAIT_MS()
+	return new Promise(resolve => {
+		const tick = () => {
+			if (server.startup.ready) return resolve(true)
+			if (Date.now() >= deadline) return resolve(false)
+			const timer = setTimeout(tick, STARTUP_GUARD_POLL_MS)
+			if (timer && typeof timer.unref === 'function') timer.unref()
+		}
+		tick()
+	})
+}
 proxy.requireReady = ctx => {
 	const {req, res, socket} = ctx
 	if (!req || req.url === '/proxy.pac') return
@@ -368,34 +409,42 @@ proxy.requireReady = ctx => {
 	try { pathname = parse(req.url).pathname || req.url } catch (error) {}
 	if (!startup.shouldGuard(server.startup.ready, pathname)) return
 
-	logs.add({
-		kind: 'blocked',
-		outcome: 'blocked',
-		status: 503,
-		path: pathname,
-		host: String(req.headers.host || '').split(':')[0],
-		source: null,
-		ok: false,
-		error: '音源初始化中，已返回 503',
-		ms: 0,
-		attempts: 0,
-		triedSources: [],
-	})
+	return waitForStartup().then(ready => {
+		if (ready) {
+			// 等到音源就绪，交给正常流程改写；打一行日志便于排查冷启动。
+			console.log('startup guard released', pathname)
+			return
+		}
 
-	const message = '音源正在初始化，请稍后重试。'
-	if (socket) {
-		socket.write('HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n' + message)
-		socket.end()
-	}
-	else if (res) {
-		res.writeHead(503, {
-			'Content-Type': 'application/json; charset=utf-8',
-			'Cache-Control': 'no-store',
-			'Connection': 'close',
+		logs.add({
+			kind: 'blocked',
+			outcome: 'blocked',
+			status: 503,
+			path: pathname,
+			host: String(req.headers.host || '').split(':')[0],
+			source: null,
+			ok: false,
+			error: '音源初始化中，已返回 503',
+			ms: 0,
+			attempts: 0,
+			triedSources: [],
 		})
-		res.end(JSON.stringify({code: 503, message}))
-	}
-	return Promise.reject(ctx.error = 'startup-guard')
+
+		const message = '音源正在初始化，请稍后重试。'
+		if (socket) {
+			socket.write('HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n' + message)
+			socket.end()
+		}
+		else if (res) {
+			res.writeHead(503, {
+				'Content-Type': 'application/json; charset=utf-8',
+				'Cache-Control': 'no-store',
+				'Connection': 'close',
+			})
+			res.end(JSON.stringify({code: 503, message}))
+		}
+		return Promise.reject(ctx.error = 'startup-guard')
+	})
 }
 
 // With no imported/activated LX source, the proxy has nothing useful to do.

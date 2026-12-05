@@ -8,10 +8,10 @@ const dir = () => config.sources.dir
 const stateFile = () => path.join(dir(), '.runtime-health.json')
 
 const CONFIG = {
+	get enabled() { return config.circuit.enabled },
 	get failureThreshold() { return Math.max(1, Math.round(config.circuit.failures)) },
 	get baseCooldownMs() { return config.circuit.cooldownMs },
 	get maxCooldownMs() { return Math.max(config.circuit.cooldownMs, config.circuit.maxCooldownMs) },
-	get activeBias() { return config.circuit.activeBias },
 	get priorWeight() { return 3 },
 	get halfLifeMs() { return 30 * 60 * 1000 },
 }
@@ -122,7 +122,7 @@ const scoreInfo = (record, seed) => {
 
 const scoreOf = (record, seed) => scoreInfo(record, seed).score
 
-const isOpen = record => record.circuit === 'open' && Date.now() < record.openUntil
+const isOpen = record => CONFIG.enabled && record.circuit === 'open' && Date.now() < record.openUntil
 
 const invalidatePermits = record => {
 	record.epoch = (record.epoch || 1) + 1
@@ -134,6 +134,20 @@ const invalidatePermits = record => {
 
 const transitionExpired = name => {
 	const record = recordOf(name)
+	// With the circuit disabled, old persisted open/half-open states must not keep
+	// a source out of routing after a restart or a config toggle.
+	if (!CONFIG.enabled) {
+		if (record.circuit !== 'closed') {
+			record.circuit = 'closed'
+			record.openUntil = 0
+			record.cooldownMs = 0
+			record.opens = 0
+			record.halfOpenAttempts = 0
+			invalidatePermits(record)
+			save()
+		}
+		return record
+	}
 	if (record.circuit === 'open' && Date.now() >= record.openUntil) {
 		record.circuit = 'half-open'
 		invalidatePermits(record)
@@ -255,7 +269,7 @@ const recordFailure = (name, detail, explicitToken) => {
 	record.avgLatencyMs = record.avgLatencyMs
 		? Math.round(record.avgLatencyMs * 0.7 + latency * 0.3)
 		: latency
-	if (record.circuit === 'half-open' || record.consecutiveFailures >= CONFIG.failureThreshold) {
+	if (CONFIG.enabled && (record.circuit === 'half-open' || record.consecutiveFailures >= CONFIG.failureThreshold)) {
 		openCircuit(record)
 	}
 	save()
@@ -289,7 +303,6 @@ const snapshotOne = name => {
 }
 
 const snapshot = (names, options) => {
-	const active = options && options.active
 	const health = (options && options.health) || {}
 	const list = names || Object.keys(state)
 	const result = {}
@@ -299,13 +312,11 @@ const snapshot = (names, options) => {
 		const seed = manual && manual.total ? Number(manual.rate) : 0.5
 		const info = scoreInfo(record, seed)
 		result[name] = Object.assign(snapshotOne(name), {
-			score: Math.round((info.score + (name === active ? CONFIG.activeBias : 0)) * 1000) / 1000,
+			score: Math.round(info.score * 1000) / 1000,
 			successRate: Math.round(info.successRate * 1000) / 1000,
 			prior: info.prior,
 			latencyPenalty: Math.round(info.latencyPenalty * 1000) / 1000,
 			recencyWeight: Math.round(info.recencyWeight * 1000) / 1000,
-			active: name === active,
-			activeBias: name === active ? CONFIG.activeBias : 0,
 			available: !isOpen(record),
 			manualRate: manual && manual.total ? manual.rate : null,
 		})
@@ -314,7 +325,6 @@ const snapshot = (names, options) => {
 }
 
 const rank = (names, options) => {
-	const active = options && options.active
 	const health = (options && options.health) || {}
 	return (names || Object.keys(state)).map(name => {
 		const record = transitionExpired(name)
@@ -322,13 +332,11 @@ const rank = (names, options) => {
 		const seed = manual && manual.total ? Number(manual.rate) : 0.5
 		const info = scoreInfo(record, seed)
 		const open = isOpen(record)
-		const activeBias = name === active ? CONFIG.activeBias : 0
 		return {
 			name,
 			file: name,
-			score: info.score + activeBias,
+			score: info.score,
 			baseScore: info.score,
-			activeBias,
 			successRate: info.successRate,
 			prior: info.prior,
 			latencyPenalty: info.latencyPenalty,

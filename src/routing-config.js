@@ -33,14 +33,6 @@ const COOLDOWNS = {
 	runtimeFailures: { min: 1, max: 20, integer: true },
 	runtimeBaseMs: { min: 1000, max: 3600000, integer: true },
 	runtimeMaxMs: { min: 1000, max: 7200000, integer: true },
-	cellFailures: { min: 1, max: 20, integer: true },
-	cellCooldownMs: { min: 1000, max: 3600000, integer: true },
-	cellBlockedMs: { min: 1000, max: 3600000, integer: true },
-	cellBlockedMaxMs: { min: 1000, max: 7200000, integer: true },
-	cellRateMax: { min: 1, max: 60, integer: true },
-	cellRateWindowMs: { min: 1000, max: 3600000, integer: true },
-	platformFailures: { min: 2, max: 30, integer: true },
-	platformCooldownMs: { min: 1000, max: 3600000, integer: true },
 }
 
 const BASE_BUDGETS = {
@@ -63,14 +55,6 @@ const BASE_COOLDOWNS = {
 	runtimeFailures: 3,
 	runtimeBaseMs: 300000,
 	runtimeMaxMs: 1800000,
-	cellFailures: 3,
-	cellCooldownMs: 60000,
-	cellBlockedMs: 300000,
-	cellBlockedMaxMs: 900000,
-	cellRateMax: 8,
-	cellRateWindowMs: 60000,
-	platformFailures: 6,
-	platformCooldownMs: 90000,
 }
 
 // 预设只改预算和冷却参数，不碰平台开关、音源权重和黑名单。
@@ -104,14 +88,6 @@ const PRESETS = {
 			runtimeFailures: 2,
 			runtimeBaseMs: 180000,
 			runtimeMaxMs: 600000,
-			cellFailures: 2,
-			cellCooldownMs: 30000,
-			cellBlockedMs: 300000,
-			cellBlockedMaxMs: 600000,
-			cellRateMax: 10,
-			cellRateWindowMs: 60000,
-			platformFailures: 3,
-			platformCooldownMs: 60000,
 		}),
 	},
 	quality: {
@@ -136,14 +112,6 @@ const PRESETS = {
 			runtimeFailures: 4,
 			runtimeBaseMs: 240000,
 			runtimeMaxMs: 1200000,
-			cellFailures: 3,
-			cellCooldownMs: 90000,
-			cellBlockedMs: 600000,
-			cellBlockedMaxMs: 1800000,
-			cellRateMax: 6,
-			cellRateWindowMs: 60000,
-			platformFailures: 8,
-			platformCooldownMs: 120000,
 		}),
 	},
 	stability: {
@@ -168,14 +136,6 @@ const PRESETS = {
 			runtimeFailures: 3,
 			runtimeBaseMs: 600000,
 			runtimeMaxMs: 3600000,
-			cellFailures: 2,
-			cellCooldownMs: 120000,
-			cellBlockedMs: 900000,
-			cellBlockedMaxMs: 3600000,
-			cellRateMax: 4,
-			cellRateWindowMs: 120000,
-			platformFailures: 4,
-			platformCooldownMs: 180000,
 		}),
 	},
 }
@@ -453,12 +413,6 @@ const value = (key, fallback) => {
 	return cursor == null ? fallback : cursor
 }
 
-const allowedPlatforms = list => {
-	const filtered = (list || []).filter(code => state.platforms[code] !== false)
-	// 配置文件损坏或全部关闭时回退原列表，避免整个代理突然无平台可用。
-	return filtered.length ? filtered : (list || []).slice()
-}
-
 const sourcePolicy = name => {
 	const key = String(name || '')
 	return Object.prototype.hasOwnProperty.call(state.sources, key) ? state.sources[key] : {mode: 'auto', weight: 1}
@@ -580,7 +534,6 @@ module.exports = {
 	PRESETS,
 	value,
 	get: value,
-	allowedPlatforms,
 	sourcePolicy,
 	blockedCell,
 	qualityList,
