@@ -22,6 +22,7 @@ const declarations = require('../provider/lx/declarations')
 const { createRuntime } = require('../provider/lx/runtime')
 const { QUALITY_RANK } = require('../provider/lx/quality')
 const { readZip } = require('./zip')
+const probePool = require('./probe-pool')
 
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
 
@@ -37,7 +38,7 @@ const QUERIES = [
 const IGNORE_PATH = /(^|\/)(node_modules|\.git|dist|build|test|tests|docs?|\.github)(\/|$)/i
 const PROBE_TIMEOUT = 8000
 const MAX_ANALYZE_FILES = 12
-const PROBE_CONCURRENCY = 3
+const PROBE_CONCURRENCY = 2
 
 const mapLimit = async (items, limit, worker) => {
 	const list = Array.isArray(items) ? items : []
@@ -474,7 +475,13 @@ const downloadText = githubClient.downloadText
 const silentLogger = { log() {}, info() {}, warn() {}, error() {}, debug() {}, trace() {} }
 
 // 把一个候选脚本放进 LX 沙箱跑一遍，读出它声明的平台与音质。
-const probeContent = async (text, label) => {
+// Probing a third-party script is CPU-heavy and untrusted. Run it in a worker
+// so repository analysis can never freeze the playback event loop. Results are
+// cached by content hash: the same file is commonly published by several repos.
+const probeCache = new Map()
+const PROBE_CACHE_TTL = 10 * 60 * 1000
+
+const probeContentInline = async (text, label) => {
 	const digest = crypto.createHash('sha1').update(label + text.length).digest('hex').slice(0, 12)
 	const file = path.join(os.tmpdir(), `lx-probe-${process.pid}-${digest}-${crypto.randomBytes(6).toString('hex')}.js`)
 	let runtime = null
@@ -490,7 +497,7 @@ const probeContent = async (text, label) => {
 		for (const [code, info] of Object.entries(snapshot.platforms || {})) {
 			if (code === 'local') continue
 			const qualitys = (info && info.qualitys) || []
-			platforms[code] = qualitys
+			platforms[code] = Object.assign({}, info, { qualitys })
 			for (const quality of qualitys) {
 				const rank = QUALITY_RANK[quality] === undefined ? 6 : QUALITY_RANK[quality]
 				if (rank > bestRank) { bestRank = rank; best = quality }
@@ -504,6 +511,35 @@ const probeContent = async (text, label) => {
 	finally {
 		try { fs.unlinkSync(file) } catch (e) {}
 	}
+}
+
+const probeContent = async (text, label) => {
+	const hash = crypto.createHash('sha1').update(String(text)).digest('hex')
+	const cached = probeCache.get(hash)
+	if (cached && Date.now() - cached.at < PROBE_CACHE_TTL) return cached.result
+	const digest = hash.slice(0, 12)
+	const file = path.join(os.tmpdir(), `lx-probe-${process.pid}-${digest}-${crypto.randomBytes(6).toString('hex')}.js`)
+	let result
+	try {
+		fs.writeFileSync(file, text, { encoding: 'utf8', flag: 'wx' })
+		try {
+			result = await probePool.probe(file, PROBE_TIMEOUT)
+		}
+		catch (error) {
+			// Worker unavailable/crashed: fall back to the old in-process path so
+			// analysis still works (at the cost of a brief main-loop block).
+			result = await probeContentInline(text, label)
+		}
+	}
+	finally {
+		try { fs.unlinkSync(file) } catch (e) {}
+	}
+	if (probeCache.size > 500) {
+		const oldest = probeCache.keys().next().value
+		if (oldest != null) probeCache.delete(oldest)
+	}
+	probeCache.set(hash, { at: Date.now(), result })
+	return result
 }
 
 const capabilityScore = probe => {

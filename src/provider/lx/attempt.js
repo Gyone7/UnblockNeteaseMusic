@@ -4,6 +4,7 @@ const config = require('../../config')
 const { getRuntime, waitReady } = require('./source-runtime')
 const { resolveQuality, bestQuality, qualityMismatch, flacResolutionError, flacSpecLabel, musicInfoFor, rankOf, toStandardQuality, acceptsForStage, deliveredTier, specTierOf } = require('./quality')
 const { probe, probeLog, probeFlacDetails } = require('./probe')
+const scheduler = require('./scheduler')
 
 // 给单个音源调用（搜索/取链）加硬超时，防止某个音源的慢接口把整首歌的
 // 总预算耗光，导致后续降级档位没机会尝试。
@@ -71,6 +72,37 @@ const attempt = async (context, platform, quality, info, getItems, tried, deadli
 	// 都以它为准，避免低阶梯文件被标成高档。
 	const targetQuality = String((options && (options.targetQuality || options.requestedQuality)) || quality || '').toLowerCase()
 	const instance = await ensureReady(context, { deadline })
+	// Learn declarations on first use. Playback already pays the cost of loading
+	// the script, so this is the invisible half of the capability table: no
+	// separate probe, no startup sweep, and the 取链 page gets its cells back the
+	// moment a source actually runs.
+	try {
+		const capability = context.capabilities
+		let sourceMtime = 0
+		try { sourceMtime = require('fs').statSync(context.file).mtimeMs } catch (error) {}
+		const platformsMissing = !capability || !capability.platforms || !Object.keys(capability.platforms).length
+		const needsLearn = platformsMissing || (sourceMtime && Number(capability.at) < sourceMtime)
+		if (needsLearn) {
+			const declarations = require('./declarations')
+			const store = require('../../admin/sources')
+			const snapshot = declarations.snapshot(instance)
+			const platforms = {}
+			for (const [code, info] of Object.entries(snapshot.platforms || {})) {
+				if (code === 'local') continue
+				platforms[code] = {
+					qualitys: (info && info.qualitys) || [],
+					actions: (info && info.actions) || [],
+				}
+			}
+			if (Object.keys(platforms).length) {
+				context.capabilities = store.recordCapabilities(context.name, {
+					platforms,
+					meta: { name: snapshot.scriptName, version: snapshot.version },
+				})
+			}
+		}
+	}
+	catch (error) {}
 	const declared = (instance.sources[platform] && instance.sources[platform].qualitys) || []
 	if (!declared.length) return { skip: true, reason: '平台未声明可用音质' }
 
@@ -133,7 +165,9 @@ const attempt = async (context, platform, quality, info, getItems, tried, deadli
 			// 校验仍按目标 atmos 做（未通过 6 声道检查就继续下一个单元格）。
 			const sourceQuality = actual === 'atmos' && platform === 'tx' ? 'master' : actual
 			const url = await withTimeout(
-				instance.getMusicUrl(platform, musicInfoFor(platform, item, sourceQuality), sourceQuality),
+				scheduler.run(options.priority || 'high', () =>
+					instance.getMusicUrl(platform, musicInfoFor(platform, item, sourceQuality), sourceQuality),
+				),
 				operationTimeout(deadline, requestTimeout),
 				'音源取链',
 			)

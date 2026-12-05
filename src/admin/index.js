@@ -118,6 +118,15 @@ const statePayload = () => {
 		// Source×quality bans: the only routing exclusion in the admin UI.
 		qualityBans: qualityHealth.snapshot(),
 		qualityProbe: qualityProbe.status(),
+		routing: {
+			cells: sources.capabilityCells().length,
+			capability: sources.capabilityStatus(),
+			scheduler: require('../provider/lx/scheduler').stats(),
+			memory: require('../provider/lx/quality-memory').stats(),
+			prefetch: require('../provider/lx/prefetch').stats(),
+			warmup: require('./capability-warmer').status(),
+			activity: require('../provider/lx/activity').snapshot(),
+		},
 		disabled: sources.listDisabled(),
 		// 导入后的自动流水线状态：前端据此显示“解析中 / 体检中 / 待复测 / 已隔离”。
 		auto: autoPipeline.snapshot(),
@@ -751,6 +760,7 @@ const start = () =>
 			scheduler.start()
 			qualityProbe.start()
 			try { autoPipeline.start() } catch (error) {}
+			try { require('./capability-warmer').start() } catch (error) {}
 			try { github.startAutoPull() } catch (error) {}
 			try { githubAuto.startScheduler() } catch (error) {}
 			console.log(`LX admin UI running @ http://${adminConfig.bind}:${adminConfig.port}`)

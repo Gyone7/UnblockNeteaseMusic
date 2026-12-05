@@ -104,7 +104,21 @@ const preloadSources = () => {
 		}
 		const attempts = files.map(file => Promise.resolve()
 			.then(() => runtime.getRuntime(file))
-			.then(instance => runtime.waitReady(instance, appConfig.runtime.initTimeoutMs)))
+			.then(instance => runtime.waitReady(instance, appConfig.runtime.initTimeoutMs).then(() => instance))
+			.then(instance => {
+				// The first ready sources are also the fastest way to rebuild the
+				// capability table after a restart. Record their declarations now;
+				// the admin capability warmer fills in the rest off the main loop.
+				try {
+					const declarations = require('./provider/lx/declarations')
+					const snapshot = declarations.snapshot(instance)
+					require('./admin/sources').recordCapabilities(require('path').basename(file), {
+						platforms: snapshot.platforms || {},
+						meta: { name: snapshot.scriptName, version: snapshot.version },
+					})
+				}
+				catch (error) {}
+			}))
 		const firstReady = typeof Promise.any === 'function'
 			? Promise.any(attempts).then(() => true).catch(() => false)
 			: Promise.allSettled(attempts).then(list => list.some(item => item.status === 'fulfilled'))
@@ -158,6 +172,10 @@ start()
 Promise.all([prefetch(httpdns), prefetch(httpdns2)].concat(target.map(host => timeout(dns(host), []).catch(() => []))))
 	.then(mergePrefetchedHosts)
 	.catch(error => console.log('DNS prefetch failed (proxy already listening):', error && error.message))
+
+// 先把上次的能力快照读进内存，再启动管理台。这样容器刚起来、第一个
+// /api/state 请求到达时，“取链顺序”已经是满表，而不是等后台探测回填。
+try { require('./admin/sources').readCapabilities() } catch (error) {}
 
 // LX 音源管理台（音源导入 / 链接导入 / 五平台全音质测试）。
 if (appConfig.admin.enabled) {

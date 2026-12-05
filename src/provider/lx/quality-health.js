@@ -53,8 +53,10 @@ const emptyEntry = (source, platform, quality) => ({
 })
 
 let loaded = false
-let state = { version: 2, pairs: {} }
+let state = { version: 2, pairs: {}, cellFailures: {} }
 let saveTimer = null
+
+const STATE_BACKUP = () => STATE_FILE() + '.bak'
 
 const normalizeEntry = (source, platform, quality, raw) => {
 	const base = emptyEntry(source, platform, quality)
@@ -68,11 +70,27 @@ const normalizeEntry = (source, platform, quality, raw) => {
 	return entry
 }
 
+const readStateFile = file => {
+	try {
+		const text = fs.readFileSync(file, 'utf8')
+		if (!text || !text.trim()) return null
+		const raw = JSON.parse(text)
+		return raw && typeof raw === 'object' ? raw : null
+	}
+	catch (error) {
+		return null
+	}
+}
+
 const load = () => {
 	if (loaded) return state
 	loaded = true
+	let raw = readStateFile(STATE_FILE())
+	const backup = readStateFile(STATE_BACKUP())
+	if ((!raw || !raw.pairs || !Object.keys(raw.pairs).length) && backup && backup.pairs && Object.keys(backup.pairs).length) {
+		raw = backup
+	}
 	try {
-		const raw = JSON.parse(fs.readFileSync(STATE_FILE(), 'utf8'))
 		const pairs = raw && raw.pairs && typeof raw.pairs === 'object' ? raw.pairs : {}
 		const next = {}
 		for (const [key, value] of Object.entries(pairs)) {
@@ -86,10 +104,16 @@ const load = () => {
 			if (!source || !platform || !quality) continue
 			next[keyOf(source, platform, quality)] = normalizeEntry(source, platform, quality, value)
 		}
-		state = { version: 2, pairs: next }
+		const cellFailures = {}
+		const sourceFailures = raw && raw.cellFailures && typeof raw.cellFailures === 'object' ? raw.cellFailures : {}
+		for (const [key, at] of Object.entries(sourceFailures)) {
+			const ts = Number(at)
+			if (ts > 0) cellFailures[key] = ts
+		}
+		state = { version: 2, pairs: next, cellFailures }
 	}
 	catch (error) {
-		state = { version: 2, pairs: {} }
+		state = { version: 2, pairs: {}, cellFailures: {} }
 	}
 	return state
 }
@@ -102,8 +126,17 @@ const persistNow = () => {
 	load()
 	try {
 		fs.mkdirSync(path.dirname(STATE_FILE()), { recursive: true })
-		const tmp = STATE_FILE() + '.tmp'
-		fs.writeFileSync(tmp, JSON.stringify(state, null, 2), 'utf8')
+		const text = JSON.stringify(state, null, 2)
+		if (!text || text === '{}') return
+		// Keep the previous complete file. A container stop exactly between
+		// truncate and write used to leave a zero-byte ledger, which made the
+		// routing table look empty after a restart.
+		try {
+			if (fs.statSync(STATE_FILE()).size > 2) fs.copyFileSync(STATE_FILE(), STATE_BACKUP())
+		}
+		catch (error) {}
+		const tmp = `${STATE_FILE()}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`
+		fs.writeFileSync(tmp, text, 'utf8')
 		fs.renameSync(tmp, STATE_FILE())
 	}
 	catch (error) {}
@@ -161,12 +194,27 @@ const isBanned = (source, platform, quality) => {
 const cellFailureAt = new Map()
 const cellKey = (quality, source, platform) =>
 	`${clean(quality)}\u0000${clean(source)}\u0000${clean(platform)}`
+const syncCellFailureMap = () => {
+	if (cellFailureAt.size) return
+	load()
+	for (const [key, at] of Object.entries(state.cellFailures || {})) {
+		if (Number(at) > 0) cellFailureAt.set(key, Number(at))
+	}
+}
 const bumpCell = (quality, source, platform) => {
 	const key = cellKey(quality, source, platform)
-	if (key) cellFailureAt.set(key, now())
+	if (!key) return
+	const at = now()
+	cellFailureAt.set(key, at)
+	load()
+	state.cellFailures = state.cellFailures || {}
+	state.cellFailures[key] = at
+	persist()
 }
-const cellFailureRank = (quality, source, platform) =>
-	cellFailureAt.get(cellKey(quality, source, platform)) || 0
+const cellFailureRank = (quality, source, platform) => {
+	syncCellFailureMap()
+	return cellFailureAt.get(cellKey(quality, source, platform)) || 0
+}
 
 const record = (source, platform, quality, detail = {}) => {
 	load()
@@ -185,7 +233,9 @@ const record = (source, platform, quality, detail = {}) => {
 		entry.lastError = null
 		// 成功后恢复该单元格在音质列内的原始顺位：失败只是临时排到列尾，
 		// 不能因为历史上失败过一次就永久钉在队尾。
-		cellFailureAt.delete(key)
+		const orderKey = cellKey(qualityName, sourceName, platformName)
+		cellFailureAt.delete(orderKey)
+		if (state.cellFailures) delete state.cellFailures[orderKey]
 	}
 	else {
 		entry.consecutiveFailures += 1
@@ -236,6 +286,14 @@ const migrate = (from, to) => {
 		entry.source = newName
 		state.pairs[keyOf(newName, entry.platform, entry.quality)] = entry
 	}
+	if (state.cellFailures) {
+		for (const [key, at] of Object.entries(state.cellFailures)) {
+			const [quality, source, platform] = key.split('\u0000')
+			if (source !== oldName) continue
+			delete state.cellFailures[key]
+			state.cellFailures[cellKey(quality, newName, platform)] = at
+		}
+	}
 	persist()
 }
 
@@ -250,6 +308,7 @@ const clearCellOrder = (source, platform, quality) => {
 		if (targetSource && cellSource !== targetSource) continue
 		if (targetPlatform && cellPlatform !== targetPlatform) continue
 		cellFailureAt.delete(key)
+		if (state.cellFailures) delete state.cellFailures[key]
 	}
 }
 
@@ -282,6 +341,7 @@ const reset = (source, platform, quality) => {
 
 const snapshot = () => {
 	load()
+	syncCellFailureMap()
 	let changed = false
 	const pairs = Object.values(state.pairs)
 		.filter(entry => {
@@ -322,6 +382,15 @@ const prune = sourceNames => {
 	const allowed = sourceNames ? new Set(Array.from(sourceNames).map(clean)) : null
 	for (const [key, entry] of Object.entries(state.pairs)) {
 		if (allowed && !allowed.has(entry.source)) delete state.pairs[key]
+	}
+	if (allowed && state.cellFailures) {
+		for (const key of Object.keys(state.cellFailures)) {
+			const source = key.split('\u0000')[1]
+			if (source && !allowed.has(source)) {
+				delete state.cellFailures[key]
+				cellFailureAt.delete(key)
+			}
+		}
 	}
 	persist()
 }

@@ -16,16 +16,24 @@ const { qualityLadder, resolveQuality, bestQuality, toStandardQuality, musicInfo
 const { resolveSourceFile, resolveSourceFiles, runtimeCache } = require('./source-runtime')
 const { probe } = require('./probe')
 const { sourceContext, attempt, ensureReady, withTimeout } = require('./attempt')
+const qualityMemory = require('./quality-memory')
+const prefetch = require('./prefetch')
+const activity = require('./activity')
 
 // Resolve a playable url for a Netease song via the configured LX source.
 // The switch order decides which dimension changes first when something fails:
 // first item in the list is tried most eagerly, last item is the fallback.
 const check = async (info, trace) => {
 	const startedAt = Date.now()
-	const totalBudget = appConfig.switch.timeoutMs
-	const deadline = startedAt + totalBudget
 	const traceInfo = trace || {}
+	const interactive = !traceInfo.prefetch && !traceInfo.batch
+	const totalBudget = interactive ? appConfig.switch.interactiveTimeoutMs : appConfig.switch.timeoutMs
+	const deadline = startedAt + totalBudget
 	const attemptsLog = []
+	const schedulePrefetch = () => {
+		if (traceInfo.prefetch || traceInfo.batch || traceInfo.silent) return
+		try { prefetch.schedule(info, quality) } catch (error) {}
+	}
 	// 目前音源都只声明 master，不声明客户端别名 jymaster。若没有任何音源
 	// 真正声明 jymaster，就把它折叠回 master，避免同一批 master 单元格在
 	// “jymaster 列”和“master 列”被各试一遍（UI 上也会出现两个 Master）。
@@ -76,6 +84,7 @@ const check = async (info, trace) => {
 		pendingQualityFailures.clear()
 	}
 	const emitMatch = record => {
+		if (traceInfo.silent) return
 		const payload = Object.assign({ kind: 'match' }, record)
 		if (traceInfo.rid) logs.appendMatch(traceInfo.rid, payload)
 		else logs.add(payload)
@@ -103,8 +112,28 @@ const check = async (info, trace) => {
 		const cachedQualitySatisfies = !quality || !cached.quality || quality === 'all'
 			|| qualityMeets(cached.quality, quality)
 		if (cachedQualitySatisfies) {
+			// A URL probed seconds ago is still alive. Skipping the HEAD here is
+			// what makes a quality switch/replay feel instant instead of adding
+			// 1–3 seconds of network verification to every request.
+			if (urlCache.isFresh(cached)) {
+				emitMatch(Object.assign(summaryLog(), {
+					source: cached.source,
+					platform: cached.platform,
+					platformName: PLATFORM_NAMES[cached.platform] || cached.platform,
+					quality: cached.quality,
+					requestedQuality: quality || null,
+					matched: cached.track || null,
+					ok: true,
+					cached: true,
+					fresh: true,
+					error: null,
+					ms: Date.now() - startedAt,
+				}))
+				return cached.url
+			}
 			const probeResult = await probe(cached.url, { deadline })
 			if (probeResult.ok) {
+				urlCache.markProbed(cached.key)
 				emitMatch(Object.assign(summaryLog(), {
 					source: cached.source,
 					platform: cached.platform,
@@ -146,8 +175,30 @@ const check = async (info, trace) => {
 		const reuseCap = maxReuseTierFor(quality)
 		const reused = urlCache.best(info, { minSpecTier: reuseFloor, maxSpecTier: reuseCap })
 		if (reused) {
+			if (urlCache.isFresh(reused)) {
+				urlCache.set(info, quality, Object.assign({}, reused, { quality }))
+				emitMatch(Object.assign(summaryLog(), {
+					source: reused.source,
+					platform: reused.platform,
+					platformName: PLATFORM_NAMES[reused.platform] || reused.platform,
+					quality,
+					spec: reused.spec || null,
+					requestedQuality: quality,
+					degraded: false,
+					matched: reused.track || null,
+					ok: true,
+					cached: true,
+					fresh: true,
+					fallback: 'cross-quality-cache',
+					error: null,
+					ms: Date.now() - startedAt,
+				}))
+				schedulePrefetch()
+				return reused.url
+			}
 			const probeResult = await probe(reused.url, { deadline })
 			if (probeResult.ok) {
+				urlCache.markProbed(reused.key)
 				urlCache.set(info, quality, Object.assign({}, reused, { quality }))
 				emitMatch(Object.assign(summaryLog(), {
 					source: reused.source,
@@ -164,6 +215,7 @@ const check = async (info, trace) => {
 					error: null,
 					ms: Date.now() - startedAt,
 				}))
+				schedulePrefetch()
 				return reused.url
 			}
 			// 网络抖动时保留旧 URL 作兜底，明确 4xx/5xx 才移除。
@@ -182,7 +234,11 @@ const check = async (info, trace) => {
 		return Promise.reject(new Error(error))
 	}
 
-	const sourceList = files.map(file => sourceContext(file, capabilities[path.basename(file)]))
+	const sourceList = qualityMemory.prepareSourceList(
+		info,
+		quality,
+		files.map(file => sourceContext(file, capabilities[path.basename(file)])),
+	)
 	// 路由硬约束：第一列必须就是客户端点名的档位。任何“c51 优化”
 	// “lossless 升 master”之类的旁路都不能插到前面；这里再做一次
 	// 归一化校验，发现不一致就把目标档位插回首位并留下错误日志。
@@ -226,7 +282,7 @@ const check = async (info, trace) => {
 		if (declared.includes(targetQuality)) return 0
 		return resolveQuality(declared, targetQuality) ? 1 : 2
 	}
-	const candidates = planRoutes({
+	let candidates = planRoutes({
 		qualityList,
 		sourceList,
 		platforms,
@@ -268,6 +324,9 @@ const check = async (info, trace) => {
 		if (fa !== fb) return fa - fb
 		return defaultOrder.get(a) - defaultOrder.get(b)
 	})
+	// Long-lived success memory: the source that served this song/quality last
+	// time (even before a container restart) jumps to the front of its column.
+	candidates = qualityMemory.rankCandidates(info, quality, candidates)
 
 	// Search once per platform and reuse the ranked candidate versions across
 	// qualities. Progressive keywords cover decorated titles and long co-artist
@@ -359,7 +418,7 @@ const check = async (info, trace) => {
 				() => candidatesOf(platform),
 				tried.get(context.file),
 				deadline,
-				{ allowFallback: candidate.quality === terminalQuality, minQuality: null, targetQuality },
+				{ allowFallback: candidate.quality === terminalQuality, minQuality: null, targetQuality, priority: traceInfo.priority || (interactive ? 'high' : 'low') },
 			)
 			if (canceled()) return { skipped: true, canceled: true }
 			const attemptMs = Date.now() - attemptStartedAt
@@ -396,6 +455,10 @@ const check = async (info, trace) => {
 				context.succeeded = true
 				markQualitySuccess(context.name, platform, deliveredQuality)
 				runtimeHealth.recordSuccess(context.name, { ms: attemptMs })
+				qualityMemory.recordSuccess(context.file, usedPlatform, deliveredQuality, {
+					ms: attemptMs,
+					tier: result.specTier || deliveredQuality,
+				})
 				urlCache.set(info, quality, {
 					url: result.url,
 					source: context.name,
@@ -411,14 +474,17 @@ const check = async (info, trace) => {
 				return {
 					url: result.url,
 					source: context.name,
+					sourceFile: context.file,
 					platform: usedPlatform,
 					quality: deliveredQuality,
 					spec: result.spec || null,
+					specTier: result.specTier || null,
 					track: result.track || null,
 					ms: Date.now() - startedAt,
 				}
 			}
 			context.lastError = result.error || '取链失败'
+			qualityMemory.recordFailure(context.file, platform, deliveredQuality, { ms: attemptMs })
 			recordFailure(context.lastError, attemptMs, result.probe, deliveredQuality)
 			return { failed: true }
 		}
@@ -441,6 +507,7 @@ const check = async (info, trace) => {
 				url: null,
 			})
 			recordFailure(message, attemptMs)
+			qualityMemory.recordFailure(context.file, platform, candidate.quality, { ms: attemptMs })
 			if (appConfig.switch.debug) console.log('   -> throw', message)
 			if (!context.instance || context.instance.loaded === false) {
 				const key = `${context.file}:`
@@ -468,22 +535,36 @@ const check = async (info, trace) => {
 	const perCellInflight = Math.max(1, appConfig.switch.cellInflight)
 	const cellInflight = new Map()
 	const cellKeyOf = candidate => `${candidate.source.name}|${candidate.platform}|${candidate.quality}`
-	const stages = Array.from(new Set(qualityList)).map((quality, order) => ({
-		quality,
-		order,
-		candidates: candidates.filter(candidate => candidate.quality === quality),
-		cursor: 0,
-		pending: [],
-		inflight: 0,
-		closed: false,
-		settled: false,
-	}))
+	// Interactive quality switches must not scan a 60-cell column for 20s. The
+	// memory ranking puts the most likely cells first; cap the column and let
+	// the background prefetch continue the long tail for the next request.
+	const maxCellsPerStage = interactive
+		? Math.max(1, appConfig.switch.maxStageCells)
+		: Math.max(1, appConfig.switch.maxStageCells * 3)
+	const stages = Array.from(new Set(qualityList)).map((quality, order) => {
+		const all = candidates.filter(candidate => candidate.quality === quality)
+		const picked = all.slice(0, maxCellsPerStage)
+		if (all.length > picked.length && appConfig.switch.debug) {
+			console.log(`[route-cap] ${quality} ${picked.length}/${all.length} cells`)
+		}
+		return {
+			quality,
+			order,
+			candidates: picked,
+			cursor: 0,
+			pending: [],
+			inflight: 0,
+			closed: false,
+			settled: false,
+		}
+	})
 	const outcomes = []
 	const settleWaiters = []
 	const active = new Map()
 	let inflight = 0
 	let globallyDone = false
 	let winner = null
+	let fastFallback = false
 	// 不满足目标档位的赢家先作为“兜底候选”留着：等所有目标档阶段都判完，
 	// 再从中挑实测档位最高的交付；在此之前绝不让它抢赢真档。
 	let fallbackWinner = null
@@ -564,6 +645,7 @@ const check = async (info, trace) => {
 		const error = '候选超时'
 		runtimeHealth.recordFailure(candidate.source.name, { ms, error })
 		markQualityFailure(candidate.source.name, candidate.platform, candidate.quality, { ms, error })
+		qualityMemory.recordFailure(candidate.source.file, candidate.platform, candidate.quality, { ms })
 		attemptsLog.push({
 			source: candidate.source.name,
 			platform: candidate.platform,
@@ -707,6 +789,20 @@ const check = async (info, trace) => {
 	while (!winner) {
 		drain()
 		if (winner) break
+		// Fast delivery: a lower-tier URL that is already proven playable is
+		// better than making the client wait 20s for a rare master cell. Return
+		// it now; the same quality is retried in the background and the next
+		// switch hits the URL cache.
+		if (interactive && fallbackWinner && Date.now() - startedAt >= appConfig.switch.fastDeliverMs) {
+			if (appConfig.switch.debug) {
+				console.log('[route-fast] deliver fallback while target scan continues in background', JSON.stringify({
+					requested: quality, delivered: fallbackWinner.result.quality, ms: Date.now() - startedAt,
+				}))
+			}
+			fastFallback = true
+			acceptWinner(fallbackWinner.result)
+			break
+		}
 		if (Date.now() >= deadline) {
 			globallyDone = true
 			for (const reservation of Array.from(active.keys())) reservation.timeout()
@@ -770,6 +866,11 @@ const check = async (info, trace) => {
 			error: null,
 			ms: winner.ms,
 		}))
+		qualityMemory.rememberSong(info, quality, winner)
+		schedulePrefetch()
+		if (fastFallback) {
+			try { prefetch.retry(info, quality) } catch (error) {}
+		}
 		return winner.url
 	}
 
@@ -808,22 +909,41 @@ const check = async (info, trace) => {
 	return Promise.reject(new Error(error))
 }
 
-// 服务启动后在后台把所有已导入音源依次预热，避免“容器起来后第一首”
-// 还要现场等脚本初始化。只加载实例、不发起搜索，失败静默重试。
+// 启动后只预热少量“最近可用”的音源，不再把 44 个脚本在几秒内全部拉起来。
+// 旧实现每 120ms 初始化一个音源，正好撞上客户端启动：脚本解析、签名计算和
+// 上游初始化一起抢占事件循环，歌单和代理测试都表现为无响应。其余音源在
+// 第一次真正用到时按需加载（attempt.js 会顺手把能力表补上）。
 const preheatSources = () => {
 	try {
 		const files = resolveSourceFiles()
-		const capabilities = sources.readCapabilities()
-		files.forEach((file, i) => {
-			setTimeout(() => {
-				const context = sourceContext(file, capabilities[path.basename(file)])
-				ensureReady(context).catch(() => {})
-			}, i * 120)
+		if (!files.length) return
+		const raw = Number(process.env.LX_PREHEAT_SOURCES)
+		const limit = Number.isFinite(raw) && raw >= 0 ? Math.min(16, Math.trunc(raw)) : 4
+		if (!limit) return
+		const health = sources.readHealth()
+		const withHealth = file => {
+			const record = health[path.basename(file)]
+			return Boolean(record && record.ok !== false && record.total)
+		}
+		const picked = files.filter(withHealth)
+		const list = picked.concat(files.filter(file => !withHealth(file))).slice(0, limit)
+		list.forEach((file, index) => {
+			const timer = setTimeout(async() => {
+				try {
+					// Do not initialize a heavy script while the client is fetching
+					// a song/list; wait for a short idle window first.
+					await activity.waitIdle(6000, 500)
+					const context = sourceContext(file, sources.capabilitiesOf(path.basename(file)))
+					await ensureReady(context, { deadline: Date.now() + 15000 })
+				}
+				catch (error) {}
+			}, 1000 + index * 900)
+			if (timer && typeof timer.unref === 'function') timer.unref()
 		})
 	}
 	catch (error) {}
 }
-if (appConfig.switch.searchWarm) setTimeout(preheatSources, 200)
+if (appConfig.switch.searchWarm) setTimeout(preheatSources, 1200)
 
 module.exports = {
 	check,

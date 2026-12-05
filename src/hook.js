@@ -4,6 +4,7 @@ const crypto = require('./crypto')
 const nodeCrypto = require('crypto')
 const request = require('./request')
 const match = require('./provider/match')
+const activity = require('./provider/lx/activity')
 const logs = require('./admin/logs')
 const vip = require('./vip')
 const appConfig = require('./config')
@@ -351,6 +352,11 @@ hook.request.fallback = ctx => {
 
 hook.request.before = ctx => {
 	const {req} = ctx
+	// Every client request counts as activity, not just song URLs. Playlist
+	// loading and search happen before playback; if maintenance keeps four
+	// heavy scripts running, those requests are the first thing the user sees
+	// as "无响应". The scheduler and test page read this timestamp.
+	activity.markClientRequest()
 	req.url = (req.url.startsWith('http://') ? '' : (req.socket.encrypted ? 'https:' : 'http:') + '//' + (domainList.some(domain => (req.headers.host || '').endsWith(domain)) ? req.headers.host : null)) + req.url
 	const url = parse(req.url)
 	if ([url.hostname, req.headers.host].some(host => host.includes('music.163.com'))) ctx.decision = 'proxy'
@@ -782,6 +788,7 @@ const blockTrial = item => {
 
 const tryMatch = ctx => {
 	const {req, netease} = ctx
+	activity.markSongRequest()
 	const {jsonBody} = netease
 	const param = netease.param || {}
 	const desiredQuality = requestedQualityOf(param)

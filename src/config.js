@@ -102,8 +102,11 @@ const config = {
 	},
 
 	cache: {
-		get urlTtlMs() { return numberEnv('LX_URL_CACHE_TTL_MS', 5 * 60 * 1000, {min: 1000}) },
-		get urlMax() { return numberEnv('LX_URL_CACHE_MAX', 200, {min: 1, integer: true}) },
+		// 直链不只在内存里活 5 分钟：容器重启后重新取链是“客户端切不上音质”的
+		// 主要原因。20 分钟内重复播放/切档直接复用，超过新鲜期才重新探测。
+		get urlTtlMs() { return numberEnv('LX_URL_CACHE_TTL_MS', 20 * 60 * 1000, {min: 1000}) },
+		get urlFreshMs() { return numberEnv('LX_URL_CACHE_FRESH_MS', 60 * 1000, {min: 0}) },
+		get urlMax() { return numberEnv('LX_URL_CACHE_MAX', 500, {min: 1, integer: true}) },
 		get runtimeMax() { return numberEnv('LX_RUNTIME_CACHE_MAX', 24, {min: 1, integer: true}) },
 	},
 
@@ -126,6 +129,17 @@ const config = {
 		get qualityTries() { return routingNumber('budgets.qualityTries', 'LX_SWITCH_QUALITY_TRIES', 2, {min: 1, max: 8, integer: true}) },
 		get sourceTries() { return routingNumber('budgets.sourceTries', 'LX_SWITCH_SOURCE_TRIES', 8, {min: 1, max: 32, integer: true}) },
 		get timeoutMs() { return routingNumber('budgets.timeoutMs', 'LX_SWITCH_TIMEOUT_MS', 20000, {min: 1000, max: 120000, integer: true}) },
+		// Playback/quality-switch budget. Background prefetch and admin tests use
+		// the larger timeoutMs above; an interactive click should never wait 20s.
+		get interactiveTimeoutMs() { return numberEnv('LX_SWITCH_INTERACTIVE_TIMEOUT_MS', 10000, {min: 1000, max: 60000, integer: true}) },
+		// Hard cap on cells tried inside one quality column for an interactive
+		// request. The best cells are ranked by persisted success memory first.
+		get maxStageCells() { return numberEnv('LX_SWITCH_MAX_CELLS', 12, {min: 1, max: 64, integer: true}) },
+		// Deliver an already-proven lower tier when the requested column has not
+		// produced an exact match after this long; keep resolving in background.
+		get fastDeliverMs() { return numberEnv('LX_SWITCH_FAST_DELIVER_MS', 6000, {min: 500, max: 30000, integer: true}) },
+		get prefetch() { return boolEnv('LX_PREFETCH', true) },
+		get prefetchDelayMs() { return numberEnv('LX_PREFETCH_DELAY_MS', 1200, {min: 0, max: 30000, integer: true}) },
 		get requestTimeoutMs() { return numberEnv('LX_SWITCH_REQUEST_TIMEOUT_MS', 8000, {min: 1000, max: 120000, integer: true}) },
 		get candidates() { return routingNumber('budgets.candidates', 'LX_SWITCH_CANDIDATES', 2, {min: 1, max: 3, integer: true}) },
 		get cellInflight() { return routingNumber('budgets.cellInflight', 'LX_CELL_INFLIGHT', 2, {min: 1, max: 8, integer: true}) },

@@ -13,6 +13,48 @@ const ensureDir = () => {
 	return d
 }
 
+// Every state file in this directory is read on the playback hot path. A
+// half-written or zero-byte file used to make the whole routing table look
+// empty after a restart, so writes always go to a unique temp file first and
+// the previous good copy is kept as a fallback.
+const writeJsonAtomic = (target, value, options = {}) => {
+	const text = JSON.stringify(value)
+	if (!text || text === 'null' || text === '{}') return false
+	ensureDir()
+	const backup = options.backup
+	if (backup) {
+		try {
+			const current = fs.statSync(target)
+			if (current.size > 2) fs.copyFileSync(target, backup)
+		}
+		catch (error) {}
+	}
+	const temporary = `${target}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`
+	try {
+		fs.writeFileSync(temporary, text, 'utf8')
+		fs.renameSync(temporary, target)
+		return true
+	}
+	catch (error) {
+		return false
+	}
+	finally {
+		try { fs.unlinkSync(temporary) } catch (error) {}
+	}
+}
+
+const readJsonObject = file => {
+	try {
+		const text = fs.readFileSync(file, 'utf8')
+		if (!text || !text.trim()) return null
+		const data = JSON.parse(text)
+		return data && typeof data === 'object' && !Array.isArray(data) ? data : null
+	}
+	catch (error) {
+		return null
+	}
+}
+
 // Keep the file inside the sources directory and force a .js extension.
 const sanitizeName = name => {
 	// Split on both separators so a Windows-style path behaves the same on Linux
@@ -96,9 +138,8 @@ const forgetHealth = name => {
 	if (!data[name]) return
 	delete data[name]
 	try {
-		const tmp = healthFile() + '.tmp'
-		fs.writeFileSync(tmp, JSON.stringify(data), 'utf8')
-		fs.renameSync(tmp, healthFile())
+		writeJsonAtomic(healthFile(), data, { backup: healthFile() + '.bak' })
+		healthCache.stamp = ''
 	}
 	catch (error) {}
 }
@@ -188,14 +229,30 @@ const displayNameOf = name => {
 // runtime failover logic, so a broken source quietly loses priority.
 const healthFile = () => path.join(dir(), '.health.json')
 
+// Same hot-path consideration as the capability table: statePayload asks for
+// health once per source. Parse the small health file once per file change.
+let healthCache = { stamp: '', data: null }
+
 const readHealth = () => {
+	const stamp = fileStamp(healthFile()) + '|' + fileStamp(healthFile() + '.bak')
+	if (healthCache.data && healthCache.stamp === stamp) return healthCache.data
+	let data
 	try {
-		const data = JSON.parse(fs.readFileSync(healthFile(), 'utf8'))
-		return data && typeof data === 'object' ? data : {}
+		const parsed = JSON.parse(fs.readFileSync(healthFile(), 'utf8'))
+		data = parsed && typeof parsed === 'object' ? parsed : {}
 	}
 	catch (error) {
-		return {}
+		data = {}
+		// The primary health file can be missing on first boot; keep the last
+		// complete copy usable instead of dropping every source's score.
+		try {
+			const backup = JSON.parse(fs.readFileSync(healthFile() + '.bak', 'utf8'))
+			if (backup && typeof backup === 'object') data = backup
+		}
+		catch (error2) {}
 	}
+	healthCache = { stamp, data }
+	return data
 }
 
 const recordHealth = (name, result) => {
@@ -218,9 +275,8 @@ const recordHealth = (name, result) => {
 	}
 	try {
 		ensureDir()
-		const tmp = healthFile() + '.tmp'
-		fs.writeFileSync(tmp, JSON.stringify(data), 'utf8')
-		fs.renameSync(tmp, healthFile())
+		writeJsonAtomic(healthFile(), data, { backup: healthFile() + '.bak' })
+		healthCache.stamp = ''
 	}
 	catch (error) {}
 	return data[name]
@@ -231,44 +287,211 @@ const healthOf = name => readHealth()[name] || null
 // Runtime capabilities come from the source's official `inited` event. They
 // are cached separately so the management page can explain which platforms and
 // qualities a source actually declares without executing every script on load.
+//
+// The capability table is the routing map. Losing it (zero-byte file, interrupted
+// container, source update that clears entries before re-inspection) makes every
+// quality column look empty after a restart. Keep a verified backup and never
+// replace a good table with an empty one.
 const capabilitiesFile = () => path.join(dir(), '.capabilities.json')
+const capabilitiesBackupFile = () => path.join(dir(), '.capabilities.backup.json')
+// A third, never-truncated generation. The primary file is rewritten on every
+// inspect; if the container dies mid-write (or a source update empties the
+// table), this snapshot still lets the 取链 page render every column instead of
+// showing "还没有音源能力数据".
+const capabilitiesLastGoodFile = () => path.join(dir(), '.capabilities.last-good.json')
 
-const readCapabilities = () => {
+const readCapabilitiesFile = file => readJsonObject(file) || {}
+
+// Older imports (notably the GitHub probe) stored a platform as a bare quality
+// array: `{ kg: ['320k', 'flac'] }`. The router and the 取链 table both read
+// `platform.qualitys`, so those rows silently produced zero cells even though
+// the source worked. Normalize every shape at the boundary and migrate the
+// file in place the first time an array is seen.
+const normalizePlatforms = raw => {
+	const platforms = {}
+	for (const [code, info] of Object.entries(raw || {})) {
+		if (!code || code === 'local') continue
+		if (Array.isArray(info)) {
+			const qualitys = Array.from(new Set(info.filter(item => typeof item === 'string' && item)))
+			platforms[code] = { qualitys }
+			continue
+		}
+		if (!info || typeof info !== 'object') continue
+		const copy = Object.assign({}, info)
+		copy.qualitys = Array.isArray(copy.qualitys)
+			? Array.from(new Set(copy.qualitys.filter(item => typeof item === 'string' && item)))
+			: []
+		platforms[code] = copy
+	}
+	return platforms
+}
+
+const normalizeCapability = capability => {
+	if (!capability || typeof capability !== 'object') return capability
+	const platforms = normalizePlatforms(capability.platforms)
+	if (JSON.stringify(platforms) === JSON.stringify(capability.platforms || {})) return capability
+	return Object.assign({}, capability, { platforms })
+}
+
+const fileStamp = file => {
 	try {
-		const data = JSON.parse(fs.readFileSync(capabilitiesFile(), 'utf8'))
-		return data && typeof data === 'object' ? data : {}
+		const stat = fs.statSync(file)
+		return `${stat.size}:${Math.round(stat.mtimeMs)}`
 	}
 	catch (error) {
-		return {}
+		return '0'
+	}
+}
+const capabilitiesStamp = () => [
+	capabilitiesFile(), capabilitiesBackupFile(), capabilitiesLastGoodFile(),
+].map(fileStamp).join('|')
+
+// Re-parse the three generation files on every `capabilitiesOf` call was a
+// hidden hot-path cost: /api/state reads one entry per source (44 sources),
+// turning a 30 KB JSON into 1.3 MB of parsing on every refresh. Cache by file
+// stat so all callers share one parse until a file actually changes.
+let capabilitiesCache = { stamp: '', data: null, origin: 'none', restored: false }
+
+const mergeCapabilityLayers = layers => {
+	const merged = {}
+	for (const layer of layers) {
+		for (const [name, capability] of Object.entries(layer.data || {})) {
+			if (!name || !capability || typeof capability !== 'object') continue
+			const current = merged[name]
+			const at = Number(capability.at) || 0
+			const currentAt = current ? Number(current.at) || 0 : -1
+			// The newest inspect wins. A retired/disabled marker from any newer
+			// generation must survive even when it has no fresh `at`.
+			const marker = Boolean(capability.retiredAt || capability.disabledAt)
+			const currentMarker = Boolean(current && (current.retiredAt || current.disabledAt))
+			if (!current || at > currentAt || (at === currentAt && layer.priority >= (current.snapshotPriority || 0))
+				|| (marker && !currentMarker)) {
+				merged[name] = Object.assign({}, normalizeCapability(capability), {
+					snapshotOrigin: layer.origin,
+					snapshotPriority: layer.priority,
+				})
+			}
+		}
+	}
+	return merged
+}
+
+const readCapabilities = () => {
+	const stamp = capabilitiesStamp()
+	if (capabilitiesCache.data && capabilitiesCache.stamp === stamp) return capabilitiesCache.data
+	const primary = readCapabilitiesFile(capabilitiesFile())
+	const backup = readCapabilitiesFile(capabilitiesBackupFile())
+	const lastGood = readCapabilitiesFile(capabilitiesLastGoodFile())
+	const data = mergeCapabilityLayers([
+		{ origin: 'last-good', priority: 1, data: lastGood },
+		{ origin: 'backup', priority: 2, data: backup },
+		{ origin: 'primary', priority: 3, data: primary },
+	])
+	const origin = Object.keys(primary).length ? 'primary'
+		: Object.keys(backup).length ? 'backup'
+			: Object.keys(lastGood).length ? 'last-good' : 'none'
+	// A table that only exists in the backup/last-good generation means the
+	// primary write was interrupted. Repair it once so the next restart starts
+	// from a healthy snapshot instead of paying the probe cost again.
+	const restored = Object.keys(primary).length < Object.keys(data).length
+	capabilitiesCache = {
+		stamp,
+		data,
+		origin,
+		restored,
+	}
+	if (restored && Object.keys(data).length) {
+		try {
+			// Never let the backup inherit the *smaller* primary we just read.
+			// Copy the merged table to both generations first, then publish it.
+			writeJsonAtomic(capabilitiesLastGoodFile(), data)
+			writeJsonAtomic(capabilitiesBackupFile(), data)
+			writeJsonAtomic(capabilitiesFile(), data)
+			capabilitiesCache.stamp = capabilitiesStamp()
+		}
+		catch (error) {}
+	}
+	else if (!Object.keys(lastGood).length && Object.keys(data).length) {
+		// First boot after upgrading: seed the third generation so the next
+		// interrupted write still has a full table to fall back to.
+		try { writeJsonAtomic(capabilitiesLastGoodFile(), data) } catch (error) {}
+	}
+	return data
+}
+
+const capabilityStatus = () => {
+	const data = readCapabilities()
+	let cells = 0
+	for (const capability of Object.values(data)) {
+		if (!capability || capability.retiredAt) continue
+		for (const platform of Object.values(capability.platforms || {})) {
+			cells += Array.isArray(platform && platform.qualitys) ? platform.qualitys.length : 0
+		}
+	}
+	return {
+		sources: Object.keys(data).length,
+		cells,
+		origin: capabilitiesCache.origin || 'none',
+		restored: Boolean(capabilitiesCache.restored),
 	}
 }
 
 const capabilitiesOf = name => readCapabilities()[name] || null
 
-const recordCapabilities = (name, payload) => {
-	if (!name) return null
-	const data = readCapabilities()
-	data[name] = Object.assign({}, payload, { at: Date.now() })
+const writeCapabilities = data => {
 	try {
 		ensureDir()
-		const tmp = capabilitiesFile() + '.tmp'
-		fs.writeFileSync(tmp, JSON.stringify(data), 'utf8')
-		fs.renameSync(tmp, capabilitiesFile())
+		// Keep one generation that is never truncated by a partial inspect.
+		let refreshLastGood = false
+		try {
+			refreshLastGood = Date.now() - fs.statSync(capabilitiesLastGoodFile()).mtimeMs > 10 * 60 * 1000
+		}
+		catch (error) {
+			refreshLastGood = true
+		}
+		if (refreshLastGood && Object.keys(data).length) {
+			writeJsonAtomic(capabilitiesLastGoodFile(), data)
+		}
+		writeJsonAtomic(capabilitiesFile(), data, { backup: capabilitiesBackupFile() })
+		// The files just changed; force the next reader to re-parse them.
+		capabilitiesCache.stamp = capabilitiesStamp()
+		return true
 	}
-	catch (error) {}
+	catch (error) {
+		return false
+	}
+}
+
+const recordCapabilities = (name, payload) => {
+	if (!name || !payload) return null
+	const data = readCapabilities()
+	data[name] = Object.assign({}, payload, {
+		platforms: normalizePlatforms(payload.platforms),
+		at: Date.now(),
+		staleAt: null,
+	})
+	writeCapabilities(data)
+	return data[name]
+}
+
+// Updates replace the script file before the new `inited` snapshot is known.
+// Keep the last known cells (marked stale) so the 取链 table does not collapse
+// to zero columns while the background inspector catches up.
+const markCapabilitiesStale = name => {
+	const data = readCapabilities()
+	if (!name || !data[name]) return null
+	data[name].staleAt = Date.now()
+	writeCapabilities(data)
 	return data[name]
 }
 
 const removeCapabilities = name => {
 	const data = readCapabilities()
 	if (!name || !data[name]) return
-	delete data[name]
-	try {
-		const tmp = capabilitiesFile() + '.tmp'
-		fs.writeFileSync(tmp, JSON.stringify(data), 'utf8')
-		fs.renameSync(tmp, capabilitiesFile())
-	}
-	catch (error) {}
+	// Soft retire: keep the cells for diagnostics/re-enable. Routing filters by
+	// the active source file list, so retired entries never create phantom routes.
+	data[name].retiredAt = Date.now()
+	writeCapabilities(data)
 }
 
 // Health first, then freshness. Untested sources go last so a pile of freshly
@@ -391,23 +614,14 @@ const rename = (name, nextName) => {
 	if (health[entry.name]) {
 		health[clean] = health[entry.name]
 		delete health[entry.name]
-		try {
-			const tmp = healthFile() + '.tmp'
-			fs.writeFileSync(tmp, JSON.stringify(health), 'utf8')
-			fs.renameSync(tmp, healthFile())
-		}
+		try { writeJsonAtomic(healthFile(), health, { backup: healthFile() + '.bak' }) }
 		catch (error) {}
 	}
 	const capabilities = readCapabilities()
 	if (capabilities[entry.name]) {
 		capabilities[clean] = capabilities[entry.name]
 		delete capabilities[entry.name]
-		try {
-			const tmp = capabilitiesFile() + '.tmp'
-			fs.writeFileSync(tmp, JSON.stringify(capabilities), 'utf8')
-			fs.renameSync(tmp, capabilitiesFile())
-		}
-		catch (error) {}
+		writeCapabilities(capabilities)
 	}
 	return clean
 }
@@ -435,7 +649,13 @@ const disable = name => {
 	if (fs.existsSync(target)) throw new Error('停用目录已有同名文件: ' + entry.name)
 
 	fs.renameSync(entry.path, target)
-	removeCapabilities(entry.name)
+	const stale = markCapabilitiesStale(entry.name)
+	if (stale) {
+		stale.disabledAt = Date.now()
+		const data = readCapabilities()
+		data[entry.name] = stale
+		writeCapabilities(data)
+	}
 
 	return entry.name
 }
@@ -449,13 +669,41 @@ const enable = name => {
 	if (fs.existsSync(target)) throw new Error('已有同名音源，无法恢复: ' + clean)
 	ensureDir()
 	fs.renameSync(source, target)
+	const data = readCapabilities()
+	if (data[clean]) {
+		data[clean].disabledAt = null
+		data[clean].staleAt = Date.now()
+		writeCapabilities(data)
+	}
 	return clean
+}
+
+// Compact snapshot used by the admin UI and diagnostics: one row per declared
+// source×platform×quality cell. Built from the same table the router reads, so
+// the page can explain exactly why a quality column has (or has not) cells.
+const capabilityCells = () => {
+	const data = readCapabilities()
+	// Only existing source files create real cells. Retired entries stay in the
+	// snapshot for diagnostics, but must not inflate the column count (or make
+	// the UI think a removed source still routes).
+	const active = new Set(entries().map(entry => entry.name))
+	const cells = []
+	for (const [source, capability] of Object.entries(data)) {
+		if (!capability || capability.retiredAt || capability.disabledAt) continue
+		if (!active.has(source)) continue
+		const platforms = capability.platforms || {}
+		for (const [platform, info] of Object.entries(platforms)) {
+			const qualities = (info && info.qualitys) || []
+			for (const quality of qualities) cells.push({ source, platform, quality })
+		}
+	}
+	return cells
 }
 
 module.exports = {
 	dir, ensureDir, sanitizeName, entries, sortedEntries, resolveEntry,
 	displayNameOf,
 	validateSourceContent, save, remove, removeDisabled, removeMany, rename, readHealth, recordHealth, healthOf, forgetHealth,
-	readCapabilities, capabilitiesOf, recordCapabilities, removeCapabilities, disabledDir, listDisabled,
+	readCapabilities, capabilitiesOf, recordCapabilities, removeCapabilities, markCapabilitiesStale, capabilityCells, capabilityStatus, disabledDir, listDisabled,
 	disable, enable, duplicateGroups, dedupe, hashText, bodyHashText, suggestedName, uniqueName,
 }

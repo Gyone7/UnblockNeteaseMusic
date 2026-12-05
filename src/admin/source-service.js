@@ -17,11 +17,15 @@ const withMutationLock = (key, action) => {
 
 const sourcePath = name => path.join(sources.dir(), name)
 
-const invalidateRuntime = name => {
+const invalidateRuntime = (name, options = {}) => {
 	forgetRuntime(sourcePath(name))
 	runtimeHealth.reset(name)
 	qualityHealth.reset(name)
-	sources.removeCapabilities(name)
+	// An update replaces the file, but the old capability table is still the
+	// only routing knowledge until the new script reports `inited`. Keep it as
+	// a stale snapshot instead of collapsing the 取链 table to zero columns.
+	if (options.keepCapabilities === false) sources.removeCapabilities(name)
+	else sources.markCapabilitiesStale(name)
 	urlCache.clear()
 }
 
@@ -29,7 +33,7 @@ const importSource = (name, content) => {
 	const cleanName = sources.sanitizeName(name)
 	const existed = Boolean(cleanName && sources.resolveEntry(cleanName))
 	const saved = sources.save(name, content)
-	invalidateRuntime(saved)
+	invalidateRuntime(saved, {keepCapabilities: existed})
 	testResults.removeSource(saved, sources.displayNameOf(saved))
 	// Updating a source also invalidates cached delivery URLs, whether invoked
 	// by the admin button or by a GitHub pull.

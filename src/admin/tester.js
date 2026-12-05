@@ -1,4 +1,6 @@
 const sourceRuntime = require('../provider/lx/source-runtime')
+const scheduler = require('../provider/lx/scheduler')
+const activity = require('../provider/lx/activity')
 const qualityHealth = require('../provider/lx/quality-health')
 const declarations = require('../provider/lx/declarations')
 const { searchers, pickForKeyword, musicInfoFor, resolveQuality, toStandardQuality } = require('../provider/lx/index')
@@ -97,6 +99,18 @@ const DEFAULT_CONCURRENCY = 6
 // 1.3s spacing is the same budget as 50 requests / 60s with a small margin.
 const DEFAULT_SOURCE_INTERVAL_MS = 1300
 const MAX_PLATFORM_QUALITY_CONCURRENCY = 2
+
+// Batch testing is a maintenance job. Whenever the client has just asked for a
+// song/list, give the proxy a quiet window before continuing. Script loading
+// (ensureReady) is the expensive part that is not covered by the source-call
+// scheduler, so pause here as well.
+const yieldLoop = () => new Promise(resolve => setImmediate(resolve))
+const cooperativePause = async (control, maxWaitMs = 15000) => {
+	if (control && control.aborted) return false
+	if (activity.recent(1500)) await activity.waitIdle(maxWaitMs, 750)
+	await yieldLoop()
+	return !(control && control.aborted)
+}
 
 const mapLimit = async (items, limit, worker) => {
 	const results = new Array(items.length)
@@ -496,7 +510,7 @@ const callSource = (context, runtime, platform, info, quality, timeoutMs, deadli
 		const remaining = deadline - Date.now()
 		if (deadline && remaining <= 0) return Promise.reject(new Error('测试总预算已用尽'))
 		return withTimeout(
-			Promise.resolve().then(() => runtime.getMusicUrl(platform, info, quality)),
+			Promise.resolve().then(() => scheduler.run('low', () => runtime.getMusicUrl(platform, info, quality))),
 			deadline ? Math.max(1, Math.min(timeoutMs, remaining)) : timeoutMs,
 			`音源取链超时（${Math.round(timeoutMs / 1000)}s）`,
 		)
@@ -531,6 +545,12 @@ const searchMusicInfo = async (platform, keyword, deadline = 0) => {
 	}
 	const remaining = deadline ? deadline - Date.now() : 8000
 	if (remaining <= 0) throw new Error('测试总预算已用尽')
+	if (activity.recent(1500)) await activity.waitIdle(8000, 750)
+	// Search itself is async I/O and cheap compared with loading a source script.
+	// Do not queue it behind the low-priority source pool: if the client stays
+	// active for a long time the queued search would never resolve and the SSE
+	// test stream would look frozen. The heavy getMusicUrl calls in combo()
+	// still go through the scheduler.
 	const list = await withTimeout(Promise.resolve().then(() => searcher(keyword)), Math.min(8000, remaining), '搜索超时（8s）')
 	let value = pickForKeyword(list, keyword)
 	if (value) {
@@ -903,11 +923,12 @@ const run = async (options, emit, control = {}) => {
 	// of concurrency is a whole source, so an all-source sweep runs several
 	// independent sources in parallel without ever giving one source's shared
 	// API key more than one in-flight request.
-	const testPlatform = async (context, code) => {
+	const testPlatform = async (context, code, control) => {
 		const sourceName = context.entry.name
 		const sourceDisplay = sourceLabels.get(sourceName) || displayNameOf(sourceName)
 		const platformName = PLATFORM_NAMES[code] || code
 		if (expired()) return
+		await cooperativePause(control)
 		let runtime
 		try {
 			runtime = await ensureReady(context, 21000, deadline)
@@ -1005,9 +1026,11 @@ const run = async (options, emit, control = {}) => {
 			bump(sourceName, skip)
 			notify('result', skip)
 		}
-		await mapLimit(probeQualities, Math.min(concurrency, MAX_PLATFORM_QUALITY_CONCURRENCY), async q => {
+		const qualityConcurrency = Math.min(2, concurrency, MAX_PLATFORM_QUALITY_CONCURRENCY)
+		await mapLimit(probeQualities, qualityConcurrency, async q => {
 			if (expired()) return
 			const result = await combo(context, runtime, code, musicInfo, q, duration, probeOptions)
+			await yieldLoop()
 			if (expired()) return
 			const key = `${sourceName}|${q}`
 			const bucket = qualityResults.get(key) || { sourceName, quality: q, declared, results: [] }
@@ -1018,12 +1041,15 @@ const run = async (options, emit, control = {}) => {
 		})
 	}
 
-	const sourceConcurrency = Math.min(16, Math.max(concurrency, contexts.length))
+	// A full sweep is a maintenance job: keep it well below the old 16-source
+	// fan-out so playback requests always find free upstream slots. Users can
+	// still raise it explicitly, but the default protects the client.
+	const sourceConcurrency = Math.min(2, Math.max(1, concurrency), contexts.length || 1)
 	await mapLimit(contexts, sourceConcurrency, async context => {
 		for (const code of platforms) {
 			if (expired()) return
 			try {
-				await testPlatform(context, code)
+				await testPlatform(context, code, control)
 			}
 			catch (error) {
 				// A single platform must not abort the whole source sweep.
@@ -1038,6 +1064,7 @@ const run = async (options, emit, control = {}) => {
 				})
 				bump(context.entry.name, { skipped: true, failureKind: 'source' })
 			}
+			await cooperativePause(control)
 		}
 	})
 
@@ -1091,6 +1118,7 @@ const run = async (options, emit, control = {}) => {
 // one quality each, bounded so a single source check never hangs.
 const quickTest = async (name, options = {}) => {
 	const context = createContext(resolveTargets(name)[0])
+	await cooperativePause(null, 8000)
 	const platforms = options.platforms || PLATFORMS
 	const keyword = options.keyword || DEFAULT_KEYWORD
 	const wyKeyword = options.keywordWy || DEFAULT_WY_KEYWORD
@@ -1136,7 +1164,7 @@ const quickTest = async (name, options = {}) => {
 		if (qualities.length) jobs.push({ code, musicInfo, quality: qualities[0] })
 	}
 
-	const results = await mapLimit(jobs, Math.min(platforms.length || 3, 5), async job => {
+	const results = await mapLimit(jobs, Math.min(platforms.length || 2, 2), async job => {
 		const duration = (job.musicInfo.interval || 0) > 0 ? job.musicInfo.interval : 0
 		const result = await combo(context, runtime, job.code, job.musicInfo, job.quality, duration, {
 			headTimeout: 2000,
@@ -1180,6 +1208,7 @@ const probeQuality = async (name, platform, quality, options = {}) => {
 		return { source: displayNameOf(name), platform: requestedPlatform, quality, ok: false, error: '音源不存在', results: [], ms: 0 }
 	}
 	const context = createContext(target)
+	await cooperativePause(null, 8000)
 	const platforms = requestedPlatform ? [requestedPlatform] : (options.platforms || PLATFORMS)
 	const timeoutValue = Number(options.totalTimeout)
 	const deadline = startedAt + (Number.isFinite(timeoutValue) ? Math.max(0, timeoutValue) : 30000)

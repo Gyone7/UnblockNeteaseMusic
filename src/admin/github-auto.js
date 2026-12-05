@@ -8,6 +8,7 @@
 const fs = require('fs')
 const path = require('path')
 const config = require('../config')
+const activity = require('../provider/lx/activity')
 const github = require('./github')
 const sources = require('./sources')
 const sourceService = require('./source-service')
@@ -20,7 +21,7 @@ const MAX_LOG = 200
 const DEFAULTS = {
 	enabled: true,
 	times: ['03:00'],
-	concurrency: 4,
+	concurrency: 2,
 	repoLimit: 10,
 	scriptLimit: 6,
 	testTimeout: 25000,
@@ -60,7 +61,7 @@ const readState = () => {
 	return {
 		enabled: raw.enabled === undefined ? DEFAULTS.enabled : Boolean(raw.enabled),
 		times: times.length ? times : DEFAULTS.times.slice(),
-		concurrency: numberIn(raw.concurrency, 1, 8, DEFAULTS.concurrency),
+		concurrency: numberIn(raw.concurrency, 1, 2, DEFAULTS.concurrency),
 		repoLimit: numberIn(raw.repoLimit, 1, 30, DEFAULTS.repoLimit),
 		scriptLimit: numberIn(raw.scriptLimit, 1, 12, DEFAULTS.scriptLimit),
 		testTimeout: numberIn(raw.testTimeout, 5000, 120000, DEFAULTS.testTimeout),
@@ -99,7 +100,7 @@ const saveSettings = patch => {
 		const times = normalizeTimes(patch.times)
 		raw.times = times.length ? times : DEFAULTS.times.slice()
 	}
-	if (patch.concurrency !== undefined) raw.concurrency = numberIn(patch.concurrency, 1, 8, DEFAULTS.concurrency)
+	if (patch.concurrency !== undefined) raw.concurrency = numberIn(patch.concurrency, 1, 2, DEFAULTS.concurrency)
 	if (patch.repoLimit !== undefined) raw.repoLimit = numberIn(patch.repoLimit, 1, 30, DEFAULTS.repoLimit)
 	if (patch.scriptLimit !== undefined) raw.scriptLimit = numberIn(patch.scriptLimit, 1, 12, DEFAULTS.scriptLimit)
 	if (patch.testTimeout !== undefined) raw.testTimeout = numberIn(patch.testTimeout, 5000, 120000, DEFAULTS.testTimeout)
@@ -407,6 +408,10 @@ const scanUnlocked = async () => {
 	progress.index = 0
 	const importedAll = []
 	await mapLimit(targets, Math.min(2, settings.concurrency), async target => {
+		if (progress.cancelled) return
+		// Keep the client's first-track experience ahead of repository analysis.
+		await activity.waitIdle(10000)
+		if (progress.cancelled) return
 		progress.index += 1
 		progress.current = target.fullName
 		if (progress.cancelled) return
@@ -442,6 +447,9 @@ const scanUnlocked = async () => {
 		progress.total = trackedRepos.length
 		progress.index = 0
 		await mapLimit(trackedRepos, Math.min(2, settings.concurrency), async repo => {
+			if (progress.cancelled) return
+			await activity.waitIdle(10000)
+			if (progress.cancelled) return
 			progress.index += 1
 			progress.current = repo
 			if (progress.cancelled) return
@@ -502,10 +510,12 @@ const refreshUnlocked = async (repos = []) => {
 	progress.phase = 'refresh'
 	progress.total = list.length
 	const importedAll = []
-	await mapLimit(list, Math.max(1, Math.min(4, settings.concurrency)), async repo => {
+	await mapLimit(list, Math.max(1, Math.min(2, settings.concurrency)), async repo => {
+		if (progress.cancelled) return
+		await activity.waitIdle(10000)
+		if (progress.cancelled) return
 		progress.index += 1
 		progress.current = repo
-		if (progress.cancelled) return
 		try {
 			const result = await github.pull({ repo, persist: false })
 			progress.counters.updated += (result.updated || []).length
@@ -605,6 +615,8 @@ const removeRepos = names => {
 // ---- 定时器 ----
 
 let timer = null
+let schedulerStartedAt = 0
+const STARTUP_GRACE_MS = 2 * 60 * 1000
 
 const todayKey = () => {
 	const now = new Date()
@@ -612,6 +624,10 @@ const todayKey = () => {
 }
 
 const tick = () => {
+	// A restart is not an invitation to start a 5-minute crawl. Give the proxy
+	// time to serve the first tracks and let the user finish a quality switch
+	// before any scheduled maintenance is allowed to fire.
+	if (schedulerStartedAt && Date.now() - schedulerStartedAt < STARTUP_GRACE_MS) return
 	const state = readState()
 	if (!state.enabled || progress.running) return
 	const now = new Date()
@@ -639,6 +655,7 @@ const tick = () => {
 
 const startScheduler = () => {
 	if (timer) return
+	schedulerStartedAt = Date.now()
 	timer = setInterval(tick, TICK_MS)
 	if (timer.unref) timer.unref()
 }
