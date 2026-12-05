@@ -138,10 +138,23 @@ const releaseExpired = entry => {
 	return true
 }
 
-// 路由封禁已取消：单元格失败不再全局跳过，只把它排到该音质列的最后，
-// 由下次请求从其他单元格开始取。这里保留状态记录（管理台可看），但
-// 不再据此拦截任何请求。
-const isBanned = () => false
+// 路由封禁：连续失败达到上限，或明确判定“音源虚标”（声明 24bit 实际给
+// 16bit/320k），就把这一格从取链路径里摘掉，直到封禁到期。
+// 之前这里恒返回 false（只排序不拦截），结果 25 个声明 hires、30 个声明
+// flac24bit 的死格每次请求都要重扫一遍，单次取链被拖到 10～18 秒，客户端
+// 等不到响应就表现为“切不上音质”。封禁恢复后死格不再参与，阶梯里的空列
+// 会被 index.js 的 route-prune 剪掉，请求可以立刻落到能交付的档位。
+const isBanned = (source, platform, quality) => {
+	if (source == null || platform == null || quality == null) return false
+	const entry = getEntry(source, platform, quality)
+	if (!entry || !entry.banned) return false
+	// 到期按“失效”处理：允许它重新参与尝试，成功一次就彻底解封。
+	if (releaseExpired(entry)) {
+		persist()
+		return false
+	}
+	return true
+}
 
 // 音质列内的单元格顺序：记录每个单元格最近一次失败时间，排序时失败过的
 // 排到后面（时间越近越靠后），没失败过的保持原来的“音源 → 平台”顺序。
@@ -179,14 +192,24 @@ const record = (source, platform, quality, detail = {}) => {
 		entry.firstFailureAt = entry.firstFailureAt || at
 		entry.lastFailureAt = at
 		entry.lastError = clean(detail.error) || '取链失败'
-		if (isLieError(entry.lastError)) entry.lie = true
+		const lie = isLieError(entry.lastError)
+		if (lie) entry.lie = true
 		if (detail.probe) {
 			entry.probeAttempts = Math.max(0, Number(entry.probeAttempts) || 0) + 1
 			entry.lastProbeAt = at
 		}
-		if (!entry.banned && entry.consecutiveFailures >= FAILURE_LIMIT()) {
-			// 路由封禁已取消：只累计失败次数供管理台观察，不再置 banned。
-			entry.banned = false
+		// 虚标（声明 24bit/hires 实际给 16bit、320k 或试听片段）是音源侧的
+		// 确定性缺陷，重试不会变好，第一次命中就直接封（24 小时）。
+		// 超时、5xx 这类瞬时失败仍按连续失败次数封 10 分钟，避免误杀。
+		if (lie && !entry.banned) {
+			entry.banned = true
+			entry.bannedAt = at
+			entry.banCount = entry.banCount + 1
+		}
+		else if (!entry.banned && entry.consecutiveFailures >= FAILURE_LIMIT()) {
+			entry.banned = true
+			entry.bannedAt = at
+			entry.banCount = entry.banCount + 1
 		}
 	}
 	state.pairs[key] = entry

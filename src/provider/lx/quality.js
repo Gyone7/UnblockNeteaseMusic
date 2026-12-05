@@ -81,7 +81,11 @@ const toStandardQuality = quality => {
 // 留在阶梯里只会多出一列永远取不到的空列，白白消耗轮次和总预算，还会让客户端
 // 看到“点了沉浸环绕声/臻音全景声却一路降档”。这里静态清理，请求连列都进不来。
 // atmos / atmos_plus 不在此列：它们有真实声明，管理台测试档位还要用。
-const RETIRED_QUALITIES = new Set(['sky', 'vivid'])
+// hires 也在退役之列：客户端音质菜单里没有 Hi-Res 入口，而它今天 25 个单元格
+// 0 次成功（声明 hires 实际给 16bit/44.1k 或 320k MP3），每次取链先白扫 5～10 秒
+// 才降档，正是“点高清臻音却切不上去”的主要拖累。24bit 的真实文件仍由
+// flac24bit 列承接。
+const RETIRED_QUALITIES = new Set(['sky', 'vivid', 'hires'])
 const isRetiredQuality = quality => RETIRED_QUALITIES.has(toStandardQuality(quality))
 
 // 客户端音质菜单真正能点、且我们真能交付的档位（升序）。
@@ -289,8 +293,13 @@ const qualityLadder = requested => {
 	const lower = QUALITY_LADDER
 		.filter(quality => QUALITY_RANK[quality] < rank)
 		.sort((a, b) => QUALITY_RANK[b] - QUALITY_RANK[a])
-	const list = [requested].concat(lower)
-	// 退役档位（sky/vivid）直接剔除：点名它们时阶梯从最高可达档位开始，
+	// jymaster 与 master 同 rank，而 QUALITY_LADDER 里只登记了 master：按
+	// rank < 10 过滤会把 master 整列漏掉，母带请求于是跳过 25 个真正声明
+	// master 的单元格，直接从更低档（以前是 hires）开始扫，最终永远给不到母带。
+	// 这里把两个名字都钉在阶梯最前面，保证“点母带先扫母带列”。
+	const head = normalized === 'jymaster' ? ['jymaster', 'master'] : [requested]
+	const list = head.concat(lower)
+	// 退役档位（sky/vivid/hires）直接剔除：点名它们时阶梯从最高可达档位开始，
 	// 不再先给它们留一列空跑。
 	return list
 		.filter(item => !isRetiredQuality(item))
