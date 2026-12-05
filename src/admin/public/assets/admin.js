@@ -1685,7 +1685,7 @@ function renderSwitch() {
             <span>${rate == null ? '无样本' : `${r.successes || 0} 成功 / ${r.failures || 0} 失败`}</span>
           </div>
           <div class="rt-cell rt-latency" data-label="耗时"><b>${r.avgLatencyMs ? fmtDuration(r.avgLatencyMs) : '—'}</b></div>
-          <div class="rt-cell rt-last" data-label="最近活动"><b>${last ? fmtTime(last) : '—'}</b></div>
+          <div class="rt-cell rt-last" data-label="最近活动"><b>${last ? `${logDay(last)} ${logClock(last).slice(0, 5)}` : '—'}</b></div>
           <div class="rt-cell rt-health" data-label="列尾概览">${health}</div>
           <div class="rt-actions">${actions}</div>
           ${detail}
