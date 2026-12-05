@@ -1285,10 +1285,11 @@ document.querySelectorAll('[data-close]').forEach(button => {
     const id = button.getAttribute('data-close');
     if (id === 'sourceDrawerMask') closeSourceDrawer();
     else if (id === 'importModalMask') closeImportModal();
+    else if (id === 'dedupeModalMask') closeDedupeModal();
     else if (id === 'onlineModalMask') closeOnlineModal();
   };
 });
-['importModalMask', 'onlineModalMask', 'sourceDrawerMask'].forEach(id => {
+['importModalMask', 'onlineModalMask', 'sourceDrawerMask', 'dedupeModalMask'].forEach(id => {
   $(id).addEventListener('click', event => {
     if (event.target !== $(id)) return;
     if (id === 'sourceDrawerMask') closeSourceDrawer();
@@ -1359,20 +1360,111 @@ $('runtimeResetAllBtn').onclick = async () => {
   } catch (e) { toast(e.message, true); }
 };
 
+let dedupeScan = null;
+
+function closeDedupeModal() {
+  $('dedupeModalMask').hidden = true;
+}
+
+function dedupeSizeText(size) {
+  const value = Number(size) || 0;
+  if (value < 1024) return value + ' B';
+  if (value < 1024 * 1024) return Math.round(value / 1024) + ' KB';
+  return (value / 1024 / 1024).toFixed(1) + ' MB';
+}
+
+function dedupeVersion(v) {
+  if (!v) return '';
+  const text = String(v);
+  const short = text.length > 22 ? text.slice(0, 21) + '…' : text;
+  return /^v/i.test(short) ? short : 'v' + short;
+}
+
+function dedupeGroupHtml(group, kind) {
+  const keep = (typeof group.keep === 'string' ? { name: group.keep } : group.keep) || {};
+  const version = keep.version ? ` · ${dedupeVersion(keep.version)}` : '';
+  const size = keep.size ? ` · ${dedupeSizeText(keep.size)}` : '';
+  const warn = group.mixedAuthors ? ' <span class="dedupe-warn">同名但作者不同，默认不清理</span>' : '';
+  const extras = group.extras
+    .map(item => `${item.name}${item.version ? `（${dedupeVersion(item.version)}）` : ''}`)
+    .join('、');
+  const names = group.extras.map(item => item.name).join('\n');
+  return `<label class="dedupe-group">
+    <input type="checkbox" data-dedupe-group="${kind}" data-names="${esc(names)}"${group.mixedAuthors ? '' : ' checked'} />
+    <div>
+      <div class="dedupe-keep">保留 <b>${esc(keep.name || '—')}</b>${esc(version)}${esc(size)}${warn}</div>
+      <div class="dedupe-extra-list">多余 ${group.extras.length} 个：${esc(extras)}</div>
+    </div>
+  </label>`;
+}
+
+function updateDedupeButton() {
+  const count = [...document.querySelectorAll('#dedupeList input[data-dedupe-group]:checked')]
+    .reduce((total, box) => total + (box.dataset.names || '').split('\n').filter(Boolean).length, 0);
+  const button = $('dedupeApply');
+  button.disabled = !count;
+  button.textContent = count ? `清理选中（${count}）` : '清理选中';
+}
+
+function renderDedupeReport() {
+  const exact = (dedupeScan && dedupeScan.exact) || { groups: [], extras: 0 };
+  const named = (dedupeScan && dedupeScan.named) || { groups: [], extras: 0 };
+  const total = exact.extras + named.extras;
+  $('dedupeSummary').textContent = total
+    ? `完全相同 ${exact.groups.length} 组 ${exact.extras} 个，同名多版本 ${named.groups.length} 组 ${named.extras} 个`
+    : '没有发现重复或同名多版本音源';
+  if (!total) {
+    $('dedupeList').innerHTML = '<div class="empty">目录里没有字节完全相同的文件，也没有同名多版本。<br>如果仍然觉得音源偏多，可以按名字逐个停用。</div>';
+    updateDedupeButton();
+    return;
+  }
+  const sections = [];
+  if (named.groups.length) {
+    sections.push(`<div class="dedupe-section"><h4>同名多版本 · ${named.groups.length} 组</h4>${named.groups.map(group => dedupeGroupHtml(group, 'name')).join('')}</div>`);
+  }
+  if (exact.groups.length) {
+    sections.push(`<div class="dedupe-section"><h4>字节完全相同 · ${exact.groups.length} 组</h4>${exact.groups.map(group => dedupeGroupHtml(group, 'exact')).join('')}</div>`);
+  }
+  $('dedupeList').innerHTML = sections.join('');
+  $('dedupeList').querySelectorAll('input[data-dedupe-group]').forEach(box => {
+    box.onchange = updateDedupeButton;
+  });
+  updateDedupeButton();
+}
+
 $('srcDedupeBtn').onclick = async () => {
+  $('dedupeModalMask').hidden = false;
+  $('dedupeSummary').textContent = '正在比对文件内容与脚本声明…';
+  $('dedupeList').innerHTML = '<div class="empty">正在比对文件内容与脚本声明…</div>';
+  $('dedupeApply').disabled = true;
   try {
-    const scan = await api('/api/sources/duplicates');
-    if (!scan.groups.length) { toast('没有发现重复音源'); return; }
-    const detail = scan.groups.slice(0, 6).map(group => `保留 ${group.keep}，多余 ${group.extras.length} 份`).join('\n');
-    if (!confirm(`发现 ${scan.groups.length} 组重复，共 ${scan.extras} 个多余文件：\n${detail}${scan.groups.length > 6 ? '\n…' : ''}\n\n多余文件会移到 .disabled/dedupe-*/ 目录保留，但不会出现在可恢复列表。继续？`)) return;
+    dedupeScan = await api('/api/sources/duplicates');
+    renderDedupeReport();
+  }
+  catch (e) {
+    $('dedupeSummary').textContent = '扫描失败';
+    $('dedupeList').innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+  }
+};
+
+$('dedupeApply').onclick = async () => {
+  const names = [...document.querySelectorAll('#dedupeList input[data-dedupe-group]:checked')]
+    .flatMap(box => (box.dataset.names || '').split('\n').filter(Boolean));
+  if (!names.length) return;
+  if (!confirm(`清理 ${names.length} 个多余文件？\n文件会移到 sources/.disabled/dedupe-时间/，不会删除。`)) return;
+  const button = $('dedupeApply');
+  button.disabled = true;
+  try {
     const result = await api('/api/sources/dedupe', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: '{}',
+      body: JSON.stringify({ mode: 'all', names }),
     });
-    toast(`去重完成：移动 ${result.moved.length} 个重复文件${result.failed.length ? `，${result.failed.length} 个失败` : ''}`);
+    toast(`清理完成：移动 ${result.moved.length} 个文件${result.failed.length ? `，${result.failed.length} 个失败` : ''}`);
+    closeDedupeModal();
     await loadState();
-  } catch (e) { toast(e.message, true); }
+  }
+  catch (e) { toast(e.message, true); button.disabled = false; }
 };
 
 $('checkAllUpdates').onclick = async () => {

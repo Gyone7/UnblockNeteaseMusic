@@ -1,4 +1,5 @@
 const path = require('path')
+const fs = require('fs')
 const sources = require('./sources')
 const runtimeHealth = require('../provider/lx/runtime-health')
 const qualityHealth = require('../provider/lx/quality-health')
@@ -27,6 +28,66 @@ const invalidateRuntime = (name, options = {}) => {
 	if (options.keepCapabilities === false) sources.removeCapabilities(name)
 	else sources.markCapabilitiesStale(name)
 	urlCache.clear()
+}
+
+// 同一个脚本反复被检索到时，旧版本会被命名成 `-2`、`-3` 留在目录里。
+// 导入前把同 @name、同作者的旧版本移到 .disabled/superseded-*，只保留最新
+// 一份参与路由；内容完全相同的文件会返回 duplicate，交给调用方按“已存在”跳过。
+const supersedeFamily = (label, content) => {
+	const scriptInfo = require('../provider/lx/script-info')
+	const header = scriptInfo.parseHeader(content)
+	const family = String(header.name || label || '').trim().replace(/\.js$/i, '')
+	if (!family) return { moved: [] }
+	const normAuthor = normAuthorOf
+	const author = normAuthor(header.author)
+	const newHash = sources.hashText(content)
+	const victims = []
+	for (const entry of entriesWithHeader()) {
+		if (entry.family !== family) continue
+		if (author && entry.author && entry.author !== author) continue
+		if (entry.hash === newHash) return { moved: [], duplicate: entry.name }
+		victims.push(entry.name)
+	}
+	if (!victims.length) return { moved: [] }
+	const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 12)
+	const dest = path.join(sources.disabledDir(), `superseded-${stamp}`)
+	const moved = []
+	for (const name of victims) {
+		try {
+			fs.mkdirSync(dest, { recursive: true })
+			fs.renameSync(path.join(sources.dir(), name), path.join(dest, name))
+			sources.removeCapabilities(name)
+			sources.forgetHealth(name)
+			moved.push(name)
+		}
+		catch (error) {}
+	}
+	return { moved }
+}
+
+const normAuthorOf = value => String(value || '').trim().split(/[\s/(（:：]/)[0].toLowerCase()
+
+const entriesWithHeader = () => {
+	const scriptInfo = require('../provider/lx/script-info')
+	return sources.entries().map(entry => {
+		let header = {}
+		let hash = ''
+		try {
+			const text = fs.readFileSync(entry.path, 'utf8')
+			header = scriptInfo.parseHeader(text.slice(0, 8192))
+			hash = sources.hashText(text)
+		}
+		catch (error) {}
+		const family = String((header && header.name) || '').trim().replace(/\.js$/i, '')
+			|| entry.name.replace(/\.js$/i, '').replace(/-\d+$/, '')
+		return {
+			name: entry.name,
+			family,
+			author: normAuthorOf(header && header.author),
+			version: (header && header.version) || '',
+			hash,
+		}
+	})
 }
 
 const importSource = (name, content) => {
@@ -135,6 +196,7 @@ const reconcileTestResults = () =>
 module.exports = {
 	withMutationLock,
 	importSource,
+	supersedeFamily,
 	renameSource,
 	removeSource,
 	removeSources,

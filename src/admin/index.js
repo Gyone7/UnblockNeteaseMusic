@@ -500,15 +500,18 @@ on('POST', '/api/sources/delete-batch', async ({ req, res }) => {
 })
 
 // 扫描重复音源：前端 srcDedupeBtn 先查后确认。
+// exact = 字节完全相同；named = 同一 @name 下的多个版本（-2、-3 堆积）。
 on('GET', '/api/sources/duplicates', ({ res }) => {
-	const groups = sources.duplicateGroups()
-	const extras = groups.reduce((n, group) => n + group.extras.length, 0)
-	return json(res, 200, { ok: true, groups, extras })
+	const report = sources.duplicateReport()
+	return json(res, 200, Object.assign({ ok: true }, report))
 })
 
 // 一键去重：多余文件移到 .disabled/dedupe-*/，可恢复。
-on('POST', '/api/sources/dedupe', ({ res }) => {
-	const result = sourceService.dedupeSources()
+on('POST', '/api/sources/dedupe', async ({ req, res }) => {
+	const body = await readJson(req)
+	const mode = body.mode === 'name' || body.mode === 'exact' ? body.mode : 'all'
+	const names = Array.isArray(body.names) ? body.names.filter(n => typeof n === 'string' && n) : null
+	const result = sourceService.dedupeSources(names && names.length ? { mode, names } : { mode })
 	return json(res, 200, Object.assign({ ok: true }, result, { state: statePayload() }))
 })
 

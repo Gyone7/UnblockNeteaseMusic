@@ -795,7 +795,12 @@ const importItemsUnlocked = async (options = {}) => {
 			const probe = await probeContent(text, `${repo}:${filePath}`)
 			const label = requestedLabel || (probe.meta && probe.meta.name) || header.name || path.basename(filePath, '.js')
 			let savedName
+			let skippedSame = ''
 			await sourceService.withMutationLock(`source:${sources.sanitizeName(label) || label}`, () => {
+				// 同一脚本的新版本会替换旧版本，而不是继续堆出 -2、-3 的副本。
+				const superseded = sourceService.supersedeFamily(label, text)
+				if (superseded.duplicate) { skippedSame = superseded.duplicate; return }
+				for (const name of superseded.moved || []) delete origins[name]
 				const saved = uniqueName(label)
 				savedName = sourceService.importSource(saved, text).name
 				if (hashIndex) hashIndex.set(contentHash, savedName)
@@ -809,6 +814,10 @@ const importItemsUnlocked = async (options = {}) => {
 					checkedAt: Date.now(),
 				}
 			})
+			if (skippedSame) {
+				failed.push({ path: filePath, error: `内容与已有音源完全相同（${skippedSame}），已跳过` })
+				continue
+			}
 			imported.push({ name: savedName, path: filePath, branch: usedBranch, version: origins[savedName].version })
 		}
 		catch (error) {

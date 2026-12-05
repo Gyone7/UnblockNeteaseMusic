@@ -145,31 +145,120 @@ const forgetHealth = name => {
 }
 
 // 一键去重：多余的同内容文件移到 .disabled/dedupe-<时间>/，不直接删。
+const versionParts = value => {
+	const text = String(value || '').replace(/^[^0-9]*/, '')
+	const parts = text.split(/[^0-9]+/).filter(Boolean).slice(0, 4).map(part => Number(part) || 0)
+	while (parts.length < 4) parts.push(0)
+	return parts
+}
+
+const compareVersions = (a, b) => {
+	const left = versionParts(a)
+	const right = versionParts(b)
+	for (let index = 0; index < 4; index += 1) {
+		if (left[index] !== right[index]) return left[index] - right[index]
+	}
+	return 0
+}
+
+// 同一份脚本被反复检索时，不同仓库/不同时间点打包的版本会以 `-2`、`-3`
+// 的名字排在目录里。它们的内容并不相同（版本号、接口修复都不一样），
+// 所以按哈希查不出来；这里按脚本自己声明的 @name 归组，只留最新一份。
+const familyGroups = () => {
+	const map = new Map()
+	for (const entry of entries()) {
+		let header = {}
+		try { header = scriptInfo.parseHeader(fs.readFileSync(entry.path, 'utf8').slice(0, 8192)) } catch (error) {}
+		const display = String((header && header.name) || '').trim()
+			|| entry.name.replace(/\.js$/i, '').replace(/-\d+$/, '')
+		if (!display) continue
+		if (!map.has(display)) map.set(display, [])
+		map.get(display).push({
+			name: entry.name,
+			display,
+			version: (header && header.version) || '',
+			author: (header && header.author) || '',
+			size: entry.size,
+			mtime: entry.mtime,
+		})
+	}
+	return Array.from(map.entries())
+		.filter(pair => pair[1].length > 1)
+		.map(pair => {
+			const list = pair[1].slice()
+			list.sort((a, b) => compareVersions(b.version, a.version) || (b.mtime - a.mtime) || (a.name.length - b.name.length))
+			const keep = list[0]
+			const extras = list.slice(1)
+			const authors = new Set(list.map(item => item.author).filter(Boolean))
+			return {
+				key: pair[0],
+				kind: 'name',
+				keep,
+				extras,
+				mixedAuthors: authors.size > 1,
+			}
+		})
+}
+
+// 汇总两类重复：字节完全相同（exact）和同名多版本（name）。
+const duplicateReport = () => {
+	const exact = duplicateGroups()
+	const named = familyGroups()
+	const exactExtras = exact.reduce((total, group) => total + group.extras.length, 0)
+	const namedExtras = named.reduce((total, group) => total + group.extras.length, 0)
+	return {
+		exact: { groups: exact, extras: exactExtras },
+		named: { groups: named, extras: namedExtras },
+		groups: exact.length + named.length,
+		extras: exactExtras + namedExtras,
+	}
+}
+
+const keepNameOf = group => (typeof group.keep === 'string' ? group.keep : (group.keep && group.keep.name) || '')
+
 const dedupe = (options = {}) => {
-	const groups = duplicateGroups(options)
+	const requested = options.mode
+	const mode = requested === 'name' || requested === 'exact' || requested === 'body'
+		? requested
+		: (options.fuzzy ? 'body' : 'all')
+	const only = Array.isArray(options.names) && options.names.length ? new Set(options.names) : null
 	const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 12)
 	const dest = path.join(disabledDir(), `dedupe-${stamp}`)
 	const moved = []
 	const failed = []
-	if (groups.length) {
-		try { fs.mkdirSync(dest, { recursive: true }) }
-		catch (error) {}
-	}
-	for (const group of groups) {
+	let usedGroups = 0
+
+	const moveGroup = group => {
+		const kept = keepNameOf(group)
+		let touched = false
 		for (const extra of group.extras) {
+			if (only && !only.has(extra.name)) continue
+			touched = true
 			const from = path.join(dir(), extra.name)
 			try {
+				fs.mkdirSync(dest, { recursive: true })
 				fs.renameSync(from, path.join(dest, extra.name))
 				removeCapabilities(extra.name)
 				forgetHealth(extra.name)
-				moved.push({ name: extra.name, kept: group.keep })
+				moved.push({ name: extra.name, kept })
 			}
 			catch (error) {
 				failed.push({ name: extra.name, error: (error && error.message) || '移动失败' })
 			}
 		}
+		if (touched) usedGroups += 1
 	}
-	return { groups: groups.length, moved, failed, dir: groups.length ? dest : null }
+
+	if (mode === 'all' || mode === 'exact' || mode === 'body') {
+		const exact = mode === 'body' ? duplicateGroups({ fuzzy: true }) : duplicateGroups()
+		exact.forEach(moveGroup)
+	}
+	if (mode === 'all' || mode === 'name') {
+		// exact 组已经移走一部分文件，重新扫一次目录，避免对同一文件重复处理。
+		const named = familyGroups()
+		named.forEach(moveGroup)
+	}
+	return { groups: usedGroups, moved, failed, dir: moved.length ? dest : null, mode }
 }
 
 const removeMany = names => {
@@ -705,5 +794,5 @@ module.exports = {
 	displayNameOf,
 	validateSourceContent, save, remove, removeDisabled, removeMany, rename, readHealth, recordHealth, healthOf, forgetHealth,
 	readCapabilities, capabilitiesOf, recordCapabilities, removeCapabilities, markCapabilitiesStale, capabilityCells, capabilityStatus, disabledDir, listDisabled,
-	disable, enable, duplicateGroups, dedupe, hashText, bodyHashText, suggestedName, uniqueName,
+	disable, enable, duplicateGroups, duplicateReport, familyGroups, dedupe, hashText, bodyHashText, suggestedName, uniqueName,
 }

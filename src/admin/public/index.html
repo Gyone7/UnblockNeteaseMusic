@@ -357,6 +357,27 @@ table.res.test-matrix{width:100%;min-width:0;table-layout:auto}
   </div>
 </div>
 
+<!-- ===== 重复音源检查 ===== -->
+<div class="modal-mask" id="dedupeModalMask" hidden>
+  <div class="modal wide dedupe-modal" role="dialog" aria-modal="true" aria-labelledby="dedupeTitle">
+    <div class="modal-head">
+      <div>
+        <h3 id="dedupeTitle">重复音源检查</h3>
+        <p class="modal-sub" id="dedupeSummary">正在扫描…</p>
+      </div>
+      <button class="x" type="button" data-close="dedupeModalMask" aria-label="关闭">×</button>
+    </div>
+    <div class="modal-body">
+      <div id="dedupeList" class="dedupe-list"><div class="empty">正在比对文件内容与脚本声明…</div></div>
+      <p class="dedupe-hint">清理只会把文件移到 <code>sources/.disabled/dedupe-时间/</code>，不会删除。这个子目录不出现在“已停用”列表里，需要找回时在服务器上把文件移回 <code>sources/</code> 即可。</p>
+    </div>
+    <div class="modal-foot">
+      <button class="btn ghost small" type="button" data-close="dedupeModalMask">取消</button>
+      <button class="btn primary" id="dedupeApply" disabled>清理选中</button>
+    </div>
+  </div>
+</div>
+
 <!-- ===== 在线音源（GitHub 自动检索） ===== -->
 <div class="modal-mask" id="onlineModalMask" hidden>
   <div class="modal wide online-modal" role="dialog" aria-modal="true" aria-labelledby="onlineModalTitle">
