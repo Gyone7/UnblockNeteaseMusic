@@ -1,6 +1,9 @@
 services:
   unblockneteasemusic:
     build: .
+    # 与 GitHub Release 发布的镜像同名：本地 docker compose build 会打上这个 tag，
+    # 也可以直接 docker compose pull 拉取 GHCR 上的预构建镜像。
+    image: ghcr.io/gyone7/unblockneteasemusic:latest
     # 8080=HTTP 代理, 8081=HTTPS MITM（容器内部端口，供代理自身回连，无需对外发布）
     command: ["node", "app.js", "-p", "8080:8081"]
     dns:

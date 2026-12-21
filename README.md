@@ -57,6 +57,13 @@ cp .env.example .env
 docker compose up --build -d
 ```
 
+也可以直接拉取 GitHub Release 发布的预构建镜像（`linux/amd64`、`linux/arm64`）：
+
+```bash
+docker pull ghcr.io/gyone7/unblockneteasemusic:latest
+docker compose up -d
+```
+
 首次启动时，容器会在挂载的 `./certs/` 目录生成自签 CA 和服务器证书；已有有效证书不会被覆盖。
 
 默认端口：
