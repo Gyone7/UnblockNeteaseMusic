@@ -55,6 +55,27 @@ test('未调用音源的失败不能归入“换源失败”', () => {
 	assert.strictEqual(summary.failureRate, 1)
 })
 
+test('兜底回包不再统计为请求中断', () => {
+	clearAll()
+	const record = logs.begin({ kind: 'request', method: 'POST', path: '/api/nuser/account/get' })
+	logs.update(record.rid, {
+		status: 200,
+		fallback: 'vip-cache',
+		responsePreview: '{"code":200,"profile":{"userId":10001}}',
+		upstreamError: 'connect ECONNREFUSED 127.0.0.1:80',
+	})
+	logs.finish(record.rid, { status: 200, error: null, matchState: 'fallback', directReason: 'fallback' })
+
+	const list = logs.paged({ filter: 'all', pageSize: 50 })
+	const item = list.items.find(entry => entry.rid === record.rid)
+	assert.equal(item.outcome, 'direct')
+	assert.equal(item.matchState, 'fallback')
+	assert.equal(item.fallback, 'vip-cache')
+	assert.equal(item.error, null)
+	assert.equal(item.failureSide, null)
+	assert.equal(logs.counted().failed, 0)
+})
+
 test('日志脱敏覆盖 Bearer、数值 JSON 密钥并限制预览大小', () => {
 	clearAll()
 	const preview = JSON.stringify({ token: 123456, nested: { password: 'secret' }, message: 'Authorization: Bearer abc.def_123' })

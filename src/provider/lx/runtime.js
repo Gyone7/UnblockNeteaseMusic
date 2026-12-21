@@ -1,3 +1,4 @@
+const { swallow } = require('../../util/swallow')
 const vm = require('vm')
 const fs = require('fs')
 const coreRequest = require('../../request')
@@ -23,7 +24,7 @@ const createRuntime = (filePath, options = {}) => {
 	const forwardConsole = name => (...args) => {
 		if (logger && typeof logger[name] === 'function') {
 			try { return logger[name](...args) }
-			catch (error) {}
+			catch (error) { swallow('provider/lx/runtime.js#1', error) }
 		}
 	}
 	['log', 'info', 'warn', 'error', 'debug', 'trace', 'dir', 'table', 'time', 'timeEnd', 'group', 'groupEnd', 'groupCollapsed', 'assert', 'count', 'countReset', 'clear'].forEach(name => {
@@ -159,11 +160,11 @@ const createRuntime = (filePath, options = {}) => {
 								const wrapped = new String(result.body)
 								Object.keys(parsed).forEach(key => {
 									try { wrapped[key] = parsed[key] }
-									catch (error) {}
+									catch (error) { swallow('provider/lx/runtime.js#2', error) }
 								})
 								result.body = wrapped
 							}
-						} catch (e) {}
+						} catch (e) { swallow('provider/lx/runtime.js#3', e) }
 					}
 				}
 				if (config.switch.debugRequests) {
@@ -282,6 +283,11 @@ const createRuntime = (filePath, options = {}) => {
 		lx,
 	}
 	const context = vm.createContext(sandbox)
+	// 官方/第三方 LX 音源里有不少直接写 `window.lx` 或 `window['lx']`。
+	// Node 沙箱默认没有 window，这类脚本能通过导入校验，却会在加载时抛
+	// “window is not defined”，体检和检查更新都会失败。这里把 window/self
+	// 指向沙箱全局，和浏览器里的行为保持一致。
+	vm.runInContext('globalThis.window = globalThis; globalThis.self = globalThis;', context)
 
 	try {
 		const code = fs.readFileSync(filePath, 'utf8')

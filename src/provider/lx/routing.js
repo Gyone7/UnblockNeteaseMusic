@@ -69,10 +69,9 @@ const planRoutes = ({
 			for (const platform of platformList) {
 				if (isBlocked && isBlocked(entry.source.name, platform, quality)) continue
 				const capabilityTier = entry.tierOfCell(entry.source, platform, quality)
-				// 严格按列：只把“确实声明了这一档”的单元格放进本列。
-				// 声明 flac24bit 的源不应出现在 master 列里被当成 master 试，
-				// 否则同一列会混入不同实际音质，也会把慢请求拖满整列。
-				if (capabilityTier !== 0) continue
+				// 候选必须全部保留：排序只决定“先试谁”，不能把未知/低档单元格
+				// 从本列删掉。删掉会让“能力表为空但脚本能出声”的旧源永远
+				// 拿不到兜底机会，也会让管理台看不到真实覆盖范围。
 				routes.push({
 					source: entry.source,
 					platform,

@@ -1,5 +1,7 @@
 'use strict'
 
+const { swallow } = require('../util/swallow')
+
 // GitHub HTTP boundary: API requests, local rate limiting and download mirrors.
 //
 // The rest of the admin code should never construct api.github.com or
@@ -54,7 +56,7 @@ const apiBases = () => {
 		if (!bases.includes(normalized)) bases.push(normalized)
 	}
 	add(apiBase())
-	try { (config.github.apiMirrors || []).forEach(add) } catch (e) {}
+	try { (config.github.apiMirrors || []).forEach(add) } catch (e) { swallow('admin/github-client.js#1', e) }
 	return bases
 }
 
@@ -211,7 +213,7 @@ const requestJson = async (pathname, options = {}) => {
 			})
 			const text = await res.text()
 			let data = null
-			try { data = JSON.parse(text) } catch (e) {}
+			try { data = JSON.parse(text) } catch (e) { swallow('admin/github-client.js#2', e) }
 			if (!res.ok) {
 				const message = (data && data.message) || `GitHub 返回 HTTP ${res.status}`
 				const limited = (res.status === 403 || res.status === 429) && /rate limit|too many requests/i.test(message)

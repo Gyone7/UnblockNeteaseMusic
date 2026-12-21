@@ -53,6 +53,23 @@ test('isEncryptedMediaUrl rejects encrypted container extensions but allows norm
 	assert.equal(t.isEncryptedMediaUrl(''), false)
 })
 
+test('inspectSource / probeQuality / quickTest 对不存在音源返回失败结果而不抛 500', async () => {
+	const missing = '__definitely-missing__.js'
+	const inspect = await tester.inspectSource(missing)
+	assert.equal(inspect.ok, false)
+	assert.match(inspect.error, /音源不存在/)
+	assert.equal(inspect.capabilities, null)
+
+	const probe = await tester.probeQuality(missing, 'kg', 'flac')
+	assert.equal(probe.ok, false)
+	assert.match(probe.error, /音源不存在/)
+
+	const quick = await tester.quickTest(missing)
+	assert.equal(quick.ok, false)
+	assert.match(quick.error, /音源不存在/)
+})
+
+
 test('isRateLimited matches the common throttle/rate-limit messages', () => {
 	assert.equal(t.isRateLimited('请求过于频繁，请稍后重试'), true)
 	assert.equal(t.isRateLimited('Error: too many requests'), true)
@@ -254,12 +271,12 @@ test('qualitiesFor expands the full tier table or maps a requested one', () => {
 			tx: { qualitys: ['320k'], actions: ['search'] },
 		},
 	}
-	// “全部音质”按客户端 5 档对应的实际取链档位展开（master / flac24bit /
-	// flac / 320k / 128k），与客户端音质菜单同口径；客户端没有入口的
-	// atmos/atmos_plus/hires 不再混进结果。
+	// “全部音质”按客户端 5 档对应的实际取链档位展开（master / hires /
+	// flac / 320k / 128k），与桌面客户端 3.1.43 的菜单同口径；
+	// atmos/atmos_plus 仍只作为音源侧审计档位，不混进测试下拉。
 	assert.deepEqual(t.qualitiesFor(runtime, 'kg', 'all'), {
 		declared: ['128k', '320k', 'flac'],
-		qualities: ['master', 'flac24bit', 'flac', '320k', '128k'],
+		qualities: ['master', 'hires', 'flac', '320k', '128k'],
 		supported: true,
 	})
 	assert.deepEqual(t.qualitiesFor(runtime, 'kg', '320k'), {
@@ -352,4 +369,9 @@ test('callSource applies backoff only after a real rate limit', async () => {
 	const started = Date.now()
 	await t.callSource(context, runtime, 'kg', {}, '320k', 1000)
 	assert.ok(Date.now() - started >= 20)
+})
+
+test('resolveTargets supports explicit source lists and rejects unknown entries', () => {
+	assert.throws(() => t.resolveTargets([]), /没有可用音源/)
+	assert.throws(() => t.resolveTargets(['definitely-missing.js']), /音源不存在: definitely-missing\.js/)
 })

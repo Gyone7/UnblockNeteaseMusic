@@ -2,9 +2,44 @@ const zlib = require('zlib')
 const http = require('http')
 const https = require('https')
 const net = require('net')
+const os = require('os')
+const dns = require('dns')
 const parse = require('url').parse
 
 const translate = host => (global.hosts || {})[host] || host
+
+// 部分部署环境（无全局 IPv6 的内网 / 虚拟机）只有 link-local 或 ::1，DNS 却
+// 同时返回 AAAA；默认连接先试不可达的 v6 会白白吃掉连接预算（表现为建连超时
+// 后才回退 v4，极端情况下预算耗尽上游 502）。本机没有非内网全局 v6 地址时，
+// 解析结果直接剔除 AAAA 只走 IPv4；双栈主机不受影响，仍按系统解析顺序。
+let globalV6Cache = null
+const hasGlobalIPv6 = () => {
+	if (globalV6Cache != null) return globalV6Cache
+	let result = false
+	try {
+		for (const infos of Object.values(os.networkInterfaces())) {
+			for (const info of infos || []) {
+				if (info.family === 'IPv6' && !info.internal && !/^fe80:/i.test(info.address)) { result = true; break }
+			}
+			if (result) break
+		}
+	}
+	catch (error) { result = false }
+	globalV6Cache = result
+	return result
+}
+
+const dualStackLookup = (hostname, options, callback) => {
+	if (typeof options === 'function') { callback = options; options = {} }
+	dns.lookup(hostname, { all: true }, (error, addresses) => {
+		if (error) return callback(error)
+		let list = addresses || []
+		if (!hasGlobalIPv6()) list = list.filter(item => item.family === 4)
+		if (!list.length) return callback(Object.assign(new Error('no usable address for ' + hostname), { code: 'ENETUNREACH' }))
+		if (options.all) return callback(null, list.map(item => ({ address: item.address, family: item.family })))
+		callback(null, list[0].address, list[0].family)
+	})
+}
 
 const create = (url, proxy) => (((typeof(proxy) === 'undefined' ? global.proxy : proxy) || url).protocol === 'https:' ? https : http).request
 
@@ -34,6 +69,8 @@ const configure = (method, url, headers, proxy) => {
 		options.method = method
 		options.headers = headers
 	}
+
+	options.lookup = dualStackLookup
 
 	if (proxy) {
 		options.hostname = translate(proxy.hostname)
@@ -231,5 +268,8 @@ request.read = read
 request.create = create
 request.translate = translate
 request.configure = configure
+request.lookup = dualStackLookup
+request.hasGlobalIPv6 = hasGlobalIPv6
+request.__resetNetworkCache = () => { globalV6Cache = null }
 
 module.exports = request

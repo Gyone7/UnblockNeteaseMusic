@@ -79,10 +79,10 @@ test('statePayload 下发 qualityMeta / qualityBans，不再下发平台顺序�
 		assert.equal(payload.qualityMeta.label.flac, 'FLAC', '前端删除硬编码后中文标签应由后端下发')
 		assert.equal(payload.qualityMeta.label.hires, 'Hi-Res')
 		assert.equal(payload.qualityMeta.label.atmos_plus, 'Atmos+')
-		// order 按 rank 升序
-		const rank = payload.qualityMeta.rank
-		const sorted = [...payload.qualityMeta.order].sort((a, b) => (rank[a] - rank[b]) || a.localeCompare(b))
-		assert.deepEqual(payload.qualityMeta.order, sorted)
+		// order 必须是客户端真实菜单顺序（升序），前端反转后从 Master 到标准。
+		assert.deepEqual(payload.qualityMeta.order, ['128k', '320k', 'flac', 'hires', 'jymaster'])
+		assert.deepEqual([...payload.qualityMeta.order].reverse(), ['jymaster', 'hires', 'flac', '320k', '128k'])
+		assert.equal(payload.qualityMeta.stage.hires, 'hires')
 		// 前端已不再渲染路由策略下拉框，state 里也不再下发这份死数据
 		assert.equal('routingOptions' in payload, false)
 		// 管理台端口以实际配置为准，前端不再硬编码 8088
@@ -128,6 +128,40 @@ test('声明式路由：未注册路径返回 404 而非抛错', async () => {
 	}
 })
 
+test('不存在音源：inspect 返回 400，delete/rename 返回 404 SOURCE_NOT_FOUND，不再归为 500', async () => {
+	const { dir, admin } = setup()
+	try {
+		const inspect = await invoke(admin, 'POST', '/api/sources/inspect', {
+			body: JSON.stringify({ name: '__missing__.js' }),
+		})
+		assert.equal(inspect.status, 400)
+		assert.equal(inspect.json.ok, false)
+		assert.match(inspect.json.error, /音源不存在/)
+
+		const del = await invoke(admin, 'POST', '/api/sources/delete', {
+			body: JSON.stringify({ name: '__missing__.js' }),
+		})
+		assert.equal(del.status, 404)
+		assert.equal(del.json.code, 'SOURCE_NOT_FOUND')
+
+		const rename = await invoke(admin, 'POST', '/api/sources/rename', {
+			body: JSON.stringify({ name: '__missing__.js', nextName: 'renamed.js' }),
+		})
+		assert.equal(rename.status, 404)
+		assert.equal(rename.json.code, 'SOURCE_NOT_FOUND')
+
+		const disable = await invoke(admin, 'POST', '/api/sources/disable', {
+			body: JSON.stringify({ name: '__missing__.js' }),
+		})
+		// 批量停用按逐条失败回填，不抛 500；缺失项进入 failed[]。
+		assert.equal(disable.status, 200)
+		assert.equal(disable.json.ok, false)
+		assert.equal(disable.json.failed.length, 1)
+	} finally {
+		teardown(dir)
+	}
+})
+
 test('URL 导入按脚本 @name 命名，且不同脚本同名时不覆盖已有文件', async t => {
 	const { dir, admin } = setup()
 	const updates = require('../src/admin/updates')
@@ -153,6 +187,144 @@ test('URL 导入按脚本 @name 命名，且不同脚本同名时不覆盖已有
 			['甲音源-2.js', '甲音源.js'],
 		)
 		assert.match(fs.readFileSync(path.join(dir, '甲音源.js'), 'utf8'), /request\(\) \{\}/)
+	}
+	finally { teardown(dir) }
+})
+
+test('URL 导入与上传按脚本 @name 使用音源变更锁，避免和自动拉取并发替换', async t => {
+	const { dir, admin } = setup()
+	const updates = require('../src/admin/updates')
+	const sourceService = require('../src/admin/source-service')
+	t.mock.method(updates, 'fetchPublicText', async () => ({
+		text: '/** @name 并发锁音源 */\nglobalThis.lx = { request() {} }\n',
+	}))
+	const locks = []
+	t.mock.method(sourceService, 'withMutationLock', async (key, action) => {
+		locks.push(key)
+		return action()
+	})
+	try {
+		const viaUrl = await invoke(admin, 'POST', '/api/sources/import-url', {
+			body: JSON.stringify({ url: 'https://example.com/lock.js' }),
+		})
+		assert.equal(viaUrl.json.ok, true)
+		assert.equal(viaUrl.json.results[0].name, '并发锁音源.js')
+		const viaUpload = await invoke(admin, 'PUT', '/api/sources?name=upload-lock.js', {
+			body: '/** @name 并发锁音源 */\nglobalThis.lx = { request() { return 2 } }\n',
+		})
+		assert.equal(viaUpload.json.ok, true)
+		assert.equal(viaUpload.json.name, 'upload-lock.js')
+		assert.deepEqual(locks, ['source:并发锁音源.js', 'source:并发锁音源.js'])
+	}
+	finally { teardown(dir) }
+})
+
+test('URL 导入兼容 window.lx 且缺少 @name 时按链接文件名兜底', async t => {
+	const { dir, admin } = setup()
+	const updates = require('../src/admin/updates')
+	const content = 'window.lx = { request() {} }\n// ' + 'legacy-padding '.repeat(30) + '\n'
+	t.mock.method(updates, 'fetchPublicText', async target => {
+		assert.equal(target, 'https://example.com/legacy-source.js')
+		return { text: content }
+	})
+	try {
+		const result = await invoke(admin, 'POST', '/api/sources/import-url', {
+			body: JSON.stringify({ url: 'https://example.com/legacy-source.js' }),
+		})
+		assert.equal(result.json.ok, true)
+		assert.equal(result.json.results[0].name, 'legacy-source.js')
+		assert.equal(result.json.results[0].kind, 'script')
+		assert.equal(fs.readFileSync(path.join(dir, 'legacy-source.js'), 'utf8'), content)
+		assert.equal(result.json.results[0].meta.name, null)
+	}
+	finally { teardown(dir) }
+})
+
+test('URL 导入显式同名但内容不同时不覆盖已有文件', async t => {
+	const { dir, admin } = setup()
+	const updates = require('../src/admin/updates')
+	const bodies = {
+		'https://example.com/one.js': '/** @name first */\nglobalThis.lx = { request() {} }\n// ' + 'first '.repeat(40),
+		'https://example.com/two.js': '/** @name second */\nglobalThis.lx = { request() { return 2 } }\n// ' + 'second '.repeat(40),
+	}
+	t.mock.method(updates, 'fetchPublicText', async target => ({ text: bodies[target] }))
+	try {
+		const first = await invoke(admin, 'POST', '/api/sources/import-url', {
+			body: JSON.stringify({ url: 'https://example.com/one.js', name: 'safe.js' }),
+		})
+		assert.equal(first.json.results[0].name, 'safe.js')
+		const second = await invoke(admin, 'POST', '/api/sources/import-url', {
+			body: JSON.stringify({ url: 'https://example.com/two.js', name: 'safe.js' }),
+		})
+		assert.equal(second.json.ok, true)
+		assert.equal(second.json.results[0].name, 'safe-2.js')
+		assert.match(fs.readFileSync(path.join(dir, 'safe.js'), 'utf8'), /@name first/)
+		assert.match(fs.readFileSync(path.join(dir, 'safe-2.js'), 'utf8'), /@name second/)
+	}
+	finally { teardown(dir) }
+})
+
+test('本地上传同名但内容不同时不覆盖已有文件', async t => {
+	const { dir, admin } = setup()
+	try {
+		const first = await invoke(admin, 'PUT', '/api/sources?name=upload.js', {
+			body: '/** @name upload first */\nglobalThis.lx = { request() {} }\n// ' + 'first '.repeat(40),
+		})
+		assert.equal(first.json.ok, true)
+		assert.equal(first.json.name, 'upload.js')
+		const second = await invoke(admin, 'PUT', '/api/sources?name=upload.js', {
+			body: '/** @name upload second */\nglobalThis.lx = { request() { return 2 } }\n// ' + 'second '.repeat(40),
+		})
+		assert.equal(second.json.ok, true)
+		assert.equal(second.json.name, 'upload-2.js')
+		assert.match(fs.readFileSync(path.join(dir, 'upload.js'), 'utf8'), /upload first/)
+		assert.match(fs.readFileSync(path.join(dir, 'upload-2.js'), 'utf8'), /upload second/)
+	}
+	finally { teardown(dir) }
+})
+
+test('重复内容导入透传 409 CONFLICT，不再降级成 400', async t => {
+	const { dir, admin } = setup()
+	try {
+		const content = '/** @name dup source */\nglobalThis.lx = { request() {} }\n// ' + 'padding '.repeat(40)
+		const first = await invoke(admin, 'PUT', '/api/sources?name=dup.js', { body: content })
+		assert.equal(first.status, 200)
+		assert.equal(first.json.ok, true)
+
+		const duplicate = await invoke(admin, 'PUT', '/api/sources?name=dup-again.js', { body: content })
+		assert.equal(duplicate.status, 409)
+		assert.equal(duplicate.json.code, 'CONFLICT')
+		assert.equal(duplicate.json.status, 409)
+		assert.match(duplicate.json.error, /已存在相同内容的音源/)
+		// 去重跳过：目录里仍只有第一份音源，没有写入重复文件。
+		assert.deepEqual(fs.readdirSync(dir).filter(name => name.endsWith('.js')), ['dup.js'])
+	}
+	finally { teardown(dir) }
+})
+
+test('非法路由策略导入返回 400 BAD_REQUEST，且当前配置不被改写', async t => {
+	const { dir, admin } = setup()
+	try {
+		const before = await invoke(admin, 'GET', '/api/routing/config/export')
+		assert.equal(before.status, 200)
+
+		const invalid = await invoke(admin, 'POST', '/api/routing/config/import', {
+			body: JSON.stringify({
+				config: {
+					platforms: 'not-an-array',
+					quality: { floor: 'nonexistent-quality' },
+					budgets: { candidateBudgetMs: 'abc' },
+					blocked: 'notarray',
+				},
+			}),
+		})
+		assert.equal(invalid.status, 400)
+		assert.equal(invalid.json.code, 'BAD_REQUEST')
+		assert.match(invalid.json.error, /参数必须是数字：abc/)
+
+		const after = await invoke(admin, 'GET', '/api/routing/config/export')
+		assert.equal(after.status, 200)
+		assert.deepEqual(after.json.config, before.json.config, '非法导入不得改写当前生效配置')
 	}
 	finally { teardown(dir) }
 })

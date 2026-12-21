@@ -1,3 +1,4 @@
+const { swallow } = require('../util/swallow')
 // Background recovery probe for banned source×platform×quality cells.
 //
 // Normal client traffic skips banned cells, so something has to check whether
@@ -77,7 +78,7 @@ const schedule = () => {
 	}
 	timer = setTimeout(async () => {
 		try { await runNow() }
-		catch (error) {}
+		catch (error) { swallow('admin/quality-probe.js#1', error) }
 		schedule()
 	}, wait)
 	if (typeof timer.unref === 'function') timer.unref()

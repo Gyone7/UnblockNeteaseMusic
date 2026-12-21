@@ -11,15 +11,16 @@ test('client quality levels are echoed in the client vocabulary', () => {
 	assert.equal(clientLevelOf({ level: 'exhigh' }), 'exhigh')
 	assert.equal(clientLevelOf({ level: 'lossless' }), 'lossless')
 	assert.equal(clientLevelOf({ level: 'hires' }), 'hires')
-	assert.equal(clientLevelOf({ level: 'jyeffect' }), 'jyeffect')
+	// 已下线的臻音旧名归一为 hires。
+	assert.equal(clientLevelOf({ level: 'jyeffect' }), 'hires')
 	assert.equal(clientLevelOf({ level: 'jymaster' }), 'jymaster')
 })
 
 test('client aliases normalize to the exact level the desktop client uses', () => {
 	assert.equal(clientLevelOf({ level: 'master' }), 'jymaster')
-	assert.equal(clientLevelOf({ level: 'spatial' }), 'jyeffect')
-	assert.equal(clientLevelOf({ level: 'spatial audio' }), 'jyeffect')
-	assert.equal(clientLevelOf({ level: 'spatialaudio' }), 'jyeffect')
+	assert.equal(clientLevelOf({ level: 'spatial' }), 'hires')
+	assert.equal(clientLevelOf({ level: 'spatial audio' }), 'hires')
+	assert.equal(clientLevelOf({ level: 'spatialaudio' }), 'hires')
 	assert.equal(clientLevelOf({ level: 'sq' }), 'lossless')
 	assert.equal(clientLevelOf({ level: 'hq' }), 'exhigh')
 	assert.equal(clientLevelOf({ level: 'hi-res' }), 'hires')

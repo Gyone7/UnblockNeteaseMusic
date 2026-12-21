@@ -2,8 +2,10 @@
 const { normalize, stripQualifiers } = require('./match')
 
 // Progressive keyword fallback. A decorated title or a co-artist list can hide
-// the real search hit; trying the plain title and the stripped title widens the
-// net without ever comparing an unrelated song.
+// the real search hit; trying the plain title, the stripped title and the
+// Netease aliases widens the net without ever comparing an unrelated song.
+// Alias variants are placed last so normal songs still finish on the first
+// keyword and never pay an extra platform search request.
 const queryVariants = info => {
 	const variants = []
 	const push = value => {
@@ -11,15 +13,28 @@ const queryVariants = info => {
 		if (text && !variants.includes(text)) variants.push(text)
 	}
 	const artists = (info.artists || []).map(artist => artist && artist.name).filter(Boolean)
+	const mainArtist = artists[0]
 	push(info.keyword)
-	if (artists[0]) push(`${info.name || ''} ${artists[0]}`)
+	if (mainArtist) push(`${info.name || ''} ${mainArtist}`)
 	push(info.name)
 	const stripped = stripQualifiers(info.name)
 	if (stripped && stripped !== info.name) {
-		if (artists[0]) push(`${stripped} ${artists[0]}`)
+		if (mainArtist) push(`${stripped} ${mainArtist}`)
 		push(stripped)
 	}
-	return variants.slice(0, 4)
+	const aliases = Array.isArray(info.alias) ? info.alias : (typeof info.alias === 'string' ? [info.alias] : [])
+	aliases.slice(0, 2).forEach(raw => {
+		const alias = String(raw == null ? '' : raw).replace(/\s+/g, ' ').trim()
+		if (!alias) return
+		if (mainArtist) push(`${alias} ${mainArtist}`)
+		push(alias)
+		const aliasStripped = stripQualifiers(alias)
+		if (aliasStripped && aliasStripped !== alias) {
+			if (mainArtist) push(`${aliasStripped} ${mainArtist}`)
+			push(aliasStripped)
+		}
+	})
+	return variants.slice(0, 8)
 }
 
 // Loose picker for the admin test: the keyword may be a song OR an artist name,

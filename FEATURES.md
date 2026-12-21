@@ -80,25 +80,26 @@ LX 运行时
 
 只有通过探测的链接才进入可用结果。`master` / `hires` 在特定情况下允许 ≥1000 kbps 的高码率 MP3 作为降级结果，但不会把低码率 MP3 当母带。
 
-### 3.4 音质阶梯与六档适配
+### 3.4 音质阶梯与五档适配
 
-客户端“当前歌曲音质”的六档会保留原始语义，不再全部折叠成 `atmos` 或 `master`：
+客户端“当前歌曲音质”菜单的 5 档（高→低：超清母带 / 高解析度无损 / 无损 / 极高 / 标准）保留原始语义，不再全部折叠成 `atmos` 或 `master`：
 
 | 客户端档位 | 内部起始档位 | 说明 |
 | --- | --- | --- |
+| 超清母带 `jymaster` | `master` | 可回退 `hires` / `flac24bit` |
+| 高解析度无损 `hires` | `hires` | 可回退 `flac24bit` / `flac` |
 | 无损 SQ `lossless` | `flac` | 按 FLAC 取链 |
-| 高解析度无损 `hires` | `hires` | 优先 Hi-Res |
-| 高清臻音 `jyeffect` | `jyeffect` | 可回退 `flac24bit` / `flac` |
-| 沉浸环绕声 `sky` | `sky` | 可回退 `atmos` |
-| 臻音全景声 `vivid` | `vivid` | 可回退 `sky` / `atmos` |
-| 超清母带 `jymaster` | `jymaster` | 可回退 `master` |
+| 极高 `exhigh` | `320k` | MP3 高码率 |
+| 标准 `standard` | `128k` | MP3 |
 
 原则：
 
 - 先在所有音源/平台中寻找声明目标档位的源。
-- 再接受同族近似档位，例如 `sky` 可退 `atmos`、`jyeffect` 可退 `flac24bit`。
+- 再接受同族近似档位，例如 `sky` 可退 `atmos`。
 - 最后才沿 `qualityLadder` 降级。
 - 找不到对应档位时返回实际音质，不伪造 `level`。
+
+> 已下线档位：`jyeffect`（高清臻音）及 `spatial*` 旧名在旧版本客户端、旧音源脚本、旧缓存里仍可能出现，统一静默归一到 `hires`，复用现有 Hi-Res 阶梯；响应回显、日志、管理台矩阵都不再出现该档位。旧的 `sky` / `vivid` 仅保留音源侧兼容映射，菜单不再放出。
 
 ### 3.5 本地会员伪装
 
@@ -340,7 +341,7 @@ LX 运行时
 - 预算参数：窗口、候选预算、单曲预算、候选数、音质尝试数、单源尝试数等。
 - 冷却参数：音源连续失败、平台连续失败、格子失败、限流冷却、频率窗口等。
 
-最低音质是硬下限；音质偏好只在 `lossless/flac` 请求中向前插一档，`hires`、`vivid`、`sky`、`jyeffect` 不会被母带顶掉，找不到仍按阶梯降级。当前线上音质偏好为“跟随客户端”，即 `lossless` 命中 `flac`；若客户端实际发送的是 `lossless`、但希望优先取母带，可把音质偏好设为“母带”，这会让所有 `lossless` 请求先试 `jymaster`。
+最低音质是硬下限；音质偏好只在 `lossless/flac` 请求中向前插一档，`hires`、`vivid`、`sky` 不会被母带顶掉，找不到仍按阶梯降级。当前线上音质偏好为“跟随客户端”，即 `lossless` 命中 `flac`；若客户端实际发送的是 `lossless`、但希望优先取母带，可把音质偏好设为“母带”，这会让所有 `lossless` 请求先试 `jymaster`。
 
 ### 7.3 第二档：精细控制
 
@@ -504,7 +505,7 @@ LX 运行时
 | --- | --- | --- |
 | `LX_SOURCE_PLATFORMS` | 空 | 允许的平台，空表示跟随音源声明 |
 | `LX_SOURCE_QUALITY` | 空 | 音质偏好 |
-| `LX_SOURCE_FOLLOW_LEVEL` | `true` | 六档按客户端原始档位取链 |
+| `LX_SOURCE_FOLLOW_LEVEL` | `true` | 五档按客户端原始档位取链 |
 | `LX_UPGRADE_LOSSLESS_TO_MASTER` | `false` | 不把无损 SQ 临时升级成母带 |
 | `ENABLE_LOCAL_VIP` | `svip` | 本地会员伪装 |
 | `LX_LOCAL_VIP_UID` | 空 | 仅对这些 UID 生效，空表示全部 |

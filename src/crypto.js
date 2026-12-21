@@ -1,3 +1,4 @@
+const { swallow } = require('./util/swallow')
 'use strict'
 
 const crypto = require('crypto')
@@ -99,4 +100,4 @@ module.exports = {
 	}
 }
 
-try {module.exports.kuwoapi = require('./kwDES')} catch(e) {}
+try {module.exports.kuwoapi = require('./kwDES')} catch (e) { swallow('crypto.js#1', e) }

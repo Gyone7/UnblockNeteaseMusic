@@ -1,3 +1,4 @@
+const { swallow } = require('../util/swallow')
 
 'use strict'
 
@@ -18,6 +19,16 @@ const githubClient = require('./github-client')
 const sources = require('./sources')
 const sourceService = require('./source-service')
 const scriptInfo = require('../provider/lx/script-info')
+
+// GitHub 定时拉取也会覆盖本地同名文件。先校验远端脚本的 @name/@author
+// 是否仍是同一身份，避免上游把 A 源改名成 B 源后，本地 A 被静默替换。
+const identityName = value => String(value || '').trim().toLowerCase().replace(/\.js$/i, '')
+const identityAuthor = value => String(value || '').trim().toLowerCase().split(/[\s/(（:：]/)[0]
+const sameSourceIdentity = (left, right) => {
+	if (!left || !right) return false
+	if (identityName(left.name) !== identityName(right.name)) return false
+	return !left.author || !right.author || identityAuthor(left.author) === identityAuthor(right.author)
+}
 const declarations = require('../provider/lx/declarations')
 const { createRuntime } = require('../provider/lx/runtime')
 const { QUALITY_RANK } = require('../provider/lx/quality')
@@ -117,7 +128,7 @@ const readRepoRegistry = () => {
 
 const writeRepoRegistry = registry => {
 	try { fs.writeFileSync(repoRegistryFile(), JSON.stringify(registry, null, '\t')) }
-	catch (e) {}
+	catch (e) { swallow('admin/github.js#1', e) }
 	return registry
 }
 
@@ -132,7 +143,7 @@ const writeRepoRegistryChecked = registry => {
 		fs.renameSync(temporary, target)
 	}
 	catch (error) {
-		try { fs.unlinkSync(temporary) } catch (e) {}
+		try { fs.unlinkSync(temporary) } catch (e) { swallow('admin/github.js#2', e) }
 		throw fail(`保存仓库登记失败：${(error && error.message) || '未知错误'}`, 500)
 	}
 	return registry
@@ -282,7 +293,7 @@ const trackedRepoPaths = repo => {
 			if (origin && origin.repo === repo && origin.path) paths.set(origin.path, name)
 		}
 	}
-	catch (e) {}
+	catch (e) { swallow('admin/github.js#3', e) }
 	return paths
 }
 
@@ -422,7 +433,7 @@ const writeDiscoverCache = payload => {
 			items: payload.items,
 		}, null, '	'))
 	}
-	catch (e) {}
+	catch (e) { swallow('admin/github.js#4', e) }
 }
 
 const rankJsFiles = (tree = []) => {
@@ -472,6 +483,47 @@ const rawUrl = (repo, branch, filePath) =>
 const fetchDownload = githubClient.fetchDownload
 const downloadText = githubClient.downloadText
 
+// Download one script without importing it. The auto-importer uses this to put
+// the exact bytes into a sandbox test; only a passing script is then persisted.
+const fetchScript = async (options = {}) => {
+	const repo = parseRepoRef(options.repo || options.input)
+	if (!repo) throw fail('请输入 owner/repo 或 GitHub 仓库链接', 400)
+	const filePath = String(options.path || options.filePath || '').trim()
+	if (!filePath) throw fail('请选择要测试的脚本', 400)
+	const branch = options.branch ? String(options.branch) : null
+	let buffer = null
+	let usedBranch = branch
+	for (const candidate of branch ? [branch] : ['main', 'master']) {
+		try {
+			buffer = await downloadText(rawUrl(repo, candidate, filePath))
+			usedBranch = candidate
+			break
+		}
+		catch (error) { swallow('admin/github.js#5', error) }
+	}
+	if (!buffer) throw fail('下载脚本失败（分支不存在或文件已删除）', 502)
+	return { repo, branch: usedBranch, path: filePath, buffer, text: buffer.toString('utf8') }
+}
+
+// Test one downloaded script with the real client fetch path. This is the
+// gate used by both auto-import paths: a candidate that cannot pass at least
+// one quality is never written into the source library.
+const testScript = async (options = {}) => {
+	const fetched = await fetchScript(options)
+	const label = String(options.label || options.name || path.basename(fetched.path, '.js')).trim() || path.basename(fetched.path, '.js')
+	const totalTimeout = Math.max(5000, Number(options.totalTimeout) || 25000)
+	const tester = require('./tester')
+	const health = await tester.quickTestText(fetched.text, {
+		name: label,
+		totalTimeout,
+		loadTimeout: Math.min(12000, Math.max(3000, Math.round(totalTimeout / 2))),
+	})
+	const passed = Number(health && health.passed) || 0
+	const degraded = Number(health && health.degraded) || 0
+	const total = Number(health && health.total) || 0
+	return { fetched, label, health, passed, degraded, total }
+}
+
 const silentLogger = { log() {}, info() {}, warn() {}, error() {}, debug() {}, trace() {} }
 
 // 把一个候选脚本放进 LX 沙箱跑一遍，读出它声明的平台与音质。
@@ -509,7 +561,7 @@ const probeContentInline = async (text, label) => {
 		return { ok: false, platforms: {}, best: null, meta: null, error: (error && error.message) || '音源加载失败' }
 	}
 	finally {
-		try { fs.unlinkSync(file) } catch (e) {}
+		try { fs.unlinkSync(file) } catch (e) { swallow('admin/github.js#6', e) }
 	}
 }
 
@@ -532,7 +584,7 @@ const probeContent = async (text, label) => {
 		}
 	}
 	finally {
-		try { fs.unlinkSync(file) } catch (e) {}
+		try { fs.unlinkSync(file) } catch (e) { swallow('admin/github.js#7', e) }
 	}
 	if (probeCache.size > 500) {
 		const oldest = probeCache.keys().next().value
@@ -590,7 +642,7 @@ const analyzeRepo = async (options = {}) => {
 		// A cached analysis of a newly-typed repo still needs to create its
 		// registry record; an existing record removed mid-flight must stay gone.
 		if (!existedBefore && !skipIfMissing) {
-			try { attachAnalysis(repo, cached) } catch (e) {}
+			try { attachAnalysis(repo, cached) } catch (e) { swallow('admin/github.js#8', e) }
 		}
 		return decorateAnalysis(cached)
 	}
@@ -618,7 +670,7 @@ const analyzeRepo = async (options = {}) => {
 	let meta = null
 	if (!picked.length) {
 		source = 'tree'
-		try { meta = await requestJson(`/repos/${repo}`) } catch (e) {}
+		try { meta = await requestJson(`/repos/${repo}`) } catch (e) { swallow('admin/github.js#9', e) }
 		usedBranch = usedBranch || (meta && meta.default_branch) || 'main'
 		try {
 			const treeData = await requestJson(`/repos/${repo}/git/trees/${encodeURIComponent(usedBranch)}?recursive=1`)
@@ -673,7 +725,7 @@ const analyzeRepo = async (options = {}) => {
 		truncated: Math.max(candidateTotal, items.length) > items.length,
 		items,
 	})
-	try { attachAnalysis(repo, result, { skipIfRemoved: existedBefore || skipIfMissing }) } catch (e) {}
+	try { attachAnalysis(repo, result, { skipIfRemoved: existedBefore || skipIfMissing }) } catch (e) { swallow('admin/github.js#10', e) }
 	return decorateAnalysis(result)
 }
 
@@ -693,7 +745,7 @@ const writeOrigins = data => {
 		fs.renameSync(temporary, target)
 	}
 	finally {
-		try { fs.unlinkSync(temporary) } catch (e) {}
+		try { fs.unlinkSync(temporary) } catch (e) { swallow('admin/github.js#11', e) }
 	}
 }
 
@@ -756,7 +808,7 @@ const sourceHashIndex = () => {
 			const hash = sha256(buffer)
 			if (!index.has(hash)) index.set(hash, name)
 		}
-		catch (error) {}
+		catch (error) { swallow('admin/github.js#12', error) }
 	}
 	return index
 }
@@ -775,12 +827,17 @@ const importItemsUnlocked = async (options = {}) => {
 		const filePath = String(target.path || target)
 		const requestedLabel = target && target.label ? String(target.label).trim().slice(0, 80) : ''
 		try {
-			let buffer = null
-			let usedBranch = branch
-			for (const candidate of branch ? [branch] : ['main', 'master']) {
-				try { buffer = await downloadText(rawUrl(repo, candidate, filePath)); usedBranch = candidate; break } catch (e) {}
+			// The auto-importer already downloaded and sandbox-tested this exact
+			// script; reuse those bytes instead of downloading a second copy.
+			let buffer = target.content
+				? (Buffer.isBuffer(target.content) ? target.content : Buffer.from(target.content))
+				: null
+			let usedBranch = target.branch || branch
+			if (!buffer) {
+				const fetched = await fetchScript({ repo, branch, path: filePath })
+				buffer = fetched.buffer
+				usedBranch = fetched.branch
 			}
-			if (!buffer) throw fail('下载脚本失败（分支不存在或文件已删除）', 502)
 			const text = buffer.toString('utf8')
 			sources.validateSourceContent(text)
 			const contentHash = sha256(buffer)
@@ -861,6 +918,25 @@ const pullUnlocked = async (options = {}) => {
 				const text = buffer.toString('utf8')
 				sources.validateSourceContent(text)
 				const header = scriptInfo.parseHeader(text)
+				const entry = sources.resolveEntry(name)
+				const currentHeader = entry ? scriptInfo.parseHeader(fs.readFileSync(entry.path, 'utf8')) : {}
+				const currentIdentity = {
+					name: currentHeader.name || path.basename(name, '.js'),
+					author: currentHeader.author || '',
+				}
+				const remoteIdentity = {
+					name: header.name || currentIdentity.name,
+					author: header.author || '',
+				}
+				if (!sameSourceIdentity(currentIdentity, remoteIdentity)) {
+					origin.checkedAt = Date.now()
+					originChanges[name] = origin
+					failed.push({
+						name,
+						error: `远端脚本身份已变化（本地：${currentIdentity.name}${currentIdentity.author ? ' / ' + currentIdentity.author : ''}；远端：${remoteIdentity.name}${remoteIdentity.author ? ' / ' + remoteIdentity.author : ''}），已跳过覆盖`,
+					})
+					return
+				}
 				sourceService.importSource(name, text)
 				originChanges[name] = Object.assign(origin, { sha, version: header.version || origin.version })
 				probe = await probeContent(text, `${origin.repo}:${origin.path}`)
@@ -905,7 +981,7 @@ const readSyncState = () => {
 
 const saveSyncState = patch => {
 	const state = Object.assign(readSyncState(), patch)
-	try { fs.writeFileSync(syncFile(), JSON.stringify(state, null, '\t')) } catch (e) {}
+	try { fs.writeFileSync(syncFile(), JSON.stringify(state, null, '\t')) } catch (e) { swallow('admin/github.js#13', e) }
 	return state
 }
 
@@ -1032,8 +1108,30 @@ const autoHarvest = async (repos = [], options = {}) => {
 					continue
 				}
 				harvest.currentScript = `${repo.fullName}:${item.path}`
+				let tested = null
 				try {
-					const result = await importItems({ repo: repo.fullName, branch: analysis.branch, items: [{ path: item.path }], dedupeHash: true, hashIndex })
+					tested = await testScript({ repo: repo.fullName, branch: analysis.branch, path: item.path, label })
+				}
+				catch (error) {
+					harvest.failed.push({ repo: repo.fullName, path: item.path, error: (error && error.message) || '测试失败' })
+					continue
+				}
+				if (!tested || tested.passed < 1) {
+					const reason = !tested || tested.total <= 0
+						? '没有可测平台/音质'
+						: `通过 ${tested.passed}/${tested.total}${tested.degraded ? `，降级 ${tested.degraded}` : ''}`
+					harvest.skipped += 1
+					harvest.notes.push(`${label} 未通过测试（${reason}），未导入`)
+					continue
+				}
+				try {
+					const result = await importItems({
+						repo: repo.fullName,
+						branch: tested.fetched.branch,
+						items: [{ path: item.path, label: tested.label, content: tested.fetched.buffer, branch: tested.fetched.branch }],
+						dedupeHash: true,
+						hashIndex,
+					})
 					if (result.imported.length) {
 						const saved = result.imported[0]
 						harvest.imported.push({ repo: repo.fullName, path: item.path, name: saved.name, version: saved.version })
@@ -1051,7 +1149,7 @@ const autoHarvest = async (repos = [], options = {}) => {
 		}
 		const importedNames = harvest.imported.map(item => item && item.name).filter(Boolean)
 		if (importedNames.length) {
-			try { require('./auto-pipeline').enqueue(importedNames) } catch (error) {}
+			try { require('./auto-pipeline').enqueue(importedNames) } catch (error) { swallow('admin/github.js#14', error) }
 		}
 	}
 	finally {
@@ -1147,7 +1245,7 @@ const startBatchAnalysis = (options = {}) => {
 					const message = (error && error.message) || '分析失败'
 					batchAnalysis.failed.push({ repo: item.fullName, error: message })
 					if (item.fromRegistry) {
-						try { recordAnalysisFailure(item.fullName, message) } catch (e) {}
+						try { recordAnalysisFailure(item.fullName, message) } catch (e) { swallow('admin/github.js#15', e) }
 					}
 				}
 			}
@@ -1259,6 +1357,8 @@ module.exports = {
 	discover,
 	analyzeRepo,
 	importItems,
+	fetchScript,
+	testScript,
 	pull,
 	pullRepo,
 	runPull,

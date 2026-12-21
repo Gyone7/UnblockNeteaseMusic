@@ -420,3 +420,20 @@ docker compose up -d --no-build
 - 文件 md5：`hook.js 0f74d08fb352c7857ff3a28d122f20e9`、`provider/lx/config.js 0c1d09d33dc00b03514ca3f5a919af13`、`provider/lx/quality.js 65456ebce86b69856c849172a95e762e`。
 - 回滚镜像 `unblockneteasemusic:rollback-20261128-pre-quality`（= `d3caa39d`）；另保留 `unblockneteasemusic:rollback-20261128-pre-kghash`（= `f5b0aaa0`）。源码备份 `/opt/unblockneteasemusic/_backup/src-20261128-quality/`（hook/config/quality 部署前版本，另含 `quality-pre-hash-fix.js`）。
 
+## 25. 下线「高清臻音」jyeffect 档位（2026-12-21）
+
+### 25.1 背景
+jyeffect（高清臻音 Spatial Audio）在取链模块里没有音源能精确声明，长期只能落到 flac24bit/flac 降级；该入口只会让客户端看到“点了必降档”的档位。本轮整体下线，菜单收敛为 5 档（超清母带 / 高解析度无损 / 无损 / 极高 / 标准）。
+
+### 25.2 处理
+- 元数据源 `src/quality-meta.js`：活动档位、别名、rank、码率、菜单顺序、stage 全部收敛为 5 档；`jyeffect` 与 `spatial*` 旧名作为历史别名归一到 `hires`。
+- 后端 `vip.js`、`hook/quality.js`、`routing-config.js`、`provider/lx/*`（quality/attempt/index/config/prefetch/url-cache/route-executor/match）、`admin/*` 清理独立档位分支；`privilege.flag` 清除 bit17（臻音），hideHires 不回归。
+- 持久化兼容：旧 `.quality-health.json` / `.quality-memory.json` / `.test-results.json` 等读取时把旧 jyeffect 条目迁移/归一到 hires，不崩、不显示独立列；旧路由配置 `floor=jyeffect` 归一为 hires。
+- 旧客户端/旧音源脚本仍发 `jyeffect` / `spatial*` 时静默降级为 hires，复用现有 hires 阶梯；响应 level、日志、页面/接口都不再出现该档位。
+- 前端 `index.html`、`20-updates.js` 与脚本 `simulate-client-quality.js`、`summarize-quality-sim.js` 同步为 5 档。
+
+### 25.3 验证与交付
+- 本地 `npm test` 440/440 通过；新增 9 个下线回归用例（5 档菜单、flag 清位、legacy 归一、旧配置/旧缓存/旧日志兼容、错误文案与 rawQualitys 归一、矩阵列一致）。
+- VM 实测、音质切换测试数据与改动摘要见 `docs/下线高清臻音-20261221.md`。
+
+

@@ -115,7 +115,7 @@ const runRoute = async ({ stages, route, deadline, attemptOne, recordTimeout, tr
 		}
 		const report = { quality: stage.quality, attempts: 0, failures: 0, outcome: 'pending' }
 		state.stages.push(report)
-		const failureLimit = ['atmos', 'atmos_plus', 'sky', 'vivid', 'jyeffect'].includes(stage.quality)
+		const failureLimit = ['atmos', 'atmos_plus', 'sky', 'vivid'].includes(stage.quality)
 			? Math.min(route.atmosTries, route.rungFailures) : route.rungFailures
 		while (!state.stopped && !state.winner && remaining() > 0 && Date.now() < stage.deadline) {
 			while (!state.stopped && !state.winner && stage.inflight < route.hedge && active.size < route.slots

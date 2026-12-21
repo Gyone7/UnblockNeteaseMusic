@@ -38,18 +38,20 @@ test('defaults match the shipped deployment', () => {
 	assert.equal(config.cache.urlMax, 200)
 	assert.equal(config.cache.runtimeMax, 24)
 	assert.equal(config.circuit.failures, 3)
-	assert.equal(config.route.maxAttempts, 12)
+	assert.equal(config.route.maxAttempts, 128)
 	assert.equal(config.route.sourceTries, 3)
 	assert.equal(config.probe.headTimeoutMs, 1800)
 	assert.equal(config.probe.getTimeoutMs, 2800)
 	assert.equal(config.logs.quotaSource, 300)
 	assert.equal(config.logs.quotaOther, 100)
 	assert.equal(config.scheduler.intervalMs, 0)
-	assert.equal(config.route.hedge, 1)
+	assert.equal(config.route.hedge, 4)
+	assert.equal(config.route.hedgeDelayMs, 600)
+	assert.equal(config.route.fastDeliverMs, 3000)
 	assert.equal(config.route.searchWarm, false)
 	assert.equal(config.route.rungFailures, 2)
 	assert.equal(config.route.atmosTries, 2)
-	assert.equal(config.route.slots, 2)
+	assert.equal(config.route.slots, 6)
 	assert.equal(config.route.candidateBudgetMs, 4000)
 	assert.equal(config.route.readyTimeoutMs, 3000)
 	assert.equal(config.sources.allLimit, 16)
@@ -64,7 +66,7 @@ test('defaults match the shipped deployment', () => {
 	assert.equal(config.admin.maxImportBytes, 8 * 1024 * 1024)
 	assert.equal(config.admin.bodyMaxBytes, 9 * 1024 * 1024)
 	assert.equal(config.runtime.initTimeoutMs, 20000)
-	assert.equal(config.testResults.maxResults, 800)
+	assert.equal(config.testResults.maxResults, 2000)
 	assert.equal(config.testResults.maxSearches, 20)
 	assert.equal(config.testResults.saveDelayMs, 200)
 })
@@ -115,8 +117,8 @@ test('v1 持久化默认预算迁移到 v2，但保留自定义值', () => {
 	})
 	assert.equal(result.status, 0, result.stderr)
 	assert.deepEqual(JSON.parse(result.stdout.trim().split('\n').pop()), {
-		version: 2, slots: 2, sourceTries: 3, timeoutMs: 15000,
-		maxAttempts: 12, candidates: 1, rungFailures: 2, candidateBudgetMs: 1234,
+		version: 2, slots: 6, sourceTries: 3, timeoutMs: 15000,
+		maxAttempts: 128, candidates: 1, rungFailures: 2, candidateBudgetMs: 1234,
 	})
 })
 
@@ -165,7 +167,7 @@ test('routing policy overrides defaults and environment variables take precedenc
 
 	clear(['LX_ROUTE_SLOTS'])
 	routingConfig.reset()
-	assert.equal(config.route.slots, 2)
+	assert.equal(config.route.slots, 6)
 })
 
 test('routing updates are atomic when a later field is invalid', () => {
@@ -190,6 +192,23 @@ test('routing rejects non-boolean platform switches and prototype keys', () => {
 	assert.deepEqual(routingConfig.exportPolicy(), before)
 	assert.deepEqual(routingConfig.sourcePolicy('__proto__'), {mode: 'auto', weight: 1})
 	assert.equal({}.mode, undefined)
+})
+
+test('非法路由配置归类为 BAD_REQUEST(400)，不再冒泡成 500 INTERNAL', () => {
+	const before = routingConfig.exportPolicy()
+	const cases = [
+		() => routingConfig.update({ platforms: { kg: 'false' } }),
+		() => routingConfig.update({ budgets: { slots: true } }),
+		() => routingConfig.replaceConfig({ preset: 'typo' }),
+	]
+	for (const run of cases) {
+		let caught
+		try { run() } catch (error) { caught = error }
+		assert.ok(caught, '预期抛出错误')
+		assert.equal(caught.code, 'BAD_REQUEST')
+		assert.equal(caught.status, 400)
+	}
+	assert.deepEqual(routingConfig.exportPolicy(), before, '非法导入不得改写当前配置')
 })
 
 test('unbounded timeout settings reject values that overflow timers', () => {

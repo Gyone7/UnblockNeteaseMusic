@@ -1,10 +1,12 @@
+const { swallow } = require('../../util/swallow')
 // 单次取链：音源实例就绪 -> 按声明音质取链 -> 探测校验。
 const path = require('path')
 const config = require('../../config')
 const { getRuntime, waitReady } = require('./source-runtime')
-const { resolveQuality, bestQuality, qualityMismatch, flacResolutionError, flacSpecLabel, musicInfoFor, rankOf, toStandardQuality, acceptsForStage, deliveredTier, specTierOf } = require('./quality')
+const { resolveQuality, probeQualityForStage, bestQuality, qualityMismatch, flacResolutionError, flacSpecLabel, musicInfoFor, rankOf, toStandardQuality, acceptsForStage, deliveredTier, specTierOf } = require('./quality')
 const { probe, probeLog, probeFlacDetails } = require('./probe')
 const scheduler = require('./scheduler')
+const declarations = require('./declarations')
 
 // 给单个音源调用（搜索/取链）加硬超时，防止某个音源的慢接口把整首歌的
 // 总预算耗光，导致后续降级档位没机会尝试。
@@ -79,20 +81,16 @@ const attempt = async (context, platform, quality, info, getItems, tried, deadli
 	try {
 		const capability = context.capabilities
 		let sourceMtime = 0
-		try { sourceMtime = require('fs').statSync(context.file).mtimeMs } catch (error) {}
+		try { sourceMtime = require('fs').statSync(context.file).mtimeMs } catch (error) { swallow('provider/lx/attempt.js#1', error) }
 		const platformsMissing = !capability || !capability.platforms || !Object.keys(capability.platforms).length
 		const needsLearn = platformsMissing || (sourceMtime && Number(capability.at) < sourceMtime)
 		if (needsLearn) {
-			const declarations = require('./declarations')
 			const store = require('../../admin/sources')
 			const snapshot = declarations.snapshot(instance)
 			const platforms = {}
 			for (const [code, info] of Object.entries(snapshot.platforms || {})) {
 				if (code === 'local') continue
-				platforms[code] = {
-					qualitys: (info && info.qualitys) || [],
-					actions: (info && info.actions) || [],
-				}
+				platforms[code] = Object.assign({}, info)
 			}
 			if (Object.keys(platforms).length) {
 				context.capabilities = store.recordCapabilities(context.name, {
@@ -102,32 +100,23 @@ const attempt = async (context, platform, quality, info, getItems, tried, deadli
 			}
 		}
 	}
-	catch (error) {}
-	const declared = (instance.sources[platform] && instance.sources[platform].qualitys) || []
-	if (!declared.length) return { skip: true, reason: '平台未声明可用音质' }
+	catch (error) { swallow('provider/lx/attempt.js#2', error) }
+	const platformInfo = instance.sources[platform]
+	const declared = (platformInfo && platformInfo.qualitys) || []
+	const forcedQuality = options && options.forcedQuality
+	if (!forcedQuality && platformInfo && !declarations.supportsMusicUrl(platformInfo)) {
+		return { skip: true, reason: '平台未声明 musicUrl 动作' }
+	}
+	if (!declared.length && !forcedQuality && !allowFallback) return { skip: true, reason: '平台未声明可用音质' }
 
-	let actual = resolveQuality(declared, quality)
-	// resolveQuality 允许同族近似（jyeffect->flac24bit、hires->master），
-	// 但非最后一档只接受精确档位或更高档；否则低档源会在高档阶段抢先成功，
-	// 真正点名该档位的源永远没机会，客户端表现为"切换不过去/跳错档"。
-	// 例外：客户端点名「高清臻音」时，只声明 hires/flac24bit 的源也要取一次链，
-	// 由后面按 STREAMINFO 实测是否为 96kHz/24bit——真 96k 才算 jyeffect，
-	// 不够就继续往下走，既不假交付也不会让真源被这条规则挡住。
-	const requestedQuality = String(quality || '').toLowerCase()
-	const provisionalSpatial = (requestedQuality === 'jyeffect'
-			&& ['hires', 'flac24bit', '24bit'].includes(toStandardQuality(actual)))
-		|| (requestedQuality === 'sky'
-			&& ['atmos', 'atmos_plus'].includes(toStandardQuality(actual)))
-	if (actual && !acceptsForStage(actual, quality, allowFallback) && !provisionalSpatial) {
-		actual = null
-	}
-	if (!actual) {
-		// 只有走到最后一档（已经试完所有更高档位）才允许“最接近的档位”兜底。
-		// 否则仅支持 320k 的源会在 hires 阶段提前成功，真正的 Hi-Res 源就没机会了。
-		if (!allowFallback) return { skip: true, reason: '音质未声明' }
-		actual = bestQuality(declared, quality)
-	}
-	if (!actual) return { skip: true, reason: '音质无法映射' }
+	let actual = forcedQuality || resolveQuality(declared, quality) || probeQualityForStage(declared, quality)
+	// 无能力声明的旧脚本（或尚未 learn 的源）只在最后一档兜底：直接用当前
+	// 阶梯档位向音源取链，由实测结果决定真实档位；非最后一档不浪费轮次。
+	if (!actual && allowFallback) actual = bestQuality(declared, quality) || quality
+	// 严格按列：非最后一档只接受同族声明；最后一档允许跨族兜底。
+	const provisional = Boolean(forcedQuality)
+	if (actual && !acceptsForStage(actual, quality, allowFallback) && !provisional) actual = null
+	if (!actual) return { skip: true, reason: '音质未声明' }
 	// 最低音质是硬下限：源里映射出来的档位如果低于 floor，直接跳过，
 	// 避免设置“最低 Hi-Res”后仍然返回 flac24bit/320k。
 	if (minQuality && rankOf(actual) < rankOf(minQuality)) {
@@ -197,13 +186,12 @@ const attempt = async (context, platform, quality, info, getItems, tried, deadli
 			}
 			// A FLAC container alone is not enough for hires/24-bit/master. Some
 			// sources advertise a high tier but serve 16bit/44.1kHz or 24bit/96kHz
-			// FLAC; verify STREAMINFO before accepting. Include jyeffect because a
-			// plain lossless FLAC is not spatial audio either.
-			const resolutionChecked = ['flac', 'hires', 'flac24bit', 'jyeffect', 'master', 'jymaster', 'atmos', 'atmos_plus']
-			// 客户端点名高音质档（Hi-Res/臻音/环绕/母带）时，无论 URL 看起来像不像
+			// FLAC; verify STREAMINFO before accepting.
+			const resolutionChecked = ['flac', 'hires', 'flac24bit', 'master', 'jymaster', 'atmos', 'atmos_plus']
+			// 客户端点名高音质档（Hi-Res/环绕/母带）时，无论 URL 看起来像不像
 			// FLAC，都必须读 STREAMINFO：不是 FLAC、或体积小到像试听片段的，一律
-			// 判失败，杜绝“响应写 jymaster/jyeffect、实际给 128k MP3 片段”。
-			const strictRequest = ['hires', 'jyeffect', 'sky', 'jymaster', 'master'].includes(toStandardQuality(quality))
+			// 判失败，杜绝“响应写 jymaster、实际给 128k MP3 片段”。
+			const strictRequest = ['hires', 'sky', 'jymaster', 'master'].includes(toStandardQuality(quality))
 			const needFlacCheck = resolutionChecked.includes(toStandardQuality(actual)) || strictRequest
 			// 先嗅探真实容器，再做 MIME/后缀判定。酷狗/酷我/网易云都出现过
 			// 真 FLAC 被标成 audio/mpeg 的情况；如果先看 MIME，会在读
@@ -226,9 +214,9 @@ const attempt = async (context, platform, quality, info, getItems, tried, deadli
 			if (needFlacCheck) {
 				// 酷狗/酷我等直链既不写 .flac 后缀，也常把 content-type 标成
 				// audio/mpeg，仅凭 URL 判断会漏掉真 FLAC，交付档位就永远按
-				// 音源声明回显（24bit/96kHz 的真臻音被写成 Hi-Res）。这里统一
-				// 读一次 STREAMINFO：是 FLAC 就按实测规格校验并回填档位，不是
-				// 就退回原来的“看起来像 FLAC”判断，避免误伤高码率 MP3 降级。
+				// 音源声明回显。这里统一读一次 STREAMINFO：是 FLAC 就按实测规格
+				// 校验并回填档位，不是就退回原来的“看起来像 FLAC”判断，避免误伤
+				// 高码率 MP3 降级。
 				const looksFlac = /flac/i.test(probeResult.type || '')
 					|| /\.flac(?:[?#]|$)/i.test(url)
 					|| /[?&](?:q|quality|format)=flac(?:[&#]|$)/i.test(url)
@@ -253,7 +241,7 @@ const attempt = async (context, platform, quality, info, getItems, tried, deadli
 					continue
 				}
 				if (isFlac || looksFlac) {
-					const resolutionError = flacResolutionError(flacInfo, actual)
+					const resolutionError = flacResolutionError(flacInfo, actual, quality)
 					if (resolutionError) {
 						lastError = {
 							error: resolutionError,
@@ -264,9 +252,9 @@ const attempt = async (context, platform, quality, info, getItems, tried, deadli
 						}
 						continue
 					}
+					// 交付档位按实测分辨率封顶到客户端点名档位：点 hires 拿到
+					// 24bit/192 仍回 hires（不越级冒充母带）；实测不足时回真实规格。
 					if (isFlac) deliveredQuality = deliveredTier(actual, targetQuality || quality, flacInfo)
-					// 实测规格只记录、不拦截：客户端点名 jyeffect/母带时，16bit/44.1k
-					// 的完整 FLAC 也照常交付（回显点名档位），位深差异留在 spec 里。
 					if (String(quality || '').toLowerCase() === 'sky' && !allowFallback) {
 						// 沉浸环绕声（已退役，仅为兼容旧请求）：只有真实 6 声道才算。
 						const channels = Number(flacInfo && flacInfo.channels) || 0
@@ -286,6 +274,15 @@ const attempt = async (context, platform, quality, info, getItems, tried, deadli
 			if (config.switch.matchLog) {
 				console.log(`[match] ${platform} ${deliveredQuality} | 命中: ${item.name} / ${item.singer} / ${item.albumName || '-'} / ${item.interval || '-'}s | 目标: ${info.name} / ${(info.album && info.album.name) || '-'}`)
 			}
+			const typeText = String(probeResult.type || '').toLowerCase()
+			let codec = isFlac ? 'flac' : null
+			if (!codec) {
+				if (/audio\/(?:mpeg|mp3)|application\/octet-stream/i.test(typeText) || /\.mp3(?:[?#]|$)/i.test(url)) codec = 'mp3'
+				else if (/flac/i.test(typeText) || /\.flac(?:[?#]|$)/i.test(url)) codec = 'flac'
+			}
+			const size = Number(probeResult.size) || 0
+			const seconds = duration > 0 ? (duration > 1000 ? duration / 1000 : duration) : 0
+			const estimatedBr = size && seconds > 0 ? Math.round(size * 8 / seconds) : null
 			return {
 				url,
 				platform,
@@ -296,6 +293,15 @@ const attempt = async (context, platform, quality, info, getItems, tried, deadli
 				specTier: flacInfo && flacInfo.flac ? specTierOf(flacInfo) : null,
 				probe: probeLog(probeResult),
 				track: trackOf(item),
+				// 把已经探测到的容器/规格一并带出，外层 provider/match 可以直接
+				// 复用，避免成功取链后再对同一个直链做一次重复的 Range 探测。
+				codec,
+				type: probeResult.type || '',
+				size,
+				br: isFlac ? estimatedBr : null,
+				sampleRate: flacInfo && flacInfo.flac ? Number(flacInfo.sampleRate) || null : null,
+				bitsPerSample: flacInfo && flacInfo.flac ? Number(flacInfo.bitsPerSample) || null : null,
+				channels: flacInfo && flacInfo.flac ? Number(flacInfo.channels) || null : null,
 			}
 		}
 		catch (error) {

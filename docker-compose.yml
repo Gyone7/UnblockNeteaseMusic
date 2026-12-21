@@ -18,6 +18,9 @@ services:
       # 封禁寿命：到期后按半开放回路由（连续失败清零），避免瞬时超时把
       # Hi-Res/母带格子永久封死，客户端切档时整档没有音源可试。
       LX_QUALITY_BAN_TTL_MS: "600000"
+      # 全局音源取链并发闸门：默认 6，代码上限 16。实测 16 路并发 16 首母带
+      # 全部成功且未触发源站封禁/限流，这里固定为实测最高值 16。
+      LX_GLOBAL_SOURCE_SLOTS: "16"
       # 启动空窗期播放请求的等待上限：等到音源就绪就继续，超时才回 503。
       LX_STARTUP_GUARD_WAIT_MS: "8000"
       LX_QUALITY_PROBE_INTERVAL_MS: "300000"
@@ -37,6 +40,11 @@ services:
       # 可选：只给指定网易云 UID 伪装会员，逗号分隔；不要提交个人 UID。
       LX_SOURCE_LOG: "false"
       LX_ADMIN_PORT: "8088"
+      # 每请求 stdout 日志（MITM/TUNNEL）默认关闭：管理台日志已完整记录，
+      # 容器 json-file 不再被播放请求刷屏。排查代理转发时临时设为 "1"。
+      LX_HTTP_LOG: "0"
+      # docker logs 时间戳与本地时间对齐（管理台页面本来就用浏览器时区）。
+      TZ: "Asia/Shanghai"
       # 其余阈值/缓存/超时全部集中在 src/config.js，按需用环境变量覆盖：
       #   LX_URL_CACHE_TTL_MS=300000        直链缓存 TTL（毫秒）
       #   LX_URL_CACHE_MAX=200              直链缓存条数
@@ -72,6 +80,15 @@ services:
       timeout: 5s
       retries: 3
       start_period: 20s
+    # 退出时留出时间：app.js 收到 SIGTERM 会 flush sources/.fallback/ 再关闭监听，
+    # 最多等 5s；这里给 10s，避免 docker 直接 SIGKILL 丢最后一次缓存写入。
+    stop_grace_period: 10s
+    # json-file 默认不轮转，长期运行会把磁盘写满；限制单文件 10MB、保留 3 份。
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     security_opt:
       - no-new-privileges:true
     cap_drop:

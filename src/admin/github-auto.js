@@ -1,3 +1,4 @@
+const { swallow } = require('../util/swallow')
 'use strict'
 
 // 自动音源检索：定时去 GitHub 找音源仓库 → 分析脚本 → 多线程实测 → 只导入能用的。
@@ -11,8 +12,6 @@ const config = require('../config')
 const activity = require('../provider/lx/activity')
 const github = require('./github')
 const sources = require('./sources')
-const sourceService = require('./source-service')
-const tester = require('./tester')
 
 const TICK_MS = 30 * 1000
 const CATCH_UP_MS = 10 * 60 * 1000
@@ -61,7 +60,7 @@ const readState = () => {
 	return {
 		enabled: raw.enabled === undefined ? DEFAULTS.enabled : Boolean(raw.enabled),
 		times: times.length ? times : DEFAULTS.times.slice(),
-		concurrency: numberIn(raw.concurrency, 1, 2, DEFAULTS.concurrency),
+		concurrency: numberIn(raw.concurrency, 1, 8, DEFAULTS.concurrency),
 		repoLimit: numberIn(raw.repoLimit, 1, 30, DEFAULTS.repoLimit),
 		scriptLimit: numberIn(raw.scriptLimit, 1, 12, DEFAULTS.scriptLimit),
 		testTimeout: numberIn(raw.testTimeout, 5000, 120000, DEFAULTS.testTimeout),
@@ -82,7 +81,7 @@ const writeState = patch => {
 		fs.mkdirSync(config.sources.dir, { recursive: true })
 		fs.writeFileSync(stateFile(), JSON.stringify(next, null, '\t'))
 	}
-	catch (error) {}
+	catch (error) { swallow('admin/github-auto.js#1', error) }
 	return next
 }
 
@@ -100,7 +99,7 @@ const saveSettings = patch => {
 		const times = normalizeTimes(patch.times)
 		raw.times = times.length ? times : DEFAULTS.times.slice()
 	}
-	if (patch.concurrency !== undefined) raw.concurrency = numberIn(patch.concurrency, 1, 2, DEFAULTS.concurrency)
+	if (patch.concurrency !== undefined) raw.concurrency = numberIn(patch.concurrency, 1, 8, DEFAULTS.concurrency)
 	if (patch.repoLimit !== undefined) raw.repoLimit = numberIn(patch.repoLimit, 1, 30, DEFAULTS.repoLimit)
 	if (patch.scriptLimit !== undefined) raw.scriptLimit = numberIn(patch.scriptLimit, 1, 12, DEFAULTS.scriptLimit)
 	if (patch.testTimeout !== undefined) raw.testTimeout = numberIn(patch.testTimeout, 5000, 120000, DEFAULTS.testTimeout)
@@ -137,8 +136,9 @@ const progress = {
 	current: null,
 	total: 0,
 	index: 0,
-	counters: { repos: 0, scripts: 0, imported: 0, usable: 0, disabled: 0, updated: 0, unchanged: 0, failed: 0 },
+	counters: { repos: 0, scripts: 0, imported: 0, usable: 0, rejected: 0, disabled: 0, updated: 0, unchanged: 0, failed: 0 },
 	imported: [],
+	rejected: [],
 	failed: [],
 	log: [],
 }
@@ -153,8 +153,9 @@ const resetProgress = () => {
 		current: null,
 		total: 0,
 		index: 0,
-		counters: { repos: 0, scripts: 0, imported: 0, usable: 0, disabled: 0, updated: 0, unchanged: 0, failed: 0 },
+		counters: { repos: 0, scripts: 0, imported: 0, usable: 0, rejected: 0, disabled: 0, updated: 0, unchanged: 0, failed: 0 },
 		imported: [],
+		rejected: [],
 		failed: [],
 		log: [],
 	})
@@ -175,6 +176,7 @@ const snapshot = () => ({
 	index: progress.index,
 	counters: Object.assign({}, progress.counters),
 	imported: progress.imported.slice(-40),
+	rejected: progress.rejected.slice(-40),
 	failed: progress.failed.slice(-40),
 	log: progress.log.slice(-40),
 })
@@ -270,70 +272,97 @@ const originsOfRepo = repo => {
 	return tracked
 }
 
-// 测试刚导入的音源：能用就留下，不能用直接移进 .disabled/，不留半残配置。
-const testImported = async (entries, settings) => {
-	if (!entries.length) return
-	progress.phase = 'test'
-	progress.total = entries.length
-	progress.index = 0
-	await mapLimit(entries, settings.concurrency, async entry => {
-		progress.index += 1
-		progress.current = entry.name
-		if (progress.cancelled) return
-		let health = null
-		try {
-			health = await tester.quickTest(entry.name, {
-				totalTimeout: settings.testTimeout,
-				loadTimeout: Math.min(12000, Math.max(3000, Math.round(settings.testTimeout / 2))),
-			})
-		}
-		catch (error) {
-			progress.counters.failed += 1
-			progress.failed.push({ repo: entry.repo, name: entry.name, error: (error && error.message) || '测试失败' })
-			recordRepo(entry.repo, { note: `${entry.name} 测试失败` })
-			return
-		}
-		const passed = Number(health && health.passed) || 0
-		const degraded = Number(health && health.degraded) || 0
-		const total = Number(health && health.total) || 0
-		const usable = total > 0 && passed + degraded > 0
-		if (usable) {
-			progress.counters.usable += 1
-			progress.imported.push({
-				repo: entry.repo,
-				name: entry.name,
-				passed,
-				degraded,
-				total,
-				usable: true,
-			})
-			log(`${entry.repo}：${entry.name} 可用（${passed}/${total}${degraded ? `，降级 ${degraded}` : ''}）`)
-			return
-		}
-		try { sourceService.disableSources([entry.name]) } catch (error) {}
-		progress.counters.disabled += 1
-		progress.imported.push({ repo: entry.repo, name: entry.name, passed, degraded, total, usable: false })
-		log(`${entry.repo}：${entry.name} 无可用音质（${passed}/${total}），已移入停用目录`)
+// 先下载候选脚本，在临时文件里跑真实取链测试；只有至少一个平台/音质
+// 精确通过，才调用 importItems 写入音源库。测试失败不会出现在管理台，
+// 也不会留下 health/capabilities/quality-ban 记录。
+const testCandidate = async (repo, branch, item, settings) => {
+	const label = String((item.meta && item.meta.name) || path.basename(item.path, '.js')).trim() || path.basename(item.path, '.js')
+	return github.testScript({
+		repo,
+		branch,
+		path: item.path,
+		label,
+		totalTimeout: settings.testTimeout,
 	})
 }
 
 const importCandidates = async (repo, branch, candidates, settings) => {
 	if (!settings.autoImport || !candidates.length) return []
-	const imported = []
-	for (const item of candidates) {
-		if (progress.cancelled) break
+	progress.phase = 'test'
+	progress.total = candidates.length
+	progress.index = 0
+	const tested = await mapLimit(candidates, settings.concurrency, async item => {
+		if (progress.cancelled) return { item, cancelled: true }
+		progress.index += 1
+		const label = String((item.meta && item.meta.name) || path.basename(item.path, '.js'))
+		progress.current = label
 		try {
-			const result = await github.importItems({
+			return { item, tested: await testCandidate(repo, branch, item, settings) }
+		}
+		catch (error) {
+			return { item, error: (error && error.message) || '测试失败' }
+		}
+	})
+
+	const imported = []
+	for (const record of tested) {
+		if (progress.cancelled) break
+		const item = record.item
+		const label = String((item.meta && item.meta.name) || path.basename(item.path, '.js'))
+		if (record.cancelled) continue
+		if (record.error) {
+			progress.counters.failed += 1
+			progress.failed.push({ repo, path: item.path, error: `测试失败：${record.error}` })
+			log(`${repo}：${label} 测试失败，未导入（${record.error}）`)
+			continue
+		}
+		const result = record.tested
+		// 只认真正通过的音质；0/5 或仅“降级 1”都不算通过，宁可少导。
+		if (!result || result.passed < 1) {
+			const reason = !result || result.total <= 0
+				? '没有可测平台/音质'
+				: `通过 ${result.passed}/${result.total}${result.degraded ? `，降级 ${result.degraded}` : ''}`
+			progress.counters.rejected += 1
+			progress.rejected.push({ repo, name: label, passed: result ? result.passed : 0, degraded: result ? result.degraded : 0, total: result ? result.total : 0, error: reason })
+			log(`${repo}：${label} 未通过测试（${reason}），未导入`)
+			continue
+		}
+		try {
+			const resultImport = await github.importItems({
 				repo,
-				branch,
-				items: [{ path: item.path, label: (item.meta && item.meta.name) || undefined }],
+				branch: result.fetched.branch,
+				items: [{
+					path: item.path,
+					label: result.label,
+					content: result.fetched.buffer,
+					branch: result.fetched.branch,
+				}],
 				dedupeHash: true,
 			})
-			for (const entry of result.imported || []) {
-				imported.push({ repo, name: entry.name })
+			for (const entry of resultImport.imported || []) {
+				imported.push({ repo, name: entry.name, passed: result.passed, degraded: result.degraded, total: result.total })
 				progress.counters.imported += 1
+				progress.counters.usable += 1
+				progress.imported.push({
+					repo,
+					name: entry.name,
+					passed: result.passed,
+					degraded: result.degraded,
+					total: result.total,
+					usable: true,
+				})
+				// 预测试没有写盘，导入成功后再把这次真实结果落到该音源名下。
+				sources.recordHealth(entry.name, {
+					passed: result.passed,
+					degraded: result.degraded,
+					total: result.total,
+					skipped: result.health && result.health.skipped,
+					declared: result.health && result.health.declared,
+					mode: 'auto-import',
+				})
+				log(`${repo}：${result.label} 通过并导入（${result.passed}/${result.total}${result.degraded ? `，降级 ${result.degraded}` : ''}）`)
 			}
-			for (const failure of result.failed || []) {
+			for (const failure of resultImport.failed || []) {
 				if (!String(failure.error || '').includes('完全相同')) {
 					progress.counters.failed += 1
 					progress.failed.push({ repo, path: item.path, error: failure.error })
@@ -406,7 +435,6 @@ const scanUnlocked = async () => {
 	progress.phase = 'analyze'
 	progress.total = targets.length
 	progress.index = 0
-	const importedAll = []
 	await mapLimit(targets, Math.min(2, settings.concurrency), async target => {
 		if (progress.cancelled) return
 		// Keep the client's first-track experience ahead of repository analysis.
@@ -432,7 +460,6 @@ const scanUnlocked = async () => {
 		const candidates = candidatesOf(analysis, settings, tracked)
 		if (!candidates.length) return
 		const imported = await importCandidates(target.fullName, analysis.branch, candidates, settings)
-		importedAll.push(...imported)
 		if (imported.length) {
 			const before = Number((repoStats()[target.fullName] || {}).imported) || 0
 			recordRepo(target.fullName, { imported: before + imported.length })
@@ -466,8 +493,6 @@ const scanUnlocked = async () => {
 		})
 	}
 
-	await testImported(importedAll, settings)
-
 	progress.phase = 'done'
 	progress.running = false
 	progress.finishedAt = Date.now()
@@ -479,13 +504,14 @@ const scanUnlocked = async () => {
 		scripts: progress.counters.scripts,
 		imported: progress.counters.imported,
 		usable: progress.counters.usable,
+		rejected: progress.counters.rejected,
 		disabled: progress.counters.disabled,
 		updated: progress.counters.updated,
 		failed: progress.counters.failed,
 		ms: progress.finishedAt - progress.startedAt,
 	}
 	writeState({ lastRunAt: result.at, lastResult: result })
-	log(`完成：导入 ${result.imported} 个，可用 ${result.usable} 个`)
+	log(`完成：通过并导入 ${result.imported} 个，未通过 ${result.rejected} 个`)
 	return snapshot()
 }
 
@@ -509,7 +535,6 @@ const refreshUnlocked = async (repos = []) => {
 	resetProgress()
 	progress.phase = 'refresh'
 	progress.total = list.length
-	const importedAll = []
 	await mapLimit(list, Math.max(1, Math.min(2, settings.concurrency)), async repo => {
 		if (progress.cancelled) return
 		await activity.waitIdle(10000)
@@ -541,13 +566,10 @@ const refreshUnlocked = async (repos = []) => {
 		const tracked = originsOfRepo(repo)
 		const candidates = candidatesOf(analysis, settings, tracked)
 		if (candidates.length) {
-			const imported = await importCandidates(repo, analysis.branch, candidates, settings)
-			importedAll.push(...imported)
+			await importCandidates(repo, analysis.branch, candidates, settings)
 		}
 		recordRepo(repo, { lastRefreshAt: Date.now(), note: '已重新拉取' })
 	})
-	await testImported(importedAll, settings)
-
 	progress.phase = 'done'
 	progress.running = false
 	progress.finishedAt = Date.now()
@@ -558,6 +580,7 @@ const refreshUnlocked = async (repos = []) => {
 		repos: list.length,
 		imported: progress.counters.imported,
 		usable: progress.counters.usable,
+		rejected: progress.counters.rejected,
 		disabled: progress.counters.disabled,
 		updated: progress.counters.updated,
 		unchanged: progress.counters.unchanged,
@@ -565,7 +588,7 @@ const refreshUnlocked = async (repos = []) => {
 		ms: progress.finishedAt - progress.startedAt,
 	}
 	writeState({ lastRunAt: result.at, lastResult: result })
-	log(`重新拉取完成：${list.length} 个仓库，更新 ${result.updated} 个，新导入 ${result.imported} 个`)
+	log(`重新拉取完成：${list.length} 个仓库，更新 ${result.updated} 个，通过并导入 ${result.imported} 个，未通过 ${result.rejected} 个`)
 	return snapshot()
 }
 
@@ -607,7 +630,7 @@ const removeRepos = names => {
 				writeState(raw)
 			}
 		}
-		catch (error) {}
+		catch (error) { swallow('admin/github-auto.js#2', error) }
 	}
 	return { removed: removed.length, names: removed, total: repoRows().length }
 }
@@ -684,5 +707,8 @@ module.exports = {
 		readStateRaw,
 		tick,
 		nextRunAt,
+		resetProgress,
+		importCandidates,
+		testCandidate,
 	},
 }

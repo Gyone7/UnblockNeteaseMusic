@@ -46,16 +46,23 @@ const httpUrl = value => {
 	}
 }
 
+// 兼容早期/第三方 LX 源：有的脚本没有 @name，但会通过
+// `window.lx` 或 `globalThis.lx` 注册自己。洛雪官方对缺失 @name 的脚本
+// 也会用文件名兜底导入，这里不再一刀切拒绝。
+const LX_RUNTIME_RE = /(?:globalThis|window)\s*(?:\.\s*lx|\[\s*['"]lx['"]\s*\])|EVENT_NAMES\s*[:=]|lx\.request\s*=|lx\.on\s*\(/u
+
 const parseHeader = rawScript => {
 	const fields = parseFields(rawScript)
 	const warnings = []
-	if (!fields.name) warnings.push('缺少官方要求的 @name')
+	if (!fields.name) warnings.push('缺少 @name，将使用文件名或链接名兜底')
 	else if (Array.from(fields.name).length > 24) warnings.push('@name 超过官方建议的 24 个字符')
 	if (fields.description && Array.from(fields.description).length > 36) warnings.push('@description 超过官方建议的 36 个字符')
 	if (fields.homepage && !httpUrl(fields.homepage)) warnings.push('@homepage 不是有效的 HTTP 地址')
 	if (fields.updateUrl && !httpUrl(fields.updateUrl)) warnings.push('@update_url 不是有效的 HTTP 地址')
+	const legacyRuntime = LX_RUNTIME_RE.test(String(rawScript || ''))
 	return Object.assign({}, fields, {
-		valid: Boolean(fields.name),
+		valid: Boolean(fields.name) || legacyRuntime,
+		legacyRuntime,
 		warnings,
 	})
 }

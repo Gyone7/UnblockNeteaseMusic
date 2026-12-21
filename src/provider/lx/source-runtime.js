@@ -1,3 +1,4 @@
+const { swallow } = require('../../util/swallow')
 // 音源文件发现与 LX 运行时实例缓存（按 mtime 失效、LRU 上限）。
 const fs = require('fs')
 const path = require('path')
@@ -17,7 +18,7 @@ const listSourceNames = () => {
 	try {
 		names = fs.readdirSync(dir).filter(name => name.toLowerCase().endsWith('.js'))
 	}
-	catch (error) {}
+	catch (error) { swallow('provider/lx/source-runtime.js#1', error) }
 	return names
 }
 
@@ -54,7 +55,7 @@ const getRuntime = file => {
 	file = file || resolveSourceFile()
 	if (!file) throw new Error('没有可用音源，请先在管理台导入音源脚本')
 	let mtime = 0
-	try { mtime = fs.statSync(file).mtimeMs } catch (error) {}
+	try { mtime = fs.statSync(file).mtimeMs } catch (error) { swallow('provider/lx/source-runtime.js#2', error) }
 	const key = `${file}:${mtime}`
 	const cached = runtimeCache.get(key)
 	if (cached) {

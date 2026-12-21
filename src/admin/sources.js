@@ -1,7 +1,10 @@
+const { swallow } = require('../util/swallow')
 const fs = require('fs')
 const path = require('path')
 const crypto = require('crypto')
+const errors = require('../errors')
 const scriptInfo = require('../provider/lx/script-info')
+const declarations = require('../provider/lx/declarations')
 const config = require('../config')
 
 const MAX_SOURCE_BYTES = config.admin.maxImportBytes
@@ -27,7 +30,7 @@ const writeJsonAtomic = (target, value, options = {}) => {
 			const current = fs.statSync(target)
 			if (current.size > 2) fs.copyFileSync(target, backup)
 		}
-		catch (error) {}
+		catch (error) { swallow('admin/sources.js#1', error) }
 	}
 	const temporary = `${target}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`
 	try {
@@ -39,7 +42,7 @@ const writeJsonAtomic = (target, value, options = {}) => {
 		return false
 	}
 	finally {
-		try { fs.unlinkSync(temporary) } catch (error) {}
+		try { fs.unlinkSync(temporary) } catch (error) { swallow('admin/sources.js#2', error) }
 	}
 }
 
@@ -81,7 +84,7 @@ const findSameContent = content => {
 		try {
 			if (hashFile(entry.path) === hash) return entry.name
 		}
-		catch (error) {}
+		catch (error) { swallow('admin/sources.js#3', error) }
 	}
 	return null
 }
@@ -117,7 +120,7 @@ const duplicateGroups = (options = {}) => {
 			if (!map.has(hash)) map.set(hash, [])
 			map.get(hash).push(entry)
 		}
-		catch (error) {}
+		catch (error) { swallow('admin/sources.js#4', error) }
 	}
 	return Array.from(map.entries())
 		.filter(pair => pair[1].length > 1)
@@ -138,10 +141,16 @@ const forgetHealth = name => {
 	if (!data[name]) return
 	delete data[name]
 	try {
-		writeJsonAtomic(healthFile(), data, { backup: healthFile() + '.bak' })
+		// 删除最后一条记录时不能写 "{}"（writeJsonAtomic 会拒写空对象，
+		// 旧文件于是原地留下，成为“已删除音源仍有体检成绩”的幽灵）。
+		if (Object.keys(data).length) writeJsonAtomic(healthFile(), data, { backup: healthFile() + '.bak' })
+		else {
+			try { fs.unlinkSync(healthFile()) } catch (error) { swallow('admin/sources.js#5', error) }
+			try { fs.unlinkSync(healthFile() + '.bak') } catch (error) { swallow('admin/sources.js#6', error) }
+		}
 		healthCache.stamp = ''
 	}
-	catch (error) {}
+	catch (error) { swallow('admin/sources.js#7', error) }
 }
 
 // 一键去重：多余的同内容文件移到 .disabled/dedupe-<时间>/，不直接删。
@@ -168,7 +177,7 @@ const familyGroups = () => {
 	const map = new Map()
 	for (const entry of entries()) {
 		let header = {}
-		try { header = scriptInfo.parseHeader(fs.readFileSync(entry.path, 'utf8').slice(0, 8192)) } catch (error) {}
+		try { header = scriptInfo.parseHeader(fs.readFileSync(entry.path, 'utf8').slice(0, 8192)) } catch (error) { swallow('admin/sources.js#8', error) }
 		const display = String((header && header.name) || '').trim()
 			|| entry.name.replace(/\.js$/i, '').replace(/-\d+$/, '')
 		if (!display) continue
@@ -209,7 +218,10 @@ const duplicateReport = () => {
 	return {
 		exact: { groups: exact, extras: exactExtras },
 		named: { groups: named, extras: namedExtras },
-		groups: exact.length + named.length,
+		// 兼容 UI/API：顶层 groups 返回合并后的组列表（空目录为 []），
+		// groupCount 给需要计数的调用方。
+		groups: exact.concat(named),
+		groupCount: exact.length + named.length,
 		extras: exactExtras + namedExtras,
 	}
 }
@@ -308,7 +320,7 @@ const displayNameOf = name => {
 		const header = scriptInfo.parseHeader(fs.readFileSync(entry.path, 'utf8').slice(0, 8192))
 		friendly = header && header.name ? String(header.name).trim() : null
 	}
-	catch (error) {}
+	catch (error) { swallow('admin/sources.js#9', error) }
 	const result = friendly || entry.name
 	displayNameCache.set(entry.path, { mtime: entry.mtime, name: result })
 	return result
@@ -338,7 +350,7 @@ const readHealth = () => {
 			const backup = JSON.parse(fs.readFileSync(healthFile() + '.bak', 'utf8'))
 			if (backup && typeof backup === 'object') data = backup
 		}
-		catch (error2) {}
+		catch (error2) { swallow('admin/sources.js#10', error2) }
 	}
 	healthCache = { stamp, data }
 	return data
@@ -357,9 +369,16 @@ const recordHealth = (name, result) => {
 		passed,
 		degraded,
 		total,
+		// quickTest 只抽测实际可用的平台/音质，total 可能远小于源声明的平台数。
+		// 把“跳过”和“声明平台数”一起落盘，管理台才能显示真实覆盖范围，
+		// 不会把一次 1/1 的抽测看成全量通过。
+		skipped: Number(result && result.skipped) || 0,
+		declared: Number(result && result.declared) || 0,
+		mode: (result && result.mode) || null,
 		rate: total ? Math.round(score / total * 1000) / 1000 : 0,
-		ok: passed > 0,
+		ok: (passed + degraded) > 0,
 		keyword: (result && result.keyword) || null,
+		failures: Array.isArray(result && result.failures) ? result.failures.slice(0, 5) : [],
 		at: Date.now(),
 	}
 	try {
@@ -367,7 +386,7 @@ const recordHealth = (name, result) => {
 		writeJsonAtomic(healthFile(), data, { backup: healthFile() + '.bak' })
 		healthCache.stamp = ''
 	}
-	catch (error) {}
+	catch (error) { swallow('admin/sources.js#11', error) }
 	return data[name]
 }
 
@@ -395,25 +414,9 @@ const readCapabilitiesFile = file => readJsonObject(file) || {}
 // array: `{ kg: ['320k', 'flac'] }`. The router and the 取链 table both read
 // `platform.qualitys`, so those rows silently produced zero cells even though
 // the source worked. Normalize every shape at the boundary and migrate the
-// file in place the first time an array is seen.
-const normalizePlatforms = raw => {
-	const platforms = {}
-	for (const [code, info] of Object.entries(raw || {})) {
-		if (!code || code === 'local') continue
-		if (Array.isArray(info)) {
-			const qualitys = Array.from(new Set(info.filter(item => typeof item === 'string' && item)))
-			platforms[code] = { qualitys }
-			continue
-		}
-		if (!info || typeof info !== 'object') continue
-		const copy = Object.assign({}, info)
-		copy.qualitys = Array.isArray(copy.qualitys)
-			? Array.from(new Set(copy.qualitys.filter(item => typeof item === 'string' && item)))
-			: []
-		platforms[code] = copy
-	}
-	return platforms
-}
+// file in place the first time an array or non-canonical quality name is seen.
+// 音质统一标准名、动作统一识别 musicUrl，原始别名在 rawQualitys 中按需保留。
+const normalizePlatforms = raw => declarations.normalizePlatforms(raw, { skipLocal: true })
 
 const normalizeCapability = capability => {
 	if (!capability || typeof capability !== 'object') return capability
@@ -498,12 +501,12 @@ const readCapabilities = () => {
 			writeJsonAtomic(capabilitiesFile(), data)
 			capabilitiesCache.stamp = capabilitiesStamp()
 		}
-		catch (error) {}
+		catch (error) { swallow('admin/sources.js#12', error) }
 	}
 	else if (!Object.keys(lastGood).length && Object.keys(data).length) {
 		// First boot after upgrading: seed the third generation so the next
 		// interrupted write still has a full table to fall back to.
-		try { writeJsonAtomic(capabilitiesLastGoodFile(), data) } catch (error) {}
+		try { writeJsonAtomic(capabilitiesLastGoodFile(), data) } catch (error) { swallow('admin/sources.js#13', error) }
 	}
 	return data
 }
@@ -514,6 +517,7 @@ const capabilityStatus = () => {
 	for (const capability of Object.values(data)) {
 		if (!capability || capability.retiredAt) continue
 		for (const platform of Object.values(capability.platforms || {})) {
+			if (!declarations.supportsMusicUrl(platform)) continue
 			cells += Array.isArray(platform && platform.qualitys) ? platform.qualitys.length : 0
 		}
 	}
@@ -575,55 +579,66 @@ const markCapabilitiesStale = name => {
 }
 
 const removeCapabilities = name => {
-	const data = readCapabilities()
-	if (!name || !data[name]) return
-	// Soft retire: keep the cells for diagnostics/re-enable. Routing filters by
-	// the active source file list, so retired entries never create phantom routes.
-	data[name].retiredAt = Date.now()
-	writeCapabilities(data)
+	const cleanName = String(name || '').trim()
+	if (!cleanName) return
+	// 删除/停用/更新必须硬清理三份快照（primary / backup / last-good）。
+	// 只做 retiredAt 软标记会让 readCapabilities 的备份合并层把“幽灵能力”
+	// 重新读回来，取链页会把已删除的音源继续当作可用单元格。
+	let changed = false
+	for (const file of [capabilitiesFile(), capabilitiesBackupFile(), capabilitiesLastGoodFile()]) {
+		const data = readCapabilitiesFile(file)
+		if (!data[cleanName]) continue
+		delete data[cleanName]
+		changed = true
+		if (Object.keys(data).length) writeJsonAtomic(file, data)
+		else {
+			try { fs.unlinkSync(file) } catch (error) { swallow('admin/sources.js#14', error) }
+		}
+	}
+	if (changed) capabilitiesCache = { stamp: '', data: null }
 }
 
-// Health first, then freshness. Untested sources go last so a pile of freshly
-// imported scripts does not push known-good ones down.
+// Display order must not depend on health: a test result changes rate, and if
+// the list were sorted by rate every source would jump under the user's cursor.
+// Keep the on-disk recency order stable; the admin page offers an explicit
+// health-first sort when that is what the user actually wants.
+const compareSourceNames = (a, b) => {
+	try { return String(a).localeCompare(String(b), 'zh-Hans-CN', { numeric: true, sensitivity: 'base' }) || String(a).localeCompare(String(b)) }
+	catch (error) { return String(a).localeCompare(String(b)) }
+}
+
 const sortedEntries = () => {
-	const health = readHealth()
-	const rate = entry => {
-		const record = health[entry.name]
-		return record && record.total ? record.rate : -1
-	}
-	return entries().sort((a, b) => rate(b) - rate(a) || b.mtime - a.mtime)
+	return entries().sort((a, b) => (b.mtime - a.mtime) || compareSourceNames(a.name, b.name))
 }
 
 // Reject files that cannot be a desktop LX custom source. The official format
-// requires a comment header with at least `@name`, and a source must expose the
-// `globalThis.lx` host object. Importing an HTML page or an unrelated script as
-// a `.js` file only fails later in the runtime, so validate at the boundary.
+// recommends a comment header with `@name`, but older third-party sources may
+// omit it and only expose `window.lx` / `globalThis.lx`. Accept those and let
+// the caller fall back to the filename, matching LX Music's import behavior.
 const validateSourceContent = content => {
 	const text = String(content == null ? '' : content)
-	if (!text.trim()) throw new Error('音源内容为空')
-	if (Buffer.byteLength(text, 'utf8') > MAX_SOURCE_BYTES) throw new Error('音源文件超过 8MB，已拒绝导入')
-	if (text.includes('\uFFFD')) throw new Error('音源不是有效的 UTF-8 文本')
+	if (!text.trim()) throw new errors.AppError('BAD_REQUEST', '音源内容为空')
+	if (Buffer.byteLength(text, 'utf8') > MAX_SOURCE_BYTES) throw new errors.AppError('PAYLOAD_TOO_LARGE', '音源文件超过 8MB，已拒绝导入')
+	if (text.includes('\uFFFD')) throw new errors.AppError('BAD_REQUEST', '音源不是有效的 UTF-8 文本')
 	const head = text.slice(0, 2048)
 	if (/^\s*<!doctype\s+html/i.test(head) || /<html[\s>]/i.test(head) || /<body[\s>]/i.test(head)) {
-		throw new Error('导入内容是网页，不是 LX 音源脚本')
+		throw new errors.AppError('BAD_REQUEST', '导入内容是网页，不是 LX 音源脚本')
 	}
 	const meta = scriptInfo.parseHeader(text)
-	if (!meta.valid) throw new Error('不是有效 LX 音源：文件头缺少官方要求的 @name')
-	if (!/globalThis\s*\.?\s*lx|globalThis\[['"]lx['"]\]|EVENT_NAMES|lx\s*\.\s*request/u.test(text)) {
-		throw new Error('不是有效 LX 音源：未找到 globalThis.lx / EVENT_NAMES')
+	if (!meta.valid) throw new errors.AppError('BAD_REQUEST', '不是有效 LX 音源：缺少 @name，且未找到 window.lx / globalThis.lx 运行入口')
+	if (!/(?:globalThis|window)\s*(?:\.\s*lx|\[\s*['"]lx['"]\s*\])|EVENT_NAMES|lx\s*\.\s*request/u.test(text)) {
+		throw new errors.AppError('BAD_REQUEST', '不是有效 LX 音源：未找到 window.lx / globalThis.lx / EVENT_NAMES')
 	}
 	return { meta, warnings: meta.warnings || [] }
 }
 
 const save = (name, content) => {
 	const clean = sanitizeName(name)
-	if (!clean) throw new Error('invalid filename')
+	if (!clean) throw new errors.AppError('BAD_REQUEST', 'invalid filename')
 	validateSourceContent(content)
 	const same = findSameContent(content)
 	if (same) {
-		const error = new Error(`已存在相同内容的音源：${same}，跳过重复导入`)
-		error.status = 409
-		throw error
+		throw new errors.AppError('CONFLICT', `已存在相同内容的音源：${same}，跳过重复导入`)
 	}
 	ensureDir()
 	const target = path.join(dir(), clean)
@@ -633,7 +648,7 @@ const save = (name, content) => {
 		fs.renameSync(temporary, target)
 	}
 	finally {
-		try { fs.unlinkSync(temporary) } catch (error) {}
+		try { fs.unlinkSync(temporary) } catch (error) { swallow('admin/sources.js#15', error) }
 	}
 	return clean
 }
@@ -670,7 +685,7 @@ const uniqueName = (name, content) => {
 
 const remove = name => {
 	const entry = resolveEntry(name)
-	if (!entry) throw new Error('source not found')
+	if (!entry) throw new errors.AppError('SOURCE_NOT_FOUND', 'source not found')
 	fs.unlinkSync(entry.path)
 	removeCapabilities(entry.name)
 	forgetHealth(entry.name)
@@ -679,10 +694,12 @@ const remove = name => {
 
 const removeDisabled = name => {
 	const clean = sanitizeName(name)
-	if (!clean) throw new Error('invalid filename')
+	if (!clean) throw new errors.AppError('BAD_REQUEST', 'invalid filename')
 	const target = path.join(disabledDir(), clean)
-	if (!fs.existsSync(target)) throw new Error('停用列表中没有这个音源: ' + clean)
+	if (!fs.existsSync(target)) throw new errors.AppError('SOURCE_NOT_FOUND', '停用列表中没有这个音源: ' + clean)
 	fs.unlinkSync(target)
+	removeCapabilities(clean)
+	forgetHealth(clean)
 	return clean
 }
 
@@ -690,12 +707,12 @@ const removeDisabled = name => {
 // sources participate in routing, so there is no active marker to migrate.
 const rename = (name, nextName) => {
 	const entry = resolveEntry(name)
-	if (!entry) throw new Error('source not found')
+	if (!entry) throw new errors.AppError('SOURCE_NOT_FOUND', 'source not found')
 	const clean = sanitizeName(nextName)
-	if (!clean) throw new Error('invalid filename')
+	if (!clean) throw new errors.AppError('BAD_REQUEST', 'invalid filename')
 	if (clean === entry.name) return entry.name
 	const target = path.join(dir(), clean)
-	if (fs.existsSync(target)) throw new Error('同名音源已存在: ' + clean)
+	if (fs.existsSync(target)) throw new errors.AppError('CONFLICT', '同名音源已存在: ' + clean)
 
 	fs.renameSync(entry.path, target)
 
@@ -704,7 +721,7 @@ const rename = (name, nextName) => {
 		health[clean] = health[entry.name]
 		delete health[entry.name]
 		try { writeJsonAtomic(healthFile(), health, { backup: healthFile() + '.bak' }) }
-		catch (error) {}
+		catch (error) { swallow('admin/sources.js#16', error) }
 	}
 	const capabilities = readCapabilities()
 	if (capabilities[entry.name]) {
@@ -732,30 +749,32 @@ const listDisabled = () => {
 
 const disable = name => {
 	const entry = resolveEntry(name)
-	if (!entry) throw new Error('source not found')
+	if (!entry) throw new errors.AppError('SOURCE_NOT_FOUND', 'source not found')
 	const target = path.join(disabledDir(), entry.name)
 	fs.mkdirSync(disabledDir(), { recursive: true })
-	if (fs.existsSync(target)) throw new Error('停用目录已有同名文件: ' + entry.name)
+	if (fs.existsSync(target)) {
+		// 历史导入/自动去重可能在停用目录留下同名文件。旧文件先移到
+		// .disabled/.history-* 归档，再停用当前文件；否则自动隔离会因为
+		// EEXIST 一直失败，源会永远卡在“未通过”且继续参与路由。
+		const archive = fs.mkdtempSync(path.join(disabledDir(), '.history-'))
+		fs.renameSync(target, path.join(archive, entry.name))
+	}
 
 	fs.renameSync(entry.path, target)
-	const stale = markCapabilitiesStale(entry.name)
-	if (stale) {
-		stale.disabledAt = Date.now()
-		const data = readCapabilities()
-		data[entry.name] = stale
-		writeCapabilities(data)
-	}
+	// 停用即退出路由：能力表/体检必须一起清掉，恢复时重新 learn，避免
+	// 停用列表里的脚本继续出现在取链页或体检统计里制造幽灵单元格。
+	removeCapabilities(entry.name)
 
 	return entry.name
 }
 
 const enable = name => {
 	const clean = sanitizeName(name)
-	if (!clean) throw new Error('invalid filename')
+	if (!clean) throw new errors.AppError('BAD_REQUEST', 'invalid filename')
 	const source = path.join(disabledDir(), clean)
-	if (!fs.existsSync(source)) throw new Error('停用列表中没有这个音源: ' + clean)
+	if (!fs.existsSync(source)) throw new errors.AppError('SOURCE_NOT_FOUND', '停用列表中没有这个音源: ' + clean)
 	const target = path.join(dir(), clean)
-	if (fs.existsSync(target)) throw new Error('已有同名音源，无法恢复: ' + clean)
+	if (fs.existsSync(target)) throw new errors.AppError('CONFLICT', '已有同名音源，无法恢复: ' + clean)
 	ensureDir()
 	fs.renameSync(source, target)
 	const data = readCapabilities()
@@ -782,6 +801,7 @@ const capabilityCells = () => {
 		if (!active.has(source)) continue
 		const platforms = capability.platforms || {}
 		for (const [platform, info] of Object.entries(platforms)) {
+			if (!declarations.supportsMusicUrl(info)) continue
 			const qualities = (info && info.qualitys) || []
 			for (const quality of qualities) cells.push({ source, platform, quality })
 		}
@@ -794,5 +814,5 @@ module.exports = {
 	displayNameOf,
 	validateSourceContent, save, remove, removeDisabled, removeMany, rename, readHealth, recordHealth, healthOf, forgetHealth,
 	readCapabilities, capabilitiesOf, recordCapabilities, removeCapabilities, markCapabilitiesStale, capabilityCells, capabilityStatus, disabledDir, listDisabled,
-	disable, enable, duplicateGroups, duplicateReport, familyGroups, dedupe, hashText, bodyHashText, suggestedName, uniqueName,
+	disable, enable, duplicateGroups, duplicateReport, familyGroups, dedupe, hashText, bodyHashText, suggestedName, uniqueName, findSameContent,
 }

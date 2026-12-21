@@ -1,6 +1,27 @@
+const { swallow } = require('../util/swallow')
 const fs = require('fs')
 const path = require('path')
 const config = require('../config')
+const qualityMeta = require('../quality-meta')
+
+// 已下线档位（jyeffect / spatial*）的历史报告行归一到 hires。
+const normalizeQuality = quality => qualityMeta.normalizeRetiredQuality(quality)
+const normalizeRow = row => {
+	if (!row || typeof row !== 'object') return row
+	const out = Object.assign({}, row, { quality: normalizeQuality(row.quality) })
+	if (out.error) out.error = qualityMeta.normalizeLegacyText(String(out.error))
+	if (Array.isArray(out.results)) out.results = out.results.map(normalizeRow)
+	if (Array.isArray(out.sources)) {
+		out.sources = out.sources.map(source => {
+			const ns = Object.assign({}, source)
+			if (ns.quality) ns.quality = normalizeQuality(ns.quality)
+			if (ns.error) ns.error = qualityMeta.normalizeLegacyText(String(ns.error))
+			if (Array.isArray(ns.results)) ns.results = ns.results.map(normalizeRow)
+			return ns
+		})
+	}
+	return out
+}
 
 const MAX_RESULTS = config.testResults.maxResults
 const MAX_SEARCHES = config.testResults.maxSearches
@@ -35,14 +56,14 @@ const load = () => {
 				running: false,
 				plan: parsed.plan || null,
 				searches: Array.isArray(parsed.searches) ? parsed.searches.slice(0, MAX_SEARCHES) : [],
-				results: Array.isArray(parsed.results) ? parsed.results.slice(0, MAX_RESULTS) : [],
+				results: Array.isArray(parsed.results) ? parsed.results.slice(0, MAX_RESULTS).map(normalizeRow) : [],
 				done: parsed.done || null,
 				error: parsed.error || null,
 			}
 			return state
 		}
 	}
-	catch (error) {}
+	catch (error) { swallow('admin/test-results.js#1', error) }
 	state = empty()
 	return state
 }
@@ -60,7 +81,7 @@ const persistNow = () => {
 		fs.writeFileSync(temp, JSON.stringify(state), 'utf8')
 		fs.renameSync(temp, target)
 	}
-	catch (error) {}
+	catch (error) { swallow('admin/test-results.js#2', error) }
 }
 
 const schedule = () => {

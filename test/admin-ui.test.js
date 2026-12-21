@@ -9,7 +9,14 @@ const vm = require('node:vm')
 const publicDir = path.join(__dirname, '../src/admin/public')
 const html = fs.readFileSync(path.join(publicDir, 'index.html'), 'utf8')
 const css = fs.readFileSync(path.join(publicDir, 'assets/admin.css'), 'utf8')
-const script = fs.readFileSync(path.join(publicDir, 'assets/admin.js'), 'utf8').replace(/\r\n/g, '\n')
+// 前端按功能拆成 assets/js/00..40，测试把全部脚本拼起来再断言。
+const jsDir = path.join(publicDir, 'assets/js')
+const script = fs.readdirSync(jsDir)
+	.filter(name => name.endsWith('.js'))
+	.sort()
+	.map(name => fs.readFileSync(path.join(jsDir, name), 'utf8'))
+	.join('\n')
+	.replace(/\r\n/g, '\n')
 const extract = (start, end) => {
 	const from = script.indexOf(start)
 	const to = script.indexOf(end, from)
@@ -18,13 +25,38 @@ const extract = (start, end) => {
 }
 
 test('管理台保留原生静态资源并提供完整的标签页语义', () => {
-	assert.equal((html.match(/class="tab(?:\s|\")/g) || []).length, 4)
-	for (const view of ['manage', 'test', 'switch', 'logs']) {
+	assert.equal((html.match(/class="tab(?:\s|\")/g) || []).length, 3)
+	for (const view of ['sources', 'switch', 'logs']) {
 		assert.match(html, new RegExp(`id="tab-${view}"[^>]*aria-controls="view-${view}"`))
 		assert.match(html, new RegExp(`id="view-${view}"[^>]*aria-labelledby="tab-${view}"`))
 	}
+	for (const sub of ['manage', 'test']) {
+		assert.match(html, new RegExp(`id="tab-${sub}"[^>]*aria-controls="view-${sub}"`))
+		assert.match(html, new RegExp(`id="view-${sub}"[^>]*aria-labelledby="tab-${sub}"`))
+	}
 	assert.match(html, /class="skip-link" href="#mainContent"/)
 	assert.doesNotMatch(html, /<(?:script|link)[^>]+(?:src|href)="https?:\/\//)
+})
+
+test('管理台加载本地设计系统与字体资源', () => {
+	assert.match(html, /href="\/assets\/design-system\.css\?v=/)
+	assert.match(html, /rel="icon" href="\/assets\/favicon\.svg"/)
+	assert.match(html, /meta name="theme-color"/)
+	const designCss = fs.readFileSync(path.join(publicDir, 'assets/design-system.css'), 'utf8')
+	assert.match(designCss, /taste-skill/)
+	assert.match(designCss, /font-family:\s*"IBM Plex Sans"/)
+	for (const font of ['IBMPlexSans-400.woff2', 'IBMPlexSans-500.woff2', 'IBMPlexSans-600.woff2', 'IBMPlexMono-400.woff2', 'IBMPlexMono-500.woff2']) {
+		assert.ok(fs.existsSync(path.join(publicDir, 'assets/fonts', font)), `缺少字体 ${font}`)
+	}
+	assert.ok(fs.existsSync(path.join(publicDir, 'assets/favicon.svg')))
+})
+
+test('管理台视图切换动画不使用 transform，避免固定定位的批量操作栏被裁剪', () => {
+	const designCss = fs.readFileSync(path.join(publicDir, 'assets/design-system.css'), 'utf8')
+	const viewIn = designCss.match(/@keyframes viewIn \{([\s\S]*?)\}/)
+	assert.ok(viewIn, '应定义 viewIn 动画')
+	assert.doesNotMatch(viewIn[1], /transform/, 'viewIn 动画不能带 transform，否则 .view 会成为 fixed 子元素的包含块并裁掉批量操作栏')
+	assert.match(designCss, /\.log-stat,\s*\.log-filter[\s\S]*?border-radius:\s*var\(--radius-xs\)/)
 })
 
 test('在线音源提供自动检索、时间设定、批量重新拉取和删除记录', () => {
@@ -46,11 +78,115 @@ test('在线音源提供自动检索、时间设定、批量重新拉取和删�
 	assert.match(script, /data-gha-refresh/)
 })
 
-test('音源卡片显示元数据提示，管理端口不再写死', () => {
-	assert.match(script, /const warnings = sourceMetaWarnings\(s\);/)
-	assert.match(script, /if \(warnings\) badges\.push\(warnings\);/)
+test('在线音源弹窗提供精选源站同步、进度轮询与自定义站点管理', () => {
+	for (const id of ['curatedSyncAllBtn', 'curatedStopBtn', 'curatedEnabled', 'curatedIntervalHours', 'curatedConcurrency', 'curatedCandidateLimit', 'curatedSaveBtn', 'curatedStateLine', 'curatedProgress', 'curatedResult', 'curatedSites', 'curatedSiteKind', 'curatedSiteTitle', 'curatedSiteUrl', 'curatedSiteAddBtn']) {
+		assert.ok(html.includes(`id="${id}"`), `缺少精选源站控件 ${id}`)
+	}
+	assert.match(html, /精选源站/)
+	assert.match(html, /本地沙箱重新实测/)
+	assert.match(script, /\/api\/curated\/state/)
+	assert.match(script, /\/api\/curated\/settings/)
+	assert.match(script, /\/api\/curated\/sync/)
+	assert.match(script, /\/api\/curated\/sites\/save/)
+	assert.match(script, /function curatedRenderSites/)
+	assert.match(script, /function curatedStartPoll/)
+	assert.match(script, /data-curated-toggle/)
+	assert.match(script, /data-curated-sync/)
+	assert.match(css, /\.curated-site\s*\{/)
+})
+
+test('音源列表提供稳定排序，并原位更新动态状态', () => {
+	assert.match(html, /id="srcSort"[^>]*aria-label="音源排序"/)
+	assert.match(html, /<option value="recent">最近导入<\/option>/)
+	assert.match(html, /<option value="name">名称 A-Z<\/option>/)
+	assert.match(html, /<option value="health">健康度优先<\/option>/)
+	assert.match(script, /function sortSourceList\(list\)/)
+	assert.match(script, /localStorage\.setItem\('unm-source-sort'/)
+	assert.match(script, /wrap\.dataset\.sourceSig/)
+	assert.match(script, /function patchSourceRow\(row, source\)/)
+	assert.match(script, /function bindSourceRows\(wrap\)/)
+	assert.match(script, /box\.dataset\.disabledSig/)
+})
+
+test('默认“最近导入”排序不会因体检结果改变顺序', () => {
+	const sandbox = { sourceSort: 'recent' }
+	vm.runInNewContext(extract('function compareSourceName(a, b) {', '\nfunction filteredSources()'), sandbox)
+	const older = { name: 'older.js', displayName: 'older', mtime: 100, health: { passed: 5, total: 5 } }
+	const newer = { name: 'newer.js', displayName: 'newer', mtime: 200, health: { passed: 4, total: 5 } }
+	assert.deepEqual(sandbox.sortSourceList([older, newer]).map(item => item.name), ['newer.js', 'older.js'])
+	newer.health = { passed: 0, total: 5 }
+	assert.deepEqual(sandbox.sortSourceList([older, newer]).map(item => item.name), ['newer.js', 'older.js'])
+	sandbox.sourceSort = 'health'
+	assert.deepEqual(sandbox.sortSourceList([older, newer]).map(item => item.name), ['older.js', 'newer.js'])
+})
+
+test('音源卡片不再显示元数据提示，抽测结果带覆盖范围，管理端口不再写死', () => {
+	assert.doesNotMatch(script, /sourceMetaWarnings/)
+	assert.match(script, /function healthCoverage/)
+	assert.match(script, /function renderDisabled/)
+	assert.match(script, /抽测/)
+	assert.match(script, /最近失败/)
+	assert.match(script, /待复测/)
+	assert.match(script, /health\.failures/)
 	assert.match(script, /adminPort\.textContent = String\(state\.adminPort/)
 	assert.match(script, /proxyPort\.textContent = String\(state\.proxyPort/)
+})
+
+test('音源多选底部工具栏覆盖测试、停用、删除与取消选择', () => {
+	for (const id of ['srcSelectAll', 'srcBulkBar', 'srcPickHint', 'srcPickAll', 'srcBulkTestBtn', 'srcBulkDisableBtn', 'srcBulkDeleteBtn', 'srcBulkClearBtn']) {
+		assert.ok(html.includes(`id="${id}"`), `缺少音源批量操作控件 ${id}`)
+	}
+	assert.match(html, /操作只作用于当前勾选的音源/)
+	assert.match(html, /带入测试矩阵/)
+	assert.match(script, /__picked__/)
+	assert.match(script, /已选音源（\$\{picked\.length\} 个）/)
+	assert.match(script, /function setVisiblePickState/)
+	assert.match(css, /position: fixed/)
+	assert.match(css, /#view-manage\.has-bulkbar/)
+})
+
+test('音源列表与测试矩阵合并为顶部「音源」下的两个独立视图', () => {
+	const designCss = fs.readFileSync(path.join(publicDir, 'assets/design-system.css'), 'utf8')
+	const topNav = html.match(/<nav class="tabs"[\s\S]*?<\/nav>/)?.[0] || ''
+	assert.match(topNav, /id="tab-sources"[^>]*data-view="sources"[^>]*>音源</)
+	assert.doesNotMatch(topNav, /tab-manage|tab-test|音源测试/)
+	assert.match(html, /id="view-sources"[^>]*>[\s\S]*?class="subtabs"[\s\S]*?id="tab-manage"[\s\S]*?id="tab-test"/)
+	assert.match(html, /id="view-manage"[^>]*role="tabpanel"[^>]*aria-labelledby="tab-manage"/)
+	assert.match(html, /id="view-test"[^>]*role="tabpanel"[^>]*aria-labelledby="tab-test"/)
+	assert.match(script, /let sourcesSubview = 'manage'/)
+	assert.match(script, /function syncSubtab/)
+	assert.match(script, /TOP_VIEWS = \['sources', 'switch', 'logs'\]/)
+	assert.match(designCss, /\.subtabs\s*\{/)
+	assert.match(designCss, /\.subview\.active\s*\{\s*display:\s*block/)
+})
+
+test('音源列表展示最近测试摘要：通过 / 降级 / 失败 / 未测试', () => {
+	const sandbox = {
+		autoJobOf: () => null,
+		autoJobPhaseText: () => '',
+		fmtTime: () => '12-16 12:00',
+		esc: value => String(value),
+	}
+	vm.runInNewContext([
+		extract('function declaredPlatformCount(s) {', '\nfunction compareSourceName'),
+		'globalThis.summary = sourceHealthSummary',
+	].join('\n'), sandbox)
+	const untested = sandbox.summary({ name: 'a.js' })
+	assert.match(untested, /data-test-summary="untested"[^>]*>未测试/)
+	const passed = sandbox.summary({ name: 'a.js', health: { total: 5, passed: 5, degraded: 0, at: 1000 } })
+	assert.match(passed, /data-test-summary="passed"[^>]*>通过/)
+	assert.match(passed, /5\/5 可用/)
+	const degraded = sandbox.summary({ name: 'a.js', health: { total: 5, passed: 0, degraded: 2, at: 1000 } })
+	assert.match(degraded, /data-test-summary="degraded"[^>]*>降级/)
+	assert.match(degraded, /2\/5 可用/)
+	const failed = sandbox.summary({ name: 'a.js', health: { total: 5, passed: 0, degraded: 0, at: 1000 } })
+	assert.match(failed, /data-test-summary="failed"[^>]*>失败/)
+	assert.match(failed, /0\/5 可用/)
+	const platforms = Object.fromEntries(['kg', 'kw', 'tx', 'mg', 'wy'].map(code => [code, { qualitys: ['flac'] }]))
+	const partial = sandbox.summary({ name: 'a.js', capabilities: { platforms }, health: { total: 3, passed: 2, degraded: 1, at: 1000, mode: 'quick' } })
+	assert.match(partial, /data-test-summary="passed"[^>]*>通过/)
+	assert.match(partial, /抽测/)
+	assert.match(partial, /覆盖 3\/5 个平台/)
 })
 
 test('测试表单、进度和日志详情具有可访问名称与状态语义', () => {
@@ -214,10 +350,13 @@ test('多层弹层隔离焦点且只恢复最上层关闭时的焦点', () => {
 	assert.equal(drawer.getAttribute('aria-hidden'), null)
 })
 
-test('官方更新提示提供直链更新按钮', () => {
+test('更新网站页面不显示直链更新按钮，脚本直链才提供正常/覆盖更新', () => {
 	const elements = new Map()
 	const element = id => {
-		if (!elements.has(id)) elements.set(id, { style: {}, textContent: '', innerHTML: '', href: '', className: '', disabled: false })
+		if (!elements.has(id)) elements.set(id, {
+			style: {}, textContent: '', innerHTML: '', href: '', className: '', disabled: false,
+			addEventListener() {}, querySelector() { return null },
+		})
 		return elements.get(id)
 	}
 	const sandbox = {
@@ -230,16 +369,40 @@ test('官方更新提示提供直链更新按钮', () => {
 	vm.runInNewContext([
 		extract('function safeHttpUrl(value) {', '\n\nfunction sourceCapabilitiesHtml'),
 		extract('function openUpdateModal(item) {', '\n\nfunction closeUpdateModal'),
-		'globalThis.openOfficial = openOfficialAlertModal',
+		'globalThis.openUpdate = openUpdateModal',
 	].join('\n'), sandbox)
 
-	sandbox.openOfficial({ name: 'official.js', displayName: '官方音源', version: '1.0.0' }, {
+	sandbox.openUpdate({
+		name: 'official.js',
+		localName: '官方音源',
+		version: '1.0.0',
+		updateUrl: 'https://example.com/update-page',
+		hasUpdate: true,
+		canAuto: false,
+		updateKind: 'page',
+		official: true,
+	})
+	assert.equal(elements.get('updateNow').style.display, 'none')
+	assert.equal(elements.get('updateOpen').style.display, '')
+	assert.equal(sandbox.updateModalItem.canAuto, false)
+	assert.match(elements.get('updateModalBody').innerHTML, /更新网站页面/)
+
+	sandbox.openUpdate({
+		name: 'official.js',
+		localName: '官方音源',
+		version: '1.0.0',
+		remoteVersion: '2.0.0',
 		updateUrl: 'https://example.com/api/script/lx?key=test-key',
-		log: '发现新版本',
+		hasUpdate: true,
+		canAuto: true,
+		updateKind: 'script',
+		official: true,
 	})
 	assert.equal(elements.get('updateNow').style.display, '')
 	assert.equal(elements.get('updateNow').disabled, false)
-	assert.equal(elements.get('updateNow').textContent, '立即更新（直链）')
+	assert.equal(elements.get('updateNow').textContent, '正常更新')
+	assert.match(elements.get('updateModalBody').innerHTML, /正常更新（推荐）/)
+	assert.match(elements.get('updateModalBody').innerHTML, /覆盖更新/)
 	assert.equal(sandbox.updateModalItem.canAuto, true)
 })
 
@@ -291,58 +454,12 @@ test('取链路由页提供路由概览和可展开的封禁详情', () => {
 	assert.match(script, /data-rprobe-pair/)
 })
 
-test('测试结果音源摘要支持 Enter 和空格展开', () => {
-	const handlers = new Map()
-	const attributes = new Map()
-	const toggle = { classList: { toggle() {} } }
-	const head = {
-		className: '',
-		dataset: {},
-		innerHTML: '',
-		classList: { toggle() {} },
-		setAttribute(name, value) { attributes.set(name, String(value)) },
-		getAttribute(name) { return attributes.get(name) || null },
-		querySelector(selector) {
-			if (selector === '.src-toggle') return toggle
-			if (selector === '.src-head-total') return { textContent: '' }
-			if (selector === '.src-head-plats') return {}
-			return null
-		},
-		addEventListener(name, handler) { handlers.set(name, handler) },
-	}
-	const sandbox = {
-		document: { createElement: () => head },
-		$: () => ({ appendChild() {} }),
-		esc: value => String(value),
-		sourceGroups: new Map(),
-		updateTestToggles() {},
-	}
-	vm.runInNewContext([
-		extract('function sourceGroupOf(source) {', '\n\nfunction createSourceHead'),
-		extract('function createSourceHead(source) {', '\n\nfunction setSourceOpen'),
-		extract('function setSourceOpen(sg, open) {', '\n\n// One summary line'),
-		'globalThis.create = createSourceHead',
-	].join('\n'), sandbox)
-
-	const group = sandbox.create('lx.js')
-	assert.equal(head.tabIndex, 0)
-	assert.equal(head.getAttribute('role'), 'button')
-	assert.equal(head.getAttribute('aria-expanded'), 'false')
-	const row = { hidden: false }
-	group.rows.push(row)
-
-	let prevented = 0
-	handlers.get('keydown')({ key: 'Enter', preventDefault() { prevented += 1 } })
-	assert.equal(group.open, true)
-	assert.equal(row.hidden, false)
-	assert.equal(head.getAttribute('aria-expanded'), 'true')
-	assert.match(head.getAttribute('aria-label'), /^收起/)
-
-	handlers.get('keydown')({ key: ' ', preventDefault() { prevented += 1 } })
-	assert.equal(group.open, false)
-	assert.equal(row.hidden, true)
-	assert.equal(head.getAttribute('aria-expanded'), 'false')
-	assert.equal(prevented, 2)
+test('测试结果只保留矩阵表格，不再渲染按音源折叠摘要', () => {
+	assert.doesNotMatch(html, /testSourceSummary|test-source-summary/)
+	assert.doesNotMatch(script, /renderTestSourceSummary|sourceGroupOf|createSourceHead|setSourceOpen|test-source-summary/)
+	assert.doesNotMatch(css, /\.test-source-summary/)
+	assert.match(html, /id="resultTable"/)
+	assert.match(script, /function prepareGrid\(/)
 })
 
 test('管理台不再显示平台顺序拖拽标识', () => {
@@ -357,5 +474,375 @@ test('筛选变更会清空批量勾选，测试中修改条件会停止旧任�
 	assert.match(script, /发现条件变化就停掉旧任务/)
 	assert.match(script, /function revealImportedSources\(/)
 	assert.match(script, /revealImportedSources\(results\)/)
-	assert.match(script, /revealImportedSources\(data\.results \|\| \[\]\)/)
+	assert.match(script, /const results = data\.results \|\| \[\]/)
+})
+
+test('确认输入框空值给出可见错误并保持弹窗，Esc 不连关底层弹窗', async () => {
+	const elements = new Map()
+	let keydownHandler = null
+	const makeElement = id => {
+		if (!elements.has(id)) {
+			const attrs = new Map()
+			const listeners = new Map()
+			elements.set(id, {
+				id, hidden: false, value: '', textContent: '', className: '', style: {},
+				classList: { toggle() {} },
+				focus() {},
+				select() {},
+				addEventListener(type, handler) { listeners.set(type, handler) },
+				dispatch(type, event) { if (listeners.has(type)) listeners.get(type)(event) },
+				setAttribute(name, value) { attrs.set(name, String(value)) },
+				removeAttribute(name) { attrs.delete(name) },
+				getAttribute(name) { return attrs.has(name) ? attrs.get(name) : null },
+			})
+		}
+		return elements.get(id)
+	}
+	const sandbox = {
+		$: makeElement,
+		document: { addEventListener(type, handler) { if (type === 'keydown') keydownHandler = handler } },
+		requestAnimationFrame(callback) { callback() },
+	}
+	vm.runInNewContext(extract('let appDialogResolve = null;', '\nasync function api(path, opts) {'), sandbox)
+
+	const pending = sandbox.promptDialog('重命名音源', 'old.js', { title: '重命名音源', okText: '重命名' })
+	assert.equal(makeElement('appDialogMask').hidden, false)
+	makeElement('appDialogInput').value = '   '
+	makeElement('appDialogOk').dispatch('click')
+	assert.equal(makeElement('appDialogMask').hidden, false)
+	assert.equal(makeElement('appDialogError').hidden, false)
+	assert.equal(makeElement('appDialogError').textContent, '内容不能为空')
+	assert.equal(makeElement('appDialogInput').getAttribute('aria-invalid'), 'true')
+
+	makeElement('appDialogInput').value = ' new.js '
+	makeElement('appDialogInput').dispatch('input')
+	assert.equal(makeElement('appDialogError').hidden, true)
+	assert.equal(makeElement('appDialogInput').getAttribute('aria-invalid'), null)
+	makeElement('appDialogOk').dispatch('click')
+	assert.equal(await pending, 'new.js')
+
+	const second = sandbox.confirmDialog('确认？', { title: '确认' })
+	let immediateStopped = 0
+	keydownHandler({
+		key: 'Escape', preventDefault() {},
+		stopImmediatePropagation() { immediateStopped += 1 },
+	})
+	assert.equal(immediateStopped, 1)
+	assert.equal(await second, false)
+})
+
+test('详情按钮打开抽屉期间不禁用，关闭后能保留原触发焦点', async () => {
+	let opened = null
+	const trigger = { disabled: false }
+	const sandbox = {
+		document: { activeElement: trigger },
+		state: { sources: [{ name: 'a.js' }] },
+		toast() {},
+		openSourceDetail(name) { opened = name },
+	}
+	vm.runInNewContext(extract('async function runSourceAction(action, name) {', '\nasync function inspectSource(name) {'), sandbox)
+	await sandbox.runSourceAction('details', 'a.js')
+	assert.equal(opened, 'a.js')
+	assert.equal(trigger.disabled, false)
+
+	let release
+	const pending = new Promise(resolve => { release = resolve })
+	sandbox.inspectSource = () => pending
+	const running = sandbox.runSourceAction('inspect', 'a.js')
+	assert.equal(trigger.disabled, true)
+	release()
+	await running
+	assert.equal(trigger.disabled, false)
+})
+
+test('在线音源时间校验拒绝越界和空值，全选按钮文字随状态切换', async () => {
+	const elements = new Map()
+	const element = id => {
+		if (!elements.has(id)) {
+			elements.set(id, {
+				value: '', checked: false, disabled: false, textContent: '',
+			})
+		}
+		return elements.get(id)
+	}
+	const toasts = []
+	let apiCalls = 0
+	const sandbox = {
+		$: element,
+		ghaData: { repos: [{ fullName: 'a/b' }, { fullName: 'c/d' }], progress: { running: false } },
+		ghaSelected: new Set(),
+		toast(message, isErr) { toasts.push({ message, isErr }) },
+		api() { apiCalls += 1; return Promise.resolve({ settings: {}, nextRunAt: 0 }) },
+		ghaFillForm() {},
+		ghaRenderStateLine() {},
+	}
+	vm.runInNewContext([
+		extract('async function ghaSave() {', '\nasync function ghaScan() {'),
+		extract('function ghaSyncButtons() {', '\nfunction ghaRenderRepos() {'),
+	].join('\n'), sandbox)
+
+	element('ghaTimes').value = ' '
+	await sandbox.ghaSave()
+	assert.equal(apiCalls, 0)
+	assert.match(toasts[toasts.length - 1].message, /至少填写一个/)
+
+	element('ghaTimes').value = '25:99'
+	await sandbox.ghaSave()
+	assert.equal(apiCalls, 0)
+	assert.match(toasts[toasts.length - 1].message, /时间格式不对/)
+	assert.match(toasts[toasts.length - 1].message, /00:00–23:59/)
+
+	sandbox.ghaSelected = new Set(['a/b', 'c/d'])
+	sandbox.ghaSyncButtons()
+	assert.equal(element('ghaSelectAllBtn').textContent, '取消全选')
+	sandbox.ghaSelected = new Set(['a/b'])
+	sandbox.ghaSyncButtons()
+	assert.equal(element('ghaSelectAllBtn').textContent, '全选')
+})
+
+test('日志重置会同时恢复顶部请求类型筛选', () => {
+	const elements = new Map()
+	const element = id => {
+		if (!elements.has(id)) elements.set(id, { value: 'stale' })
+		return elements.get(id)
+	}
+	let applied = 0
+	const sandbox = {
+		$: element,
+		applyLogFilters() { applied += 1 },
+	}
+	vm.runInNewContext([
+		"let logFilter = 'failed'; let logQ = 'x'; let logSource = 'x'; let logPlatform = 'x'; let logQuality = 'x'; let logError = 'x';",
+		extract('function resetLogFilters() {', '\n\nfunction logExportUrl'),
+		'globalThis.getState = () => ({ logFilter, logQ, logSource, logPlatform, logQuality, logError });',
+	].join('\n'), sandbox)
+	sandbox.resetLogFilters()
+	assert.equal(applied, 1)
+	const resetState = sandbox.getState()
+	assert.equal(resetState.logFilter, 'all')
+	assert.equal(resetState.logQ, '')
+	assert.equal(resetState.logSource, '')
+	assert.equal(resetState.logPlatform, '')
+	assert.equal(resetState.logQuality, '')
+	assert.equal(resetState.logError, '')
+	assert.match(script, /logFilter = 'all';/)
+})
+
+test('清空测试结果前会二次确认，取消时不清空也不发请求', async () => {
+	let confirmed = null
+	let cleared = 0
+	let requests = 0
+	const sandbox = {
+		confirmDialog(message, options) { confirmed = { message, options }; return confirmedReply },
+		clearResults() { cleared += 1 },
+		api() { requests += 1; return Promise.resolve({}) },
+		toast() {}, testLoadSeq: 0, testResultsLoaded: false,
+	}
+	let confirmedReply = Promise.resolve(false)
+	vm.runInNewContext(extract('async function clearTestResults() {', "\n$('clearTest').onclick"), sandbox)
+	await sandbox.clearTestResults()
+	assert.equal(cleared, 0)
+	assert.equal(requests, 0)
+	assert.equal(confirmed.options.danger, true)
+
+	confirmedReply = Promise.resolve(true)
+	await sandbox.clearTestResults()
+	assert.equal(cleared, 1)
+	assert.equal(requests, 1)
+})
+
+test('重复扫描遮罩只关去重弹窗，Esc 也能关闭它', () => {
+	assert.match(script, /if \(id === 'dedupeModalMask'\) closeDedupeModal\(\);\s*else if \(id === 'onlineModalMask'\) closeOnlineModal\(\);/)
+	assert.match(script, /layer\.id === 'dedupeModalMask'\) closeDedupeModal\(\)/)
+	assert.match(script, /event\.stopImmediatePropagation\(\)/)
+})
+
+test('音源勾选支持 Shift 连选、Ctrl 点选和按住滑动多选', async () => {
+	const boxes = ['a', 'b', 'c', 'd', 'e'].map(name => {
+		const row = {
+			closest(selector) { return selector === '.source-row' || selector === '#sourceList .source-row' ? this : null },
+			querySelector(selector) { return selector === 'input[data-pick]' ? box : null },
+		}
+		const box = {
+			name,
+			checked: false,
+			row,
+			getAttribute(attr) { return attr === 'data-pick' ? name : null },
+			closest(selector) {
+				if (selector === 'input[data-pick]') return this
+				if (selector === '.source-row') return row
+				return null
+			},
+		}
+		return box
+	})
+	let pointerTarget = null
+	const windowListeners = new Map()
+	const bodyClasses = new Set()
+	const sandbox = {
+		$: () => null,
+		document: {
+			querySelectorAll: () => boxes,
+			elementFromPoint: () => pointerTarget,
+			body: {
+				classList: {
+					add: name => bodyClasses.add(name),
+					remove: name => bodyClasses.delete(name),
+				},
+			},
+		},
+		window: {
+			addEventListener: (type, handler) => windowListeners.set(type, handler),
+			removeEventListener: type => windowListeners.delete(type),
+			getSelection: () => ({ removeAllRanges() {} }),
+		},
+		setTimeout,
+	}
+	vm.runInNewContext([
+		"let pickedSources = new Set(); let sourcePickAnchor = null; let sourcePickDrag = null; let sourcePickSuppressClick = false; let sourcePickGesturesBound = false; let updateCount = 0; function updatePickHint() { updateCount += 1; }",
+		extract('function sourcePickBoxes() {', '\nlet sourceUpdates = {};'),
+		"globalThis.snapshot = () => ({ picked: Array.from(pickedSources).sort(), anchor: sourcePickAnchor, checked: Array.from(document.querySelectorAll('x')).map(box => box.checked), updates: updateCount, suppress: sourcePickSuppressClick });",
+		"globalThis.boxAt = index => document.querySelectorAll('x')[index];",
+		'globalThis.setState = (picked, anchor) => { pickedSources = new Set(picked); sourcePickAnchor = anchor; };',
+	].join('\n'), sandbox)
+
+	const wrap = {
+		handlers: {},
+		addEventListener(type, handler) { this.handlers[type] = handler },
+	}
+	sandbox.bindSourcePickGestures(wrap)
+	const click = (target, options) => wrap.handlers.click(Object.assign({
+		target, shiftKey: false, ctrlKey: false, metaKey: false,
+		preventDefault() {}, stopPropagation() {},
+	}, options || {}))
+
+	const boxAt = index => sandbox.boxAt(index)
+	const snap = () => JSON.parse(JSON.stringify(sandbox.snapshot()))
+	boxAt(0).checked = true
+	click(boxAt(0))
+	assert.deepEqual(snap().picked, ['a'])
+	assert.equal(snap().anchor, 'a')
+
+	click(boxAt(2).row, { ctrlKey: true })
+	assert.deepEqual(snap().picked, ['a', 'c'])
+	assert.equal(snap().anchor, 'c')
+
+	boxAt(4).checked = true
+	click(boxAt(4), { shiftKey: true })
+	assert.deepEqual(snap().picked, ['a', 'c', 'd', 'e'])
+	assert.equal(snap().anchor, 'c')
+	assert.deepEqual(snap().checked, [true, false, true, true, true])
+
+	sandbox.setState([], null)
+	boxes.forEach(box => { box.checked = false })
+	pointerTarget = boxAt(0).row
+	wrap.handlers.pointerdown({
+		pointerType: 'mouse', button: 0, pointerId: 7, clientX: 5, clientY: 10,
+		target: boxAt(0), preventDefault() {},
+	})
+	sandbox.onSourcePickPointerMove({ pointerId: 7, clientX: 5, clientY: 30, preventDefault() {} })
+	pointerTarget = boxAt(1).row
+	sandbox.onSourcePickPointerMove({ pointerId: 7, clientX: 5, clientY: 50, preventDefault() {} })
+	pointerTarget = boxAt(2).row
+	sandbox.onSourcePickPointerMove({ pointerId: 7, clientX: 5, clientY: 70, preventDefault() {} })
+	assert.ok(bodyClasses.has('source-pick-dragging'))
+	sandbox.finishSourcePickDrag({ pointerId: 7 })
+	assert.equal(bodyClasses.has('source-pick-dragging'), false)
+	assert.deepEqual(snap().picked, ['a', 'b', 'c'])
+	assert.equal(snap().suppress, true)
+
+	// 拖动结束后浏览器可能补发 click，不能被它把刚刷出来的状态又改掉。
+	boxAt(0).checked = false
+	click(boxAt(0))
+	assert.deepEqual(snap().picked, ['a', 'b', 'c'])
+	assert.equal(boxAt(0).checked, true)
+	await new Promise(resolve => setTimeout(resolve, 0))
+	assert.equal(snap().suppress, false)
+})
+
+test('日志页默认收起高级诊断，导入函数归回音源模块', () => {
+	assert.match(html, /<details class="log-advanced" id="logAdvanced">/)
+	const logsScript = fs.readFileSync(path.join(jsDir, '30-logs.js'), 'utf8')
+	const coreScript = fs.readFileSync(path.join(jsDir, '00-core.js'), 'utf8')
+	const advancedAt = html.indexOf('id="logAdvanced"')
+	const analyticsAt = html.indexOf('id="logAnalytics"')
+	const quotaAt = html.indexOf('id="logSourceLimit"')
+	const searchAt = html.indexOf('id="logSearch"')
+	assert.ok(advancedAt > 0 && analyticsAt > advancedAt && quotaAt > analyticsAt && searchAt > quotaAt)
+	assert.match(logsScript, /const advanced = \$\('logAdvanced'\);[\s\S]*?if \(advanced && !advanced\.open\) return;/)
+	assert.match(logsScript, /\$\('logAdvanced'\)\.addEventListener\('toggle'/)
+	assert.doesNotMatch(logsScript, /function importFiles\(/)
+	assert.doesNotMatch(logsScript, /function importUrls\(/)
+	assert.doesNotMatch(logsScript, /function revealImportedSources\(/)
+	assert.match(coreScript, /function revealImportedSources\(/)
+	assert.match(coreScript, /async function importFiles\(/)
+	assert.match(coreScript, /async function importUrls\(/)
+})
+
+test('导入后去测试会按当前音源名重新解析，自动替换后不再拿旧文件名报错', () => {
+	const coreScript = fs.readFileSync(path.join(jsDir, '00-core.js'), 'utf8')
+	assert.match(coreScript, /function resolveCurrentSourceName\(/)
+	assert.match(coreScript, /async function startImportedSourceTest\(/)
+	assert.match(coreScript, /await loadState\(\);\r?\n    const name = resolveCurrentSourceName\(item\.name, item\.meta && item\.meta\.name\);/)
+	const helper = coreScript.slice(
+		coreScript.indexOf('function resolveCurrentSourceName('),
+		coreScript.indexOf('async function startImportedSourceTest('),
+	)
+	const sandbox = {
+		state: {
+			sources: [
+				{ name: '星澜聚合音源 (StellarWave).js', displayName: '星澜聚合音源 (StellarWave)' },
+				{ name: '墨澜聚合音源.js', displayName: '墨澜聚合音源' },
+			],
+		},
+	}
+	vm.runInNewContext(helper, sandbox)
+	assert.equal(
+		sandbox.resolveCurrentSourceName('星澜聚合音源 (StellarWave)-2.js', '星澜聚合音源 (StellarWave)'),
+		'星澜聚合音源 (StellarWave).js',
+	)
+	assert.equal(
+		sandbox.resolveCurrentSourceName('墨澜聚合音源-2.js', null),
+		'墨澜聚合音源.js',
+	)
+	assert.equal(sandbox.resolveCurrentSourceName('已删除音源.js', '不存在'), '已删除音源.js')
+	const importUrlsBody = coreScript.slice(
+		coreScript.indexOf('async function importUrls()'),
+		coreScript.indexOf('async function importUrls()') + 900,
+	)
+	assert.ok(
+		importUrlsBody.indexOf('await loadState()') < importUrlsBody.indexOf('renderImportResults(results)'),
+		'链接导入应先刷新音源列表，再渲染“去测试”按钮',
+	)
+})
+
+test('取链顺序定时刷新不重建未变内容并保留滚动位置', () => {
+	const updatesScript = fs.readFileSync(path.join(jsDir, '20-updates.js'), 'utf8')
+	assert.match(updatesScript, /function setHtmlKeepingScroll\(/)
+	assert.match(updatesScript, /setHtmlKeepingScroll\(wrap, `<div class="routing-table-wrap">/)
+	assert.match(updatesScript, /setHtmlKeepingScroll\(wrap, `<div class="runtime-head">/)
+	assert.doesNotMatch(updatesScript, /wrap\.innerHTML = `<div class="(?:routing-table-wrap|runtime-head)">/)
+	const helper = updatesScript.slice(
+		updatesScript.indexOf('const switchHtmlCache'),
+		updatesScript.indexOf('function renderRoutingColumns()'),
+	)
+	const sandbox = {}
+	vm.runInNewContext(helper, sandbox)
+	const inner = { scrollTop: 120, scrollLeft: 8 }
+	let writes = 0
+	const el = {
+		scrollTop: 260,
+		scrollLeft: 0,
+		querySelector(selector) { return selector === '.routing-table-wrap' ? inner : null },
+		get innerHTML() { return this.html || '' },
+		set innerHTML(value) { writes += 1; this.html = value },
+	}
+	assert.equal(sandbox.setHtmlKeepingScroll(el, '<div class="routing-table-wrap"></div>', '.routing-table-wrap'), true)
+	assert.equal(writes, 1)
+	assert.equal(inner.scrollTop, 120)
+	assert.equal(inner.scrollLeft, 8)
+	inner.scrollTop = 200
+	assert.equal(sandbox.setHtmlKeepingScroll(el, '<div class="routing-table-wrap"></div>', '.routing-table-wrap'), false)
+	assert.equal(writes, 1, '内容未变化时不应重建 DOM')
+	assert.equal(inner.scrollTop, 200)
 })

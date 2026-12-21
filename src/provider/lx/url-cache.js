@@ -1,3 +1,4 @@
+const { swallow } = require('../../util/swallow')
 // Short-lived cache for URLs that a source already returned successfully.
 // A cache hit never calls the external source again, so it does not consume
 // any per-source listening quota. The map is also persisted to the mounted
@@ -8,8 +9,10 @@ const fs = require('fs')
 const path = require('path')
 const crypto = require('crypto')
 const routing = require('../../routing-config')
-const { rankOf, qualitySatisfies } = require('./quality')
+const { rankOf, qualitySatisfies, toStandardQuality } = require('./quality')
 const { runtimeCache } = require('./source-runtime')
+
+const normalizeCacheQuality = quality => toStandardQuality(quality)
 
 const TTL = config.cache.urlTtlMs
 const MAX = config.cache.urlMax
@@ -26,7 +29,7 @@ const identityOf = info => (info && (info.id || info.songmid)) ||
 	[info && info.name, info && (info.artists || []).map(artist => artist && artist.name).filter(Boolean).join('、')].join('|') ||
 	'unknown'
 
-const keyOf = (info, quality) => `${identityOf(info)}\u0000${quality || '320k'}`
+const keyOf = (info, quality) => `${identityOf(info)}\u0000${normalizeCacheQuality(quality) || '320k'}`
 
 const persistEnabled = () => process.env.LX_URL_CACHE_PERSIST === 'true' || process.env.NODE_ENV === 'production'
 
@@ -71,12 +74,12 @@ const persistNow = () => {
 		try {
 			if (fs.statSync(FILE()).size > 2) fs.copyFileSync(FILE(), FILE() + '.bak')
 		}
-		catch (error) {}
+		catch (error) { swallow('provider/lx/url-cache.js#1', error) }
 		const temporary = `${FILE()}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`
 		fs.writeFileSync(temporary, text, 'utf8')
 		fs.renameSync(temporary, FILE())
 	}
-	catch (error) {}
+	catch (error) { swallow('provider/lx/url-cache.js#2', error) }
 }
 
 const persist = () => {
@@ -112,17 +115,27 @@ const load = () => {
 	prune()
 }
 
+const qualitiesOf = entry => {
+	const list = []
+	if (entry && entry.specTier) list.push(entry.specTier)
+	if (entry && entry.quality && !list.includes(entry.quality)) list.push(entry.quality)
+	return list
+}
+
 const validate = (entry, options) => {
 	if (!entry || !entry.url) return { ok: false, reason: 'missing' }
 	const opts = options || {}
 	const requested = opts.quality
-	if ((requested && requested !== 'all' || opts.minQuality) && !entry.quality) {
+	const qualities = qualitiesOf(entry)
+	if ((requested && requested !== 'all' || opts.minQuality) && !qualities.length) {
 		return { ok: false, reason: 'quality-unknown' }
 	}
-	if (requested && requested !== 'all' && entry.quality && !qualitySatisfies(entry.quality, requested)) {
+	// 命中判定同时看“实测规格”和“上次交付档位”：24bit/192 的文件即使上次
+	// 以 flac 交付，也允许母带请求复用；atmos 的 6 声道也只看实际交付档位。
+	if (requested && requested !== 'all' && !qualities.some(quality => qualitySatisfies(quality, requested))) {
 		return { ok: false, reason: 'quality' }
 	}
-	if (opts.minQuality && entry.quality && rankOf(entry.quality) < rankOf(opts.minQuality)) {
+	if (opts.minQuality && !qualities.some(quality => rankOf(quality) >= rankOf(opts.minQuality))) {
 		return { ok: false, reason: 'below-floor' }
 	}
 	if (entry.source && entry.platform && routing.blockedCell(entry.source, entry.platform)) {
@@ -225,6 +238,15 @@ const best = (info, options) => {
 		const tier = entry.specTier || entry.quality
 		if (opts.minSpecTier && (!tier || rankOf(tier) < rankOf(opts.minSpecTier))) continue
 		if (opts.maxSpecTier && (!tier || rankOf(tier) > rankOf(opts.maxSpecTier))) continue
+		// 在线播放器切音质会锁定当前交付平台：跨档复用旧直链时同样不能跨到别的平台。
+		if (Array.isArray(opts.platforms) && opts.platforms.length) {
+			const allowed = opts.platforms.map(code => String(code || '').toLowerCase())
+			if (!allowed.includes(String(entry.platform || '').toLowerCase())) continue
+		}
+		// 空间音频/atmos 不能只凭分辨率复用：必须上次真的以该族交付过。
+		const want = opts.requestedQuality && toStandardQuality(opts.requestedQuality)
+		if (want && ['sky', 'vivid', 'atmos', 'atmos_plus'].includes(want)
+			&& !qualitySatisfies(entry.quality, opts.requestedQuality)) continue
 		const rank = rankOf(tier)
 		if (rank <= winnerRank) continue
 		winner = entry

@@ -106,7 +106,7 @@ src/provider/match.js  match(id)
 
 - **全部音源平等参与**：导入即可参与路由，不再需要“设为当前/启用音源”；管理台只负责导入、测试、停用和删除。
 - **测试统计**：每次音源测试仍写入 `sources/.health.json` 供管理台展示，但测试健康分不参与路由排序，也不影响“音源×平台×音质”封禁以外的生产过滤。
-- **单音源测试**：选中一个音源后，对运行时实际声明的平台和音质取链并探测；管理台音质下拉覆盖客户端六个入口对应的 `master / jyeffect / hires / flac / 320k / 128k`，并额外保留 `atmos_plus / atmos / flac24bit`。未声明的平台/音质、搜索无匹配都标记“跳过”。测试复用生产运行时、缓存搜索结果，并**绕过生产“音源×平台×音质”封禁**实测；成功后只解封对应平台/音质。测试结果和来源卡片统一显示脚本 `@name`（重命名后的名字），内部文件名只用于路由。
+- **单音源测试**：选中一个音源后，对运行时实际声明的平台和音质取链并探测；管理台音质下拉覆盖客户端五个入口对应的 `master / hires / flac / 320k / 128k`，并额外保留 `atmos_plus / atmos / flac24bit`。未声明的平台/音质、搜索无匹配都标记“跳过”。测试复用生产运行时、缓存搜索结果，并**绕过生产“音源×平台×音质”封禁**实测；成功后只解封对应平台/音质。测试结果和来源卡片统一显示脚本 `@name`（重命名后的名字），内部文件名只用于路由。
 - **测试超时与取消**：单次音源取链硬超时 12 秒，搜索 8 秒；所有子操作都会受 SSE 总预算（默认 180 秒）截断。关闭测试页/断开 SSE 会停止后续排队任务，不再继续刷结果。
 - **搜索匹配**：关键词至少要命中歌名或歌手的部分匹配，否则标记“无匹配”，不会拿搜索列表第一条无关歌曲去测试源。
 - **探测校验**：HEAD 拿状态/大小，同时用 ranged GET 读取文件头嗅探真实容器；空响应、零字节、无 Content-Type 但文件头可识别、音频伪装成 HTML/反爬页分别处理。仅 HTTP 200 + audio Content-Type 不再算通过。
@@ -141,8 +141,8 @@ src/provider/match.js  match(id)
 
 - `ENABLE_LOCAL_VIP=svip`（或 `true` / `cvip`）后，代理会把 `/api/nuser/account/get`、`/api/w/nuser/account/get` 的 `profile.vipType` 改成 `100`（SVIP）或 `11`（黑胶 VIP），并把 `/api/music-vip-membership/client|front/vip/info` 的 `associator` / `musicPackage`（SVIP 时再加 `redplus` / `albumVip`）改成有效会员；本人的 `/api/w/v1/user/detail/<uid>` 同步 `profile.vipType` 并复用账号接口的权益补丁（`vipRights` / `redplus` / `redVipLevel`），用来防止用户详情覆盖音质解锁状态。服务重启后客户端可能先拉用户详情、后拉 `vip/info`，代理不再依赖接口顺序：未确认 uid 时先按本地会员同步详情，确认后只改本人，避免缓存成“非会员”导致歌单变灰。
 - 同时把歌曲 `privilege` 里的 `plLevel` / `dlLevel` 提升到这首歌的 `playMaxBrLevel` / `downloadMaxBrLevel`，并抬高 `pl` / `dl` / `playMaxbr` / `downloadMaxbr`，让客户端按单曲最高档发起请求。
-- 客户端的 `hires` / `dolby` / `jymaster` / `jyeffect` / `sky` / `vivid` 还会读 `privilege.flag` 的第 12、14、16、17、18、21 位；伪装 SVIP 时要把这些位和试听位（第 10 位）一并清掉，否则只改 `plLevel` 仍会被客户端降级。
-- `LX_SOURCE_FOLLOW_LEVEL=true` 时，客户端六个音质选项按原始档位精确取链：`lossless` 按 `flac`、`hires` 按 `hires`、`jyeffect`（高清臻音 Spatial Audio）按 `jyeffect`、`sky`（沉浸环绕声 Surround Audio）按 `sky`、`vivid`（臻音全景声 Audio Vivid）按 `vivid`、`jymaster`（超清母带 Master）按 `jymaster`，`dolby`/`atmos` 仍按 `atmos`。跨档降级只沿显式阶梯执行：例如 Master 依次尝试 `master → hires → flac24bit → flac`，Hi-Res 依次尝试 `hires → flac24bit → flac → 320k`；空间音效只在明确列出的效果档之间降级，普通解析度文件不能冒充空间音频。客户端若发送英文展示名（`surround` / `spatial` / `audio_vivid` / `sq` / `hi-res` / `master`），代理会先归一化到上述档位。
+- 客户端的 `hires` / `dolby` / `jymaster` 读 `privilege.flag` 的第 12、14、16 位；`jyeffect`(17) / `sky`(18) / `vivid`(21) 已下线，对应能力位在伪装 SVIP 时一并清掉，菜单不再放出这些入口。试听位（第 10 位）同样清除，否则只改 `plLevel` 仍会被客户端降级。
+- `LX_SOURCE_FOLLOW_LEVEL=true` 时，客户端五个音质选项按原始档位精确取链：`lossless` 按 `flac`、`hires` 按 `hires`、`jymaster`（超清母带 Master）按 `master`、`exhigh` 按 `320k`、`standard` 按 `128k`，`dolby`/`atmos` 仍按 `atmos`。旧版本客户端或旧脚本里的 `jyeffect`（高清臻音）/ `spatial*` 旧名统一归一为 `hires`，复用 Hi-Res 阶梯；`sky` / `vivid` 仅保留音源侧兼容映射，菜单不再放出。跨档降级只沿显式阶梯执行：例如 Master 依次尝试 `master → hires → flac24bit → flac`，Hi-Res 依次尝试 `hires → flac24bit → flac → 320k`；普通解析度文件不能冒充空间音频。客户端若发送英文展示名（`surround` / `audio_vivid` / `sq` / `hi-res` / `master`），代理会先归一化到上述档位。
 - 客户端请求的 `level` 是唯一档位依据，`br` 只在 `level` 缺失时补充。无损不会再静默升级成母带；要取母带，客户端必须明确发送 `jymaster/master`。空间音频与普通解析度档位分开验证，不能用普通 Hi-Res 冒充空间音频。
 - 路由顺序为：目标档位阶段（`master` → `hires` → `flac24bit` → `flac` …）→ 同档位内先排声明该档位的音源 → 同一音源内按配置平台顺序。不同档位不并发，当前档全部失败/耗尽后才进入下一档；实现见 `src/provider/lx/routing.js`、`route-executor.js` 与 `index.js`。
 - 这是本地显示层面的伪装，不会获得真实会员权益；实际音质取决于已导入音源是否真的返回对应档位。

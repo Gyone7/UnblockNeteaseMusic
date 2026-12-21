@@ -86,3 +86,65 @@ test('没有运行任务时停止指令是空操作', t => {
 	const result = auto.stop()
 	assert.equal(result.stopped, false)
 })
+
+test('候选音源先测试，0 通过时不调用导入', async t => {
+	const { auto } = setup(t)
+	const github = require('../src/admin/github')
+	let importCalls = 0
+	const content = Buffer.from('globalThis.lx = {}')
+	t.mock.method(github, 'testScript', async () => ({
+		fetched: { buffer: content, text: content.toString('utf8'), branch: 'main', path: 'candidate.js' },
+		label: 'Candidate',
+		health: { passed: 0, degraded: 1, total: 5, skipped: 0, declared: 5 },
+		passed: 0,
+		degraded: 1,
+		total: 5,
+	}))
+	t.mock.method(github, 'importItems', async () => {
+		importCalls += 1
+		return { imported: [{ name: 'candidate.js' }], failed: [] }
+	})
+	auto.__testing.resetProgress()
+	const result = await auto.__testing.importCandidates('owner/repo', 'main', [
+		{ path: 'candidate.js', meta: { name: 'Candidate' } },
+	], { autoImport: true, concurrency: 1, testTimeout: 5000 })
+	assert.deepEqual(result, [])
+	assert.equal(importCalls, 0, '未通过的音源不应写入音源库')
+	const progress = auto.status().progress
+	assert.equal(progress.counters.rejected, 1)
+	assert.equal(progress.imported.length, 0)
+	assert.equal(progress.rejected[0].name, 'Candidate')
+})
+
+test('候选音源通过测试后才导入，并落盘这次健康结果', async t => {
+	const { auto } = setup(t)
+	const github = require('../src/admin/github')
+	const sources = require('../src/admin/sources')
+	let received = null
+	const content = Buffer.from('globalThis.lx = {}')
+	t.mock.method(github, 'testScript', async () => ({
+		fetched: { buffer: content, text: content.toString('utf8'), branch: 'main', path: 'candidate.js' },
+		label: 'Candidate',
+		health: { passed: 2, degraded: 1, total: 5, skipped: 0, declared: 5 },
+		passed: 2,
+		degraded: 1,
+		total: 5,
+	}))
+	t.mock.method(github, 'importItems', async options => {
+		received = options
+		return { imported: [{ name: 'Candidate.js' }], failed: [] }
+	})
+	auto.__testing.resetProgress()
+	const result = await auto.__testing.importCandidates('owner/repo', 'main', [
+		{ path: 'candidate.js', meta: { name: 'Candidate' } },
+	], { autoImport: true, concurrency: 1, testTimeout: 5000 })
+	assert.equal(result.length, 1)
+	assert.equal(result[0].name, 'Candidate.js')
+	assert.equal(received.items[0].content, content, '导入应复用已测试的字节，避免二次下载')
+	assert.equal(received.items[0].branch, 'main')
+	const health = sources.healthOf('Candidate.js')
+	assert.equal(health.passed, 2)
+	assert.equal(health.degraded, 1)
+	assert.equal(health.total, 5)
+	assert.equal(health.mode, 'auto-import')
+})

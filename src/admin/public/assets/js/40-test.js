@@ -1,0 +1,804 @@
+// 管理台脚本 40：标签页、音源模块二级视图、音源测试矩阵、测试流控制与命令面板。
+// ---- tabs ----
+let sourcesSubview = 'manage';
+const SUBVIEWS = ['manage', 'test'];
+const TOP_VIEWS = ['sources', 'switch', 'logs'];
+function syncSubtab(view) {
+  sourcesSubview = SUBVIEWS.includes(view) ? view : (sourcesSubview || 'manage');
+  document.querySelectorAll('.subtab').forEach(btn => {
+    const active = btn.getAttribute('data-subview') === sourcesSubview;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    btn.tabIndex = active ? 0 : -1;
+  });
+  document.querySelectorAll('.subview').forEach(node => {
+    node.classList.toggle('active', node.id === 'view-' + sourcesSubview);
+  });
+}
+function switchTab(view) {
+  let topView = TOP_VIEWS.includes(view) ? view : 'sources';
+  if (view === 'manage' || view === 'test') syncSubtab(view);
+  else if (!TOP_VIEWS.includes(view) || view === 'sources') syncSubtab(sourcesSubview || 'manage');
+  if (!importModalMask.hidden) closeImportModal();
+  if (!onlineModalMask.hidden) closeOnlineModal();
+  if (drawerSourceName) closeSourceDrawer();
+  if (!modalMask.hidden) closeModal();
+  if (!logModalMask.hidden) closeLogDetail();
+  if (!updateModalMask.hidden) closeUpdateModal();
+  document.querySelectorAll('.tab').forEach(t => {
+    const active = t.getAttribute('data-view') === topView;
+    t.classList.toggle('active', active);
+    t.setAttribute('aria-selected', active ? 'true' : 'false');
+    t.tabIndex = active ? 0 : -1;
+  });
+  document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === 'view-' + topView));
+  const hashView = topView === 'sources' ? sourcesSubview : topView;
+  if (location.hash !== '#' + hashView) history.replaceState(null, '', '#' + hashView);
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+  if (topView === 'logs') {
+    openLogStream();
+    loadLogs(true);
+    setLogPolling(true);
+  }
+  else {
+    closeLogStream();
+    setLogPolling(false);
+  }
+  if (topView === 'sources' && sourcesSubview === 'manage') maybeAutoCheckUpdates();
+  // 切到取链顺序页时先对齐一次后端快照，避免停留在上次 loadState 的陈旧列尾/计数。
+  if (topView === 'switch' && typeof syncOnForeground === 'function') syncOnForeground();
+}
+document.querySelectorAll('.tab').forEach(t => t.onclick = () => switchTab(t.getAttribute('data-view')));
+document.querySelectorAll('.subtab').forEach(t => t.onclick = () => switchTab(t.getAttribute('data-subview')));
+document.querySelector('.tabs').addEventListener('keydown', event => {
+  if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+  const tabs = Array.from(document.querySelectorAll('.tab'));
+  const current = tabs.indexOf(document.activeElement);
+  if (current < 0) return;
+  event.preventDefault();
+  let next = current;
+  if (event.key === 'ArrowLeft') next = (current - 1 + tabs.length) % tabs.length;
+  if (event.key === 'ArrowRight') next = (current + 1) % tabs.length;
+  if (event.key === 'Home') next = 0;
+  if (event.key === 'End') next = tabs.length - 1;
+  tabs[next].focus();
+  switchTab(tabs[next].getAttribute('data-view'));
+});
+document.querySelector('.subtabs').addEventListener('keydown', event => {
+  if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+  const tabs = Array.from(document.querySelectorAll('.subtab'));
+  const current = tabs.indexOf(document.activeElement);
+  if (current < 0) return;
+  event.preventDefault();
+  let next = current;
+  if (event.key === 'ArrowLeft') next = (current - 1 + tabs.length) % tabs.length;
+  if (event.key === 'ArrowRight') next = (current + 1) % tabs.length;
+  if (event.key === 'Home') next = 0;
+  if (event.key === 'End') next = tabs.length - 1;
+  tabs[next].focus();
+  switchTab(tabs[next].getAttribute('data-subview'));
+});
+window.addEventListener('hashchange', () => {
+  const view = location.hash.replace('#', '');
+  if (['manage', 'test', 'sources', 'switch', 'logs'].includes(view)) switchTab(view);
+});
+
+// ---- file input ----
+const drop = $('drop'), fileInput = $('fileInput');
+drop.onclick = () => fileInput.click();
+fileInput.onchange = () => { importFiles(fileInput.files); fileInput.value = ''; };
+['dragover','dragenter'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add('over'); }));
+['dragleave','drop'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove('over'); }));
+drop.addEventListener('drop', e => importFiles(e.dataTransfer.files));
+$('importUrlBtn').onclick = importUrls;
+
+// ---- test ----
+let es = null;
+let replacePending = false;
+const stopActiveTest = message => {
+  const stream = es;
+  const wasActive = Boolean(stream);
+  if (stream) stream.close();
+  es = null;
+  if (wasActive) replacePending = true;
+  $('startTest').disabled = false;
+  const cancel = $('cancelTest');
+  if (cancel) cancel.hidden = true;
+  if (message) $('statusLine').textContent = message;
+  return wasActive;
+};
+$('testSource').addEventListener('change', () => {
+  if (stopActiveTest()) $('statusLine').textContent = '已停止上一轮测试，可以测试当前选择的音源。';
+});
+// 平台、档位或关键词在测试运行中被修改时，旧 SSE 仍在跑旧条件，界面会显示
+// 新条件但结果对不上。发现条件变化就停掉旧任务，下一次开始测试重新建立参数。
+['testPlatform', 'testQuality', 'testKeyword', 'testKeywordWy'].forEach(id => {
+  const element = $(id);
+  if (!element) return;
+  element.addEventListener(id === 'testKeyword' || id === 'testKeywordWy' ? 'input' : 'change', () => {
+    if (stopActiveTest()) $('statusLine').textContent = '测试条件已更改，已停止上一轮测试。';
+  });
+});
+const syncTestProgress = () => {
+  const bar = $('progressBar');
+  const progress = $('testProgress');
+  if (!bar || !progress) return;
+  const value = Math.max(0, Math.min(100, parseFloat(bar.style.width) || 0));
+  progress.setAttribute('aria-valuenow', String(Math.round(value)));
+  progress.dataset.running = $('startTest').disabled ? 'true' : 'false';
+};
+const progressObserver = new MutationObserver(syncTestProgress);
+progressObserver.observe($('progressBar'), { attributes: true, attributeFilter: ['style'] });
+progressObserver.observe($('startTest'), { attributes: true, attributeFilter: ['disabled'] });
+syncTestProgress();
+const groups = new Map();
+const testSearches = new Map();
+const renderTestMeta = () => {
+  const el = $('testMetaLine');
+  if (!el) return;
+  const rows = [];
+  testSearches.forEach((entry, platform) => {
+    if (!entry) return;
+    const platformName = entry.platformName || platform;
+    if (entry.found && entry.item) {
+      const name = entry.item.name || '';
+      const singer = entry.item.singer || '';
+      rows.push(`${platformName} ${name}${singer ? ' / ' + singer : ''}`.trim());
+    }
+    else rows.push(`${platformName} 无结果`);
+  });
+  el.textContent = rows.length ? `测试歌曲：${rows.join(' · ')}` : '测试歌曲：等待搜索…';
+};
+let groupCount = 0;
+let testColumns = [];
+let testSourceCount = 0;
+let testResultsLoaded = false;
+let testResultsRestoring = false;
+let testLoadSeq = 0;
+// 音质显示顺序由后端 /api/state 的 qualityMeta.rank 统一下发（见上方 qualityRank）。
+
+async function loadTestResults() {
+  if (testResultsLoaded || testResultsRestoring || groups.size || es) return;
+  const seq = ++testLoadSeq;
+  testResultsRestoring = true;
+  try {
+    const data = await api('/api/test/results');
+    if (seq !== testLoadSeq || groups.size || es) return;
+    if (!data || !Array.isArray(data.results) || !data.results.length) {
+      testResultsLoaded = true;
+      return;
+    }
+    restoreTestResults(data);
+    testResultsLoaded = true;
+  }
+  catch (error) {
+    testResultsLoaded = true;
+  }
+  finally {
+    testResultsRestoring = false;
+  }
+}
+
+function restoreTestResults(data) {
+  const plan = data.plan || {};
+  const results = data.results || [];
+  testSearches.clear();
+  (data.searches || []).forEach(item => {
+    if (item && item.platform) testSearches.set(item.platform, item);
+  });
+  renderTestMeta();
+  const sources = Array.isArray(plan.sources) && plan.sources.length
+    ? plan.sources
+    : [...new Set(results.map(item => item.source).filter(Boolean))];
+  const platforms = Array.isArray(plan.platforms) && plan.platforms.length
+    ? plan.platforms
+    : [...new Set(results.map(item => item.platform).filter(Boolean))];
+  if (!sources.length || !platforms.length) return;
+  prepareGrid(sources, platforms, plan.quality || 'all');
+  results.forEach(item => addResult(item));
+  const done = data.done;
+  if (done) {
+    const passed = Number(done.passed) || 0;
+    const degraded = Number(done.degraded) || 0;
+    const failed = Number(done.failed) || 0;
+    const skipped = Number(done.skipped) || 0;
+    const usable = passed + degraded;
+    const aborted = Boolean(done.aborted);
+    const completed = Number(done.completed) || (Number(done.total) || 0) + skipped;
+    const planned = Number(done.planned) || completed;
+    const summary = `可用 ${usable} / 已测 ${Number(done.total) || 0}（通过 ${passed} · 降级 ${degraded} · 失败 ${failed}）`;
+    const reasonText = aborted && done.reason ? `（${done.reason}）` : '';
+    $('statusLine').textContent = aborted
+      ? `已恢复上次中止的测试${reasonText}：完成 ${completed} / 计划约 ${planned} · 失败 ${failed}${skipped ? ` · 跳过 ${skipped}` : ''} · 耗时 ${(Number(done.ms || 0) / 1000).toFixed(1)}s`
+      : `已恢复上次测试：${summary}${skipped ? ` · 跳过 ${skipped}` : ''} · 耗时 ${(Number(done.ms || 0) / 1000).toFixed(1)}s`;
+    $('progressBar').style.width = aborted ? Math.min(100, Math.round(completed / Math.max(1, planned) * 100)) + '%' : '100%';
+  }
+  else {
+    $('statusLine').textContent = data.error
+      ? `已恢复上次未完成的测试（${data.error.message || '连接中断'}）`
+      : `已恢复上次测试的 ${results.length} 条结果`;
+    $('progressBar').style.width = '0%';
+  }
+}
+
+function clearResults() {
+  stopActiveTest();
+  groups.clear();
+  testSearches.clear();
+  renderTestMeta();
+  groupCount = 0;
+  testColumns = [];
+  testSourceCount = 0;
+  latestTestResults.clear();
+  const table = $('resultTable');
+  if (table) table.querySelector('thead').innerHTML = '<tr><th class="tm-source">音源</th><th class="tm-platform">平台</th><th>音质（开始测试后按音质展开）</th></tr>';
+  $('resultBody').innerHTML = '<tr><td colspan="3" class="empty">暂无结果，点击“开始测试”。</td></tr>';
+  $('progressBar').style.width = '0%';
+  $('statusLine').textContent = '就绪。';
+  updateTestCounts();
+}
+
+async function clearTestResults() {
+  if (!await confirmDialog('清空当前所有测试结果和失败记录？', {
+    title: '清空测试结果',
+    message: '会删除已保存的测试结果和失败记录，且无法恢复。',
+    danger: true,
+    okText: '清空',
+  })) return;
+  testLoadSeq++;
+  testResultsLoaded = true;
+  clearResults();
+  try { await api('/api/test/results/clear', { method: 'POST' }); }
+  catch (e) { toast('清空持久化结果失败：' + (e.message || '请求失败'), true); }
+}
+$('clearTest').onclick = clearTestResults;
+
+// ---- 音质详情弹窗 ----
+let modalResult = null;
+const modalMask = $('modalMask');
+
+function openModal(r) {
+  const url = safeHttpUrl(r.url);
+  modalResult = Object.assign({}, r, { url });
+  $('mQuality').textContent = (qualityMeta().label || {})[r.quality] || r.quality || '—';
+  const st = $('mStatus');
+  const reason = testFailureLabel(r);
+
+  // Single-source results follow the LX-M checker: open the modal to inspect
+  // the probe size, measured bitrate, detected format and validation reason.
+  st.className = 'pill ' + (r.skipped ? 'warn' : (r.degraded ? 'warn' : (r.ok ? 'ok' : 'bad')));
+  const statusText = r.skipped ? (reason ? `跳过 · ${reason}` : '跳过')
+    : (r.degraded ? (r.verified ? '降级（大小核对）' : '降级可用')
+      : (r.ok ? (r.verified ? '档位核对通过' : '成功（码率校验）')
+        : (reason || (/防盗/.test(r.error || '') ? '防盗链'
+          : (/不是音频/.test(r.error || '') ? '非音频'
+            : (/格式不符/.test(r.error || '') ? '格式不符'
+              : (/音质不符|无法匹配|疑似/.test(r.error || '') ? '音质不符' : '失败')))))));
+  st.textContent = statusText;
+  const failedLabel = reason || '不可用';
+  const labelOf = qualityMeta().label || {};
+  const actualLabel = r.actualQuality ? (labelOf[r.actualQuality] || r.actualQuality) : '—';
+  const verifiedResult = r.ok || r.degraded || r.verified || r.actualQuality;
+  const judgment = r.skipped
+    ? (r.failureKind === 'unsupported' ? '未测试（卡密/权限不支持该平台或音质）'
+      : r.failureKind === 'search' ? '未测试（搜索无匹配）'
+        : r.failureKind === 'rate-limit' || r.failureKind === 'budget' ? '未测试（本轮不消耗预算/限流）'
+          : '未测试（源未声明或不适用）')
+    : r.degraded ? '可播放，但实际档位低于请求；客户端可用，但不是目标档位'
+      : r.ok ? (r.verified ? '音质匹配（大小已核对）' : '音质匹配（码率校验）')
+        : failedLabel;
+  const rows = [
+    ['原因分类', reason || '—'],
+    ['大小', r.size ? fmtSize(r.size) : '—'],
+    ['实测码率', r.kbps ? `${r.kbps} kbps` : '未测得'],
+    ['格式', r.format || '—'],
+    ['实际档位', actualLabel],
+    ['档位核对', (r.skipped || !verifiedResult) ? '未测试（未获得可验证链接）' : (r.verified ? (r.actualQuality ? `按声明大小比对（${actualLabel}）` : '已比对声明大小') : '无声明大小，按码率/格式校验')],
+    ...(r.expectedSize != null ? [['预期大小', `${r.expectedSize} MB`]] : []),
+    ...(r.actualSize != null ? [['实测大小', `${r.actualSize} MB`]] : []),
+    ...(r.range ? [['码率区间', r.range]] : []),
+    ['耗时', r.ms != null ? r.ms + ' ms' : '—'],
+    ['HTTP 状态', r.status ? String(r.status) : '—'],
+    ['判定', judgment, !r.ok && !r.degraded && !r.skipped],
+    ['原始错误', r.error || (r.ok ? '无' : '—'), !r.ok && !r.degraded && !r.skipped],
+    ...(r.hint ? [['处理建议', r.hint + (r.retryable ? '；该错误可重试' : '；该错误不建议直接重试')]] : []),
+  ];
+  $('mBody').innerHTML = rows.map(([k, v, isErr]) => `<div class="kv${isErr ? ' err' : (r.degraded && k === '判定' ? ' warn' : '')}"><span class="k">${esc(k)}</span><span class="v">${esc(v)}</span></div>`).join('');
+  const hasUrl = Boolean(url);
+  $('mOpen').style.display = hasUrl ? '' : 'none';
+  $('mCopy').style.display = hasUrl ? '' : 'none';
+  if (hasUrl) $('mOpen').href = url;
+  modalMask.hidden = false;
+}
+
+function closeModal() {
+  modalMask.hidden = true;
+  modalResult = null;
+  document.querySelectorAll('.tm-cell.open').forEach(el => el.classList.remove('open'));
+}
+
+$('mClose').onclick = closeModal;
+modalMask.addEventListener('click', e => { if (e.target === modalMask) closeModal(); });
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape') return;
+  const layer = activeLayer();
+  if (!layer) return;
+  if (layer.id === 'cmdkMask') closeCmdk();
+  else if (layer.id === 'logModalMask') closeLogDetail();
+  else if (layer.id === 'sourceDrawerMask') closeSourceDrawer();
+  else if (layer.id === 'importModalMask') closeImportModal();
+  else if (layer.id === 'dedupeModalMask') closeDedupeModal();
+  else if (layer.id === 'onlineModalMask') closeOnlineModal();
+  else if (layer.id === 'modalMask') closeModal();
+  else if (layer.id === 'updateModalMask') closeUpdateModal();
+});
+$('mCopy').onclick = async () => {
+  if (!modalResult || !modalResult.url) return;
+  try {
+    await copyText(modalResult.url);
+    toast('直链已复制');
+  }
+  catch (e) {
+    toast('复制失败，请点“打开直链”', true);
+  }
+};
+
+function matrixQualityLabel(q) {
+  return (qualityMeta().label || {})[q] || q;
+}
+
+function matrixQualityList(quality) {
+  if (quality && quality !== 'all') return [quality];
+  return (state.qualities || []).slice();
+}
+
+function testStatusOf(r) {
+  if (!r) return null;
+  if (r.skipped) return { cls: 'skip', text: '跳过', sub: testFailureLabel(r) || '' };
+  if (r.degraded) return { cls: 'warn', text: '降级', sub: r.actualQuality ? matrixQualityLabel(r.actualQuality) : (r.kbps ? r.kbps + 'k' : '') };
+  if (r.ok) return { cls: 'ok', text: '通过', sub: r.kbps ? r.kbps + 'k' : '' };
+  return { cls: 'bad', text: testFailureLabel(r) || '失败', sub: r.kbps ? r.kbps + 'k' : '' };
+}
+
+function renderTestCell(cell, r) {
+  const st = testStatusOf(r);
+  cell.td.className = 'tm-cell' + (st ? ' ' + st.cls : '');
+  if (!st) { cell.td.innerHTML = ''; cell.td.removeAttribute('title'); return; }
+  cell.td.innerHTML = `<span class="tm-pill ${st.cls}">${esc(st.text)}</span>${st.sub ? `<small>${esc(st.sub)}</small>` : ''}`;
+  cell.td.title = [
+    matrixQualityLabel(r.quality),
+    r.actualQuality ? `实际 ${matrixQualityLabel(r.actualQuality)}` : '',
+    testFailureLabel(r),
+    r.format,
+    r.kbps ? r.kbps + ' kbps' : '',
+    r.error,
+    r.hint,
+  ].filter(Boolean).join(' · ');
+}
+
+function rebuildTestHead() {
+  const table = $('resultTable');
+  if (!table) return;
+  const head = testColumns.map(q => `<th class="tm-q" title="${esc(q)}">${esc(matrixQualityLabel(q))}</th>`).join('');
+  table.querySelector('thead').innerHTML = `<tr><th class="tm-source">音源</th><th class="tm-platform">平台</th>${head}</tr>`;
+}
+
+function openTestCell(td) {
+  const tr = td.closest('tr');
+  if (!tr) return;
+  const key = (tr.dataset.source || '') + '\u0000' + (tr.dataset.platform || '');
+  const g = groups.get(key);
+  const cell = g && g.cells.get(td.dataset.quality);
+  if (!cell || !cell.result) return;
+  document.querySelectorAll('.tm-cell.open').forEach(el => el.classList.remove('open'));
+  td.classList.add('open');
+  openModal(cell.result);
+}
+
+function platformNameOf(code) {
+  const item = state.platforms.find(platform => platform.code === code);
+  return item ? item.name : (code || '—');
+}
+
+function platformShortNameOf(code) {
+  const name = platformNameOf(code);
+  return name.replace(/音乐$/, '') || name;
+}
+
+// ---- 音源 × 平台 × 音质 矩阵表 ----
+function ensureTestRow(source, platform, platformName) {
+  const key = (source || '') + '\u0000' + (platform || '');
+  let g = groups.get(key);
+  if (g) return g;
+  const tbody = $('resultBody');
+  if (tbody.querySelector('td.empty')) tbody.innerHTML = '';
+  const tr = document.createElement('tr');
+  tr.dataset.source = source || '';
+  tr.dataset.platform = platform || '';
+  tr.innerHTML = `<td class="tm-source" title="${esc(source || '')}">${esc(source || '')}</td>`
+    + `<td class="tm-platform">${esc(platformName || platformNameOf(platform))}</td>`;
+  tbody.appendChild(tr);
+  g = { source, platform, row: tr, cells: new Map(), results: [] };
+  testColumns.forEach(q => {
+    const td = document.createElement('td');
+    td.className = 'tm-cell';
+    td.dataset.quality = q;
+    tr.appendChild(td);
+    g.cells.set(q, { td, result: null });
+  });
+  groups.set(key, g);
+  groupCount += 1;
+  return g;
+}
+
+// 一个音源占多行（每个平台一行），左侧音源单元格用 rowspan 合并，和 Excel 一样紧凑。
+function prepareGrid(sources, platforms, quality) {
+  groups.clear();
+  groupCount = 0;
+  testSourceCount = sources.length;
+  testColumns = matrixQualityList(quality);
+  rebuildTestHead();
+  const tbody = $('resultBody');
+  tbody.innerHTML = '';
+  sources.forEach(source => {
+    platforms.forEach((code, index) => {
+      const tr = document.createElement('tr');
+      tr.dataset.source = source || '';
+      tr.dataset.platform = code || '';
+      const sourceCell = index === 0
+        ? `<td class="tm-source" rowspan="${platforms.length}" title="${esc(source || '')}">${esc(source || '')}</td>`
+        : '';
+      const cells = testColumns.map(q => `<td class="tm-cell" data-quality="${esc(q)}"></td>`).join('');
+      tr.innerHTML = `${sourceCell}<td class="tm-platform">${esc(platformNameOf(code))}</td>${cells}`;
+      tbody.appendChild(tr);
+      const g = { source, platform: code, row: tr, cells: new Map(), results: [] };
+      testColumns.forEach(q => {
+        g.cells.set(q, { td: tr.querySelector(`td[data-quality="${q}"]`), result: null });
+      });
+      groups.set((source || '') + '\u0000' + (code || ''), g);
+      groupCount += 1;
+    });
+  });
+  if (!groupCount) {
+    tbody.innerHTML = `<tr><td colspan="${testColumns.length + 2}" class="empty">没有可测试的音源或平台。</td></tr>`;
+  }
+  updateTestCounts();
+}
+
+function addResult(r) {
+  const key = (r.source || '') + '\u0000' + (r.platform || '');
+  let g = groups.get(key);
+  if (!g) g = ensureTestRow(r.source, r.platform, r.platformName || platformNameOf(r.platform));
+  rememberTestResult(r);
+  g.results.push(r);
+  const columnQuality = clientColumnQuality(r.quality);
+  const cell = g.cells.get(columnQuality);
+  if (cell) {
+    cell.result = Object.assign({}, r, { quality: columnQuality });
+    renderTestCell(cell, cell.result);
+  }
+  updateTestCounts();
+}
+
+function updateTestCounts() {
+  const count = $('testResultCount');
+  if (!count) return;
+  if (!groupCount) { count.textContent = ''; return; }
+  count.textContent = `${testSourceCount} 个音源 · ${groupCount} 行（音源×平台） · ${testColumns.length} 个音质 · 点击单元格看详情`;
+}
+
+const testResultBody = $('resultBody');
+if (testResultBody) {
+  testResultBody.addEventListener('click', e => {
+    const td = e.target.closest('td.tm-cell');
+    if (td) openTestCell(td);
+  });
+}
+
+function startTest() {
+  const source = $('testSource').value;
+  if (!source) {
+    toast('请选择要测试的音源；若列表为空，请先在音源管理里启用一个音源', true);
+    return;
+  }
+  const picked = source === '__picked__'
+    ? Array.from(pickedSources).filter(name => !state.sources || !state.sources.length || state.sources.some(item => item.name === name))
+    : null;
+  if (picked && !picked.length) {
+    toast('已选音源为空，请回到音源列表重新勾选', true);
+    return;
+  }
+  stopActiveTest();
+  testLoadSeq++;
+  testResultsLoaded = true;
+  clearResults();
+  const params = new URLSearchParams({
+    platform: $('testPlatform').value,
+    quality: $('testQuality').value,
+    keyword: $('testKeyword').value || '晴天',
+    keywordWy: $('testKeywordWy').value || '十年',
+    replace: replacePending ? 'true' : 'false',
+  });
+  if (picked && picked.length > 1) picked.forEach(name => params.append('source', name));
+  else params.set('source', picked ? picked[0] : source);
+  $('startTest').disabled = true;
+  const cancelBtn = $('cancelTest');
+  if (cancelBtn) { cancelBtn.hidden = false; cancelBtn.disabled = false; }
+  $('statusLine').textContent = '正在准备测试…';
+  let stream;
+  try { stream = new EventSource('/api/test/stream?' + params.toString()); }
+  catch (error) {
+    $('startTest').disabled = false;
+    if (cancelBtn) cancelBtn.hidden = true;
+    $('statusLine').textContent = '无法启动测试：' + (error.message || '浏览器不支持 EventSource');
+    return;
+  }
+  es = stream;
+  replacePending = false;
+  let total = 0, done = 0;
+  const isCurrent = () => es === stream;
+  const finish = message => {
+    stream.close();
+    if (!isCurrent()) return false;
+    es = null;
+    $('startTest').disabled = false;
+    const cancel = $('cancelTest');
+    if (cancel) cancel.hidden = true;
+    if (message) $('statusLine').textContent = message;
+    return true;
+  };
+
+  stream.addEventListener('plan', e => {
+    if (!isCurrent()) return;
+    const p = JSON.parse(e.data);
+    prepareGrid(p.sources, p.platforms, p.quality);
+    total = Number(p.planned) || p.sources.length * p.platforms.length * (p.quality === 'all' ? (state.qualities.length || 4) : 1);
+    const qualityHint = p.quality === 'all' ? `全部音质（最多 ${p.qualityCount || state.qualities.length} 档）` : (qualityMeta().label || {})[p.quality] || p.quality;
+    $('statusLine').textContent = `计划：${p.sources.length} 个音源 × ${p.platforms.length} 个平台 × ${qualityHint} · 最多 ${total} 项 · 并发 ${p.concurrency || 6}`;
+  });
+  stream.addEventListener('search', e => {
+    if (!isCurrent()) return;
+    const p = JSON.parse(e.data);
+    testSearches.set(p.platform, p);
+    renderTestMeta();
+    const keyword = p.keyword || (p.platform === 'wy' ? $('testKeywordWy').value : $('testKeyword').value);
+    const hit = p.found && p.item ? ` ${p.item.name || ''}${p.item.singer ? ' / ' + p.item.singer : ''}`.trimEnd() : '';
+    $('statusLine').textContent = `搜索「${keyword}」→ ${p.platformName} ${p.found ? '✓' + hit : '无结果'}`;
+  });
+  stream.addEventListener('result', e => {
+    if (!isCurrent()) return;
+    const r = JSON.parse(e.data);
+    done++;
+    addResult(r);
+    if (total) { $('progressBar').style.width = Math.min(100, Math.round(done / total * 100)) + '%'; }
+    $('statusLine').textContent = `已测 ${done}${total ? ' / 约 ' + total : ''} 项…`;
+  });
+  stream.addEventListener('done', e => {
+    if (!isCurrent()) return;
+    const s = JSON.parse(e.data);
+    const passed = Number(s.passed) || 0;
+    const degraded = Number(s.degraded) || 0;
+    const failed = Number(s.failed) || 0;
+    const skipped = Number(s.skipped) || 0;
+    const testedTotal = Number(s.total) || 0;
+    const usable = passed + degraded;
+    const completed = Number(s.completed) || testedTotal + skipped;
+    const planned = Number(s.planned) || total || completed;
+    const aborted = Boolean(s.aborted);
+    const reasonText = aborted && s.reason ? `（${s.reason}）` : '';
+    const kindTop = Object.entries(s.failureKinds || {})
+      .filter(([kind]) => kind && kind !== 'degraded')
+      .sort((a, b) => b[1] - a[1]).slice(0, 3)
+      .map(([kind, count]) => `${testFailureLabels[kind] || kind} ${count}`).join(' · ');
+    const summary = `可用 ${usable} / 已测 ${testedTotal}（通过 ${passed} · 降级 ${degraded} · 失败 ${failed}）`;
+    $('progressBar').style.width = (aborted ? Math.min(100, Math.round(completed / Math.max(1, planned) * 100)) : 100) + '%';
+    const message = aborted
+      ? `已中止${reasonText}：完成 ${completed} / 计划约 ${planned}${skipped ? ` · 跳过 ${skipped}` : ''} · 失败 ${failed} · 剩余约 ${Number(s.remaining) || Math.max(0, planned - completed)} · 耗时 ${(s.ms / 1000).toFixed(1)}s${kindTop ? ` · 分类 ${kindTop}` : ''}`
+      : `完成：${summary}${skipped ? ` · 跳过 ${skipped}` : ''} · 耗时 ${(s.ms / 1000).toFixed(1)}s${kindTop ? ` · 分类 ${kindTop}` : ''}`;
+    if (finish(message)) loadState().catch(() => {});
+  });
+  stream.addEventListener('error', e => {
+    let msg = '连接中断';
+    try { const d = JSON.parse(e.data); if (d && d.message) msg = d.message; } catch (err) {}
+    finish(msg);
+  });
+  stream.onerror = () => finish('连接中断，请重试。');
+}
+$('startTest').onclick = startTest;
+
+// 取消测试：先通知服务端置中止位，再关闭本地 SSE。
+// 已完成的结果保留；后台 tester 会在当前这一项返回后收尾。
+const cancelTestBtn = $('cancelTest');
+if (cancelTestBtn) cancelTestBtn.onclick = async () => {
+  cancelTestBtn.disabled = true;
+  $('statusLine').textContent = '正在取消测试…';
+  try {
+    await api('/api/test/cancel', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  }
+  catch (error) { /* 服务端可能已经结束，关闭本地流即可 */ }
+  stopActiveTest('已取消测试，保留已完成的结果。');
+};
+
+// ---- 命令面板（Ctrl / ⌘ + K）----
+const cmdkMask = $('cmdkMask');
+const cmdkInput = $('cmdkInput');
+const cmdkList = $('cmdkList');
+const CMDK_ITEMS = [
+  { label: '音源列表', hint: '导入 / 在线音源 / 停用', run: () => switchTab('manage') },
+  { label: '测试矩阵', hint: '按音源、平台、音质测试', run: () => switchTab('test') },
+  { label: '取链顺序', hint: '音质列与列尾单元格', run: () => switchTab('switch') },
+  { label: '客户端日志', hint: '请求、耗时、失败分析', run: () => switchTab('logs') },
+  { label: '检查音源更新', hint: '拉取脚本更新提示', run: () => { switchTab('manage'); $('checkAllUpdates').click(); } },
+  { label: '停用不可用音源', hint: '按最近测试结果清理', run: () => { switchTab('manage'); $('ghPruneBtn').click(); } },
+  { label: '检索 GitHub 音源', hint: '一键跑多关键词检索', run: () => { switchTab('manage'); openOnlineModal(); ghDiscover(); } },
+  { label: '刷新状态', hint: '重新读取 /api/state', run: () => { loadState().then(() => toast('状态已刷新')).catch(e => toast('刷新失败：' + e.message, true)); } },
+];
+let cmdkMatches = [];
+let cmdkCursor = 0;
+
+function paintCmdk() {
+  cmdkList.innerHTML = cmdkMatches.length
+    ? cmdkMatches.map((item, index) => `<div class="cmdk-item${index === cmdkCursor ? ' on' : ''}" id="cmdk-option-${index}" data-cmdk="${index}" role="option" aria-selected="${index === cmdkCursor}"><span class="t">${esc(item.label)}</span><span class="h">${esc(item.hint)}</span></div>`).join('')
+    : '<div class="cmdk-empty">没有匹配的命令</div>';
+  if (cmdkMatches.length) cmdkInput.setAttribute('aria-activedescendant', `cmdk-option-${cmdkCursor}`);
+  else cmdkInput.removeAttribute('aria-activedescendant');
+}
+function filterCmdk() {
+  const q = cmdkInput.value.trim().toLowerCase();
+  cmdkMatches = CMDK_ITEMS.filter(item => !q || (item.label + ' ' + item.hint).toLowerCase().includes(q));
+  cmdkCursor = 0;
+  paintCmdk();
+}
+function openCmdk() {
+  cmdkMask.hidden = false;
+  cmdkInput.value = '';
+  filterCmdk();
+  setTimeout(() => cmdkInput.focus(), 30);
+}
+function closeCmdk() { cmdkMask.hidden = true; }
+function runCmdk(index) {
+  const item = cmdkMatches[index];
+  if (!item) return;
+  closeCmdk();
+  item.run();
+}
+cmdkInput.addEventListener('input', filterCmdk);
+cmdkInput.addEventListener('keydown', event => {
+  if (event.key === 'ArrowDown') {
+    event.preventDefault();
+    if (cmdkMatches.length) { cmdkCursor = (cmdkCursor + 1) % cmdkMatches.length; paintCmdk(); }
+  } else if (event.key === 'ArrowUp') {
+    event.preventDefault();
+    if (cmdkMatches.length) { cmdkCursor = (cmdkCursor - 1 + cmdkMatches.length) % cmdkMatches.length; paintCmdk(); }
+  } else if (event.key === 'Enter') {
+    event.preventDefault();
+    runCmdk(cmdkCursor);
+  } else if (event.key === 'Escape') {
+    event.preventDefault();
+    event.stopPropagation();
+    closeCmdk();
+  }
+});
+cmdkList.addEventListener('mouseover', event => {
+  const row = event.target.closest('[data-cmdk]');
+  if (!row) return;
+  const index = Number(row.getAttribute('data-cmdk'));
+  if (index !== cmdkCursor) { cmdkCursor = index; paintCmdk(); }
+});
+cmdkList.addEventListener('click', event => {
+  const row = event.target.closest('[data-cmdk]');
+  if (row) runCmdk(Number(row.getAttribute('data-cmdk')));
+});
+cmdkMask.addEventListener('click', event => { if (event.target === cmdkMask) closeCmdk(); });
+document.addEventListener('keydown', event => {
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+    event.preventDefault();
+    if (cmdkMask.hidden) openCmdk(); else closeCmdk();
+  } else if (event.key === 'Escape' && !cmdkMask.hidden) {
+    event.stopPropagation();
+    closeCmdk();
+  }
+});
+
+$('runtimeSummary').addEventListener('click', event => {
+  const btn = event.target.closest('button[data-rfilter]');
+  if (!btn) return;
+  const next = btn.getAttribute('data-rfilter');
+  if (!next || next === runtimeFilter) return;
+  runtimeFilter = next;
+  renderSwitch();
+});
+
+$('switchList').addEventListener('click', async event => {
+  const toggleBtn = event.target.closest('button[data-rtoggle]');
+  if (toggleBtn) {
+    const name = toggleBtn.getAttribute('data-rtoggle');
+    if (name) {
+      if (expandedRuntimeSources.has(name)) expandedRuntimeSources.delete(name);
+      else expandedRuntimeSources.add(name);
+      renderSwitch();
+    }
+    return;
+  }
+  const resetBtn = event.target.closest('button[data-ract="reset"]');
+  if (resetBtn) {
+    const name = resetBtn.getAttribute('data-name');
+    if (!name || !await confirmDialog('清空「' + name + '」所有平台、所有音质的列尾记录与失败计数？', { title: '重置路由记录', okText: '清空' })) return;
+    resetBtn.disabled = true;
+    try {
+      await api('/api/cells/reset', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ source: name }) });
+      toast('已重置：' + name);
+      await loadState();
+    } catch (e) { toast(e.message, true); }
+    finally { resetBtn.disabled = false; }
+    return;
+  }
+  const platformReset = event.target.closest('button[data-rreset-platform]');
+  if (platformReset) {
+    const source = platformReset.getAttribute('data-source');
+    const platform = platformReset.getAttribute('data-platform');
+    if (!source || !platform || !await confirmDialog(`只清空「${source}」在 ${platformNameOf(platform)} 平台的列尾记录？`, { title: '重置平台记录', okText: '清空' })) return;
+    platformReset.disabled = true;
+    try {
+      await api('/api/cells/reset', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source, platform }),
+      });
+      toast(`已重置：${source} · ${platformNameOf(platform)}`);
+      await loadState();
+    } catch (e) { toast(e.message, true); }
+    finally { platformReset.disabled = false; }
+    return;
+  }
+  const probeOne = event.target.closest('button[data-rprobe-pair]');
+  const probeSource = event.target.closest('button[data-rprobe-source]');
+  if (!probeOne && !probeSource) return;
+  const source = probeOne ? probeOne.getAttribute('data-source') : probeSource.getAttribute('data-rprobe-source');
+  if (!source) return;
+  const pairs = ((state.qualityBans || {}).pairs || []).filter(item => item.source === source
+    && (probeOne
+      ? item.quality === probeOne.getAttribute('data-quality') && item.platform === probeOne.getAttribute('data-platform')
+      : true));
+  const cellList = ((state.qualityBans || {}).cells || []).filter(item => item.source === source
+    && (probeOne
+      ? item.quality === probeOne.getAttribute('data-quality') && item.platform === probeOne.getAttribute('data-platform')
+      : true));
+  const targets = new Map();
+  for (const item of cellList) targets.set(`${item.quality}|${item.platform}`, item);
+  for (const item of pairs) targets.set(`${item.quality}|${item.platform}`, item);
+  if (!targets.size) { toast('该音源没有需要探测的单元格'); return; }
+  const trigger = probeOne || probeSource;
+  trigger.disabled = true;
+  let recovered = 0;
+  try {
+    for (const item of targets.values()) {
+      const data = await api('/api/quality-bans/probe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source: item.source, platform: item.platform, quality: item.quality }),
+      });
+      if (data.result && data.result.ok) recovered += 1;
+    }
+    toast(recovered ? `探测完成，${recovered} 个单元格当前可用（列尾顺序未变）` : '探测完成，暂未恢复，仍在列尾');
+    await loadState();
+  } catch (e) { toast(e.message, true); }
+  finally { trigger.disabled = false; }
+});
+
+loadState();
+$('runtimeExpandAllBtn').onclick = () => {
+  const allExpanded = state.sources.length > 0 && state.sources.every(source => expandedRuntimeSources.has(source.name));
+  expandedRuntimeSources.clear();
+  if (!allExpanded) state.sources.forEach(source => expandedRuntimeSources.add(source.name));
+  renderSwitch();
+};
+$('refreshRuntime').onclick = async () => {
+  try { await loadState(); toast('运行时状态已刷新'); }
+  catch (e) { toast('刷新失败：' + e.message, true); }
+};
+const initialView = location.hash.replace('#', '');
+const srcSortSelect = $('srcSort');
+if (srcSortSelect) srcSortSelect.value = sourceSort;
+if (['manage', 'test', 'sources', 'switch', 'logs'].includes(initialView)) switchTab(initialView);
+else maybeAutoCheckUpdates();

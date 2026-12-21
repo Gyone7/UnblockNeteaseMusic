@@ -1,3 +1,4 @@
+const { swallow } = require('../util/swallow')
 const fs = require('fs')
 const path = require('path')
 const http = require('http')
@@ -20,7 +21,6 @@ const scriptInfo = require('../provider/lx/script-info')
 const CHECK_TTL = 5 * 60 * 1000
 const MAX_SOURCE_BYTES = 8 * 1024 * 1024
 const metaCache = new Map()
-const manifestCache = new Map()
 
 const cleanValue = value => String(value || '').trim()
 
@@ -37,7 +37,7 @@ const metaOf = name => {
 	const cached = metaCache.get(entry.name)
 	if (cached && cached.mtime === entry.mtime) return cached.meta
 	let content = ''
-	try { content = fs.readFileSync(entry.path, 'utf8').slice(0, 8192) } catch (error) {}
+	try { content = fs.readFileSync(entry.path, 'utf8').slice(0, 8192) } catch (error) { swallow('admin/updates.js#1', error) }
 	const meta = parseHeader(content)
 	metaCache.set(entry.name, { mtime: entry.mtime, meta })
 	return meta
@@ -72,15 +72,36 @@ const isHttpUrl = value => {
   }
 }
 
-const isDirectSourceLink = value => {
-	try {
-		const parsed = new URL(value)
-		return /\.js$/i.test(parsed.pathname) || /\.js$/i.test(parsed.pathname.replace(/\/+$/, ''))
-	}
-	catch (error) {
-		return false
-	}
+// `@update_url` / `updateAlert` 的地址可能返回 JSON 清单、JS 脚本、HTML
+// 页面或未知内容。不能只看 URL 后缀，统一交给 inspectUpdateTarget 做内容嗅探。
+const looksLikeHtml = text => {
+	const head = String(text || '').replace(/^\uFEFF/, '').trimStart().slice(0, 512)
+	return /^<!doctype\s+html/i.test(head) || /^<html[\s>]/i.test(head)
+		|| /<body[\s>]/i.test(head)
 }
+
+const sourceIdentityOf = (meta, fallbackName) => ({
+	name: cleanValue(meta && meta.name) || String(fallbackName || '').replace(/\.js$/i, ''),
+	author: cleanValue(meta && meta.author),
+	version: cleanValue(meta && meta.version),
+})
+
+const normalizeIdentityPart = value => String(value || '').trim().toLowerCase()
+const normalizeIdentityName = value => normalizeIdentityPart(value).replace(/\.js$/i, '')
+// 与 source-service 的 family 判定保持一致：作者只取第一个词，兼容
+// `@author foo <https://...>`、`foo / bar` 等常见写法。
+const normalizeIdentityAuthor = value => normalizeIdentityPart(value).split(/[\s/(（:：]/)[0]
+
+const sameSourceIdentity = (left, right) => {
+	if (!left || !right) return false
+	if (normalizeIdentityName(left.name) !== normalizeIdentityName(right.name)) return false
+	const leftAuthor = normalizeIdentityAuthor(left.author)
+	const rightAuthor = normalizeIdentityAuthor(right.author)
+	// 作者缺失时按兼容处理；只要两边都写了作者，就必须一致。
+	if (leftAuthor && rightAuthor) return leftAuthor === rightAuthor
+	return true
+}
+
 
 const withTimeout = (promise, timeoutMs, message) => {
 	let timer = null
@@ -200,34 +221,78 @@ const fetchText = async (target, timeoutMs = 8000, maxBytes = 0) => {
 	return { text, headers: response.headers || {}, status: response.statusCode || 0 }
 }
 
-const manifestOf = async (url, force) => {
-	const cached = manifestCache.get(url)
-	if (!force && cached && Date.now() - cached.at < CHECK_TTL) return cached.value
-	const response = await fetchText(url, 8000, 1024 * 1024)
+const manifestOfText = (text, baseUrl) => {
 	let data
 	try {
-		data = JSON.parse(response.text.replace(/^\uFEFF/, '').trim())
+		data = JSON.parse(String(text || '').replace(/^\uFEFF/, '').trim())
 	}
 	catch (error) {
-		throw new Error('更新清单不是合法 JSON')
+		return null
 	}
-	if (!data || typeof data !== 'object') throw new Error('更新清单格式错误')
+	if (!data || typeof data !== 'object' || Array.isArray(data)) return null
 	let updateUrl = cleanValue(data.updateUrl || data.update_url || data.url || data.downloadUrl || data.download_url)
 	if (updateUrl) {
 		try {
-			const parsed = new URL(updateUrl, url)
+			const parsed = new URL(updateUrl, baseUrl)
 			updateUrl = /^https?:$/.test(parsed.protocol) ? parsed.href : ''
 		}
 		catch (error) { updateUrl = '' }
 	}
-	const value = {
+	return {
 		version: cleanValue(data.version || data.latestVersion || data.latest_version),
 		updateUrl,
 		description: cleanValue(data.description || data.desc || data.changelog || data.note),
 		raw: data,
-		at: Date.now(),
 	}
-	manifestCache.set(url, { at: Date.now(), value })
+}
+
+// 内容嗅探结果：
+//   script   —— 真正的 LX 音源可执行脚本，可以自动更新
+//   manifest —— JSON 更新清单，可能再指向 script / page
+//   page     —— HTML 更新网站，只能打开，不能自动替换
+//   unknown  —— 三者都不是，拒绝自动更新
+const targetCache = new Map()
+
+const inspectUpdateTarget = async (url, force) => {
+	const cached = targetCache.get(url)
+	if (!force && cached && Date.now() - cached.at < CHECK_TTL) return cached.value
+	const response = await fetchText(url, 15000, MAX_SOURCE_BYTES)
+	const text = response.text
+	if (!text || !text.trim()) throw new Error('更新地址返回空内容')
+	let value
+	if (looksLikeHtml(text)) {
+		value = { kind: 'page', url, status: response.status || 0, at: Date.now() }
+	}
+	else {
+		const manifest = manifestOfText(text, url)
+		if (manifest) {
+			value = { kind: 'manifest', url, manifest, status: response.status || 0, at: Date.now() }
+		}
+		else {
+			try {
+				const validation = sources.validateSourceContent(text)
+				value = {
+					kind: 'script',
+					url,
+					text,
+					meta: validation.meta,
+					warnings: validation.warnings,
+					status: response.status || 0,
+					at: Date.now(),
+				}
+			}
+			catch (error) {
+				value = {
+					kind: 'unknown',
+					url,
+					error: (error && error.message) || '无法识别更新地址内容',
+					status: response.status || 0,
+					at: Date.now(),
+				}
+			}
+		}
+	}
+	targetCache.set(url, { at: value.at, value })
 	return value
 }
 
@@ -236,6 +301,7 @@ const checkOne = async (name, options) => {
 	if (!meta) return { name, status: 'missing', hasUpdate: false }
 	const capabilities = sources.capabilitiesOf(name) || {}
 	const officialAlert = (capabilities.updateAlerts || [])[0] || null
+	const localIdentity = sourceIdentityOf(meta, name)
 	const base = {
 		name,
 		localName: meta.name || name,
@@ -243,35 +309,171 @@ const checkOne = async (name, options) => {
 		updateUrl: meta.updateUrl || (officialAlert && officialAlert.updateUrl) || null,
 		homepage: meta.homepage || null,
 		officialAlert,
+		updateKind: null,
+		localIdentity,
 	}
 	if (!meta.updateUrl) {
 		if (officialAlert) {
-			return Object.assign(base, {
-				status: 'official-alert',
-				hasUpdate: true,
-				canAuto: isHttpUrl(officialAlert.updateUrl),
-				description: officialAlert.log || '',
-				error: null,
-				official: true,
-				checkedAt: Date.now(),
-			})
+			const alertUrl = cleanValue(officialAlert.updateUrl)
+			if (!isHttpUrl(alertUrl)) {
+				return Object.assign(base, {
+					status: 'official-alert',
+					hasUpdate: true,
+					canAuto: false,
+					updateKind: 'none',
+					description: officialAlert.log || '',
+					error: null,
+					official: true,
+					checkedAt: Date.now(),
+				})
+			}
+			try {
+				let target = await inspectUpdateTarget(alertUrl, options && options.force)
+				let manifest = null
+				if (target.kind === 'manifest') {
+					manifest = target.manifest
+					if (manifest.updateUrl) target = await inspectUpdateTarget(manifest.updateUrl, options && options.force)
+				}
+				if (target.kind === 'script') {
+					const remote = sourceIdentityOf(target.meta, target.url.split('/').pop())
+					return Object.assign(base, {
+						status: 'official-alert',
+						hasUpdate: true,
+						canAuto: true,
+						updateKind: 'script',
+						remoteVersion: (manifest && manifest.version) || remote.version || null,
+						remoteName: remote.name,
+						remoteAuthor: remote.author,
+						remoteIdentity: remote,
+						identityMatches: sameSourceIdentity(localIdentity, remote),
+						updateUrl: target.url,
+						manifestUrl: manifest ? alertUrl : null,
+						description: (manifest && manifest.description) || officialAlert.log || '',
+						error: null,
+						official: true,
+						checkedAt: Date.now(),
+					})
+				}
+				return Object.assign(base, {
+					status: 'official-alert',
+					hasUpdate: true,
+					canAuto: false,
+					updateKind: target.kind === 'page' ? 'page' : (target.kind === 'manifest' ? 'manifest' : 'unknown'),
+					remoteVersion: (manifest && manifest.version) || null,
+					updateUrl: target.url,
+					manifestUrl: manifest ? alertUrl : null,
+					description: (manifest && manifest.description) || officialAlert.log || '',
+					error: target.kind === 'unknown' ? target.error || '无法识别更新地址内容' : null,
+					official: true,
+					checkedAt: Date.now(),
+				})
+			}
+			catch (error) {
+				return Object.assign(base, {
+					status: 'error',
+					hasUpdate: false,
+					canAuto: false,
+					updateKind: 'unknown',
+					error: (error && error.message) || '检查更新失败',
+					checkedAt: Date.now(),
+				})
+			}
 		}
 		return Object.assign(base, { status: 'no-update-url', hasUpdate: false, canAuto: false, error: null })
 	}
 	try {
-		const manifest = await manifestOf(meta.updateUrl, options && options.force)
-		if (!manifest.version) throw new Error('更新清单缺少 version')
-		const hasUpdate = compareVersions(manifest.version, meta.version) > 0
-		const direct = isDirectSourceLink(manifest.updateUrl)
+		const first = await inspectUpdateTarget(meta.updateUrl, options && options.force)
+		let target = first
+		let manifest = null
+		if (first.kind === 'manifest') {
+			manifest = first.manifest
+			if (!manifest.updateUrl) {
+				const hasUpdate = Boolean(manifest.version) && compareVersions(manifest.version, meta.version) > 0
+				return Object.assign(base, {
+					status: hasUpdate ? 'update' : 'latest',
+					hasUpdate,
+					remoteVersion: manifest.version || null,
+					updateUrl: meta.updateUrl,
+					manifestUrl: meta.updateUrl,
+					description: manifest.description || '',
+					canAuto: false,
+					updateKind: 'manifest',
+					error: null,
+					checkedAt: Date.now(),
+				})
+			}
+			target = await inspectUpdateTarget(manifest.updateUrl, options && options.force)
+		}
+		if (target.kind === 'unknown') throw new Error(target.error || '更新地址内容无法识别')
+		const remoteMeta = target.kind === 'script' ? scriptInfo.parseHeader(target.text) : null
+		const remoteIdentity = remoteMeta
+			? sourceIdentityOf(remoteMeta, target.url.split('/').pop())
+			: null
+		const remoteVersion = (manifest && manifest.version) || (remoteIdentity && remoteIdentity.version) || null
+
+		let hasUpdate
+		if (officialAlert) {
+			hasUpdate = true
+		}
+		else if (first.kind === 'script' && remoteMeta) {
+			let sameContent = false
+			try {
+				const localEntry = sources.resolveEntry(name)
+				const localHash = crypto.createHash('sha256').update(fs.readFileSync(localEntry.path)).digest('hex')
+				const remoteHash = crypto.createHash('sha256').update(target.text, 'utf8').digest('hex')
+				sameContent = localHash === remoteHash
+			}
+			catch (error) { swallow('admin/updates.js#2', error) }
+			// 有版本号时以版本号为准；没有版本号时，只要内容有变化就允许更新。
+			hasUpdate = !sameContent && (
+				!meta.version || !remoteVersion || compareVersions(remoteVersion, meta.version) > 0
+			)
+		}
+		else if (manifest && remoteVersion) {
+			hasUpdate = compareVersions(remoteVersion, meta.version) > 0
+		}
+		else if (manifest && remoteMeta && remoteMeta.version) {
+			hasUpdate = compareVersions(remoteMeta.version, meta.version) > 0
+		}
+		else {
+			hasUpdate = false
+		}
+
+		if (target.kind === 'script') {
+			return Object.assign(base, {
+				status: officialAlert ? 'official-alert' : (hasUpdate ? 'update' : 'latest'),
+				hasUpdate,
+				remoteVersion,
+				remoteName: remoteIdentity ? remoteIdentity.name : null,
+				remoteAuthor: remoteIdentity ? remoteIdentity.author : null,
+				remoteIdentity,
+				identityMatches: remoteIdentity ? sameSourceIdentity(localIdentity, remoteIdentity) : false,
+				updateUrl: target.url,
+				manifestUrl: first.kind === 'manifest' ? meta.updateUrl : null,
+				description: (manifest && manifest.description) || officialAlert?.log || '',
+				canAuto: true,
+				updateKind: 'script',
+				error: null,
+				official: Boolean(officialAlert),
+				checkedAt: Date.now(),
+			})
+		}
+
+		// 清单最终指向 HTML、或 @update_url 本身就是更新网站时，绝不显示“立即更新”。
+		const hasVersionUpdate = manifest && remoteVersion
+			? compareVersions(remoteVersion, meta.version) > 0
+			: false
 		return Object.assign(base, {
-			status: hasUpdate ? 'update' : 'latest',
-			hasUpdate,
-			remoteVersion: manifest.version,
-			updateUrl: manifest.updateUrl || meta.updateUrl,
-			manifestUrl: meta.updateUrl,
-			description: manifest.description || '',
-			canAuto: direct,
+			status: officialAlert ? 'official-alert' : (hasVersionUpdate ? 'update' : 'manual-page'),
+			hasUpdate: officialAlert ? true : hasVersionUpdate,
+			remoteVersion,
+			updateUrl: target.url,
+			manifestUrl: first.kind === 'manifest' ? meta.updateUrl : null,
+			description: (manifest && manifest.description) || officialAlert?.log || '',
+			canAuto: false,
+			updateKind: 'page',
 			error: null,
+			official: Boolean(officialAlert),
 			checkedAt: Date.now(),
 		})
 	}
@@ -280,11 +482,13 @@ const checkOne = async (name, options) => {
 			status: 'error',
 			hasUpdate: false,
 			canAuto: false,
+			updateKind: 'unknown',
 			error: (error && error.message) || '检查更新失败',
 			checkedAt: Date.now(),
 		})
 	}
 }
+
 
 const checkAll = async options => {
 	const list = sources.entries()
@@ -316,7 +520,7 @@ const pruneBackups = () => {
 		return
 	}
 	for (let index = 0; index < files.length - BACKUP_KEEP; index++) {
-		try { fs.unlinkSync(files[index].file) } catch (error) {}
+		try { fs.unlinkSync(files[index].file) } catch (error) { swallow('admin/updates.js#3', error) }
 	}
 }
 
@@ -326,7 +530,8 @@ const timestamp = () => {
 	return `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`
 }
 
-const applyUpdateUnlocked = async name => {
+const applyUpdateUnlocked = async (name, options) => {
+	const mode = options && options.mode === 'overwrite' ? 'overwrite' : 'normal'
 	const meta = metaOf(name)
 	if (!meta) throw new Error('音源不存在')
 	const initialEntry = sources.resolveEntry(name)
@@ -342,20 +547,55 @@ const applyUpdateUnlocked = async name => {
 			version: info.version,
 			remoteVersion: info.remoteVersion,
 			updateUrl: info.updateUrl,
-			message: '该更新地址不是 .js 直链，已打开更新页，需要手动下载替换',
+			updateKind: info.updateKind || 'page',
+			message: info.updateKind === 'page'
+				? '该更新地址是更新网站页面，不是音源脚本直链，只能打开页面手动更新'
+				: '该更新地址不是可自动替换的音源脚本，需要手动更新',
 		}
 	}
 
-	const response = await fetchText(info.updateUrl, 15000, MAX_SOURCE_BYTES)
-	const text = response.text
+	const target = await inspectUpdateTarget(info.updateUrl, false)
+	if (target.kind !== 'script') throw new Error('更新地址不是可自动替换的音源脚本')
+	const text = target.text
 	if (!text || text.length < 200) throw new Error('更新文件内容为空或过短')
 	if (Buffer.byteLength(text, 'utf8') > MAX_SOURCE_BYTES) throw new Error('更新文件超过 8MB，已拒绝替换')
-	const head = text.slice(0, 600)
-	if (/^\s*<!doctype\s+html/i.test(head) || /<html[\s>]/i.test(head)) {
-		throw new Error('更新地址返回的是网页，不是音源脚本')
+	let incomingMeta
+	try {
+		incomingMeta = sources.validateSourceContent(text).meta
 	}
-	if (!/globalThis\s*\.?\s*lx|globalThis\[['"]lx['"]\]|EVENT_NAMES|@name/u.test(head + text.slice(0, 4096))) {
-		throw new Error('更新文件不像 LX 音源脚本，已拒绝替换')
+	catch (error) {
+		throw new Error('更新文件不是有效的 LX 音源脚本，已拒绝替换：' + ((error && error.message) || '内容校验失败'))
+	}
+
+	const currentIdentity = sourceIdentityOf(meta, name)
+	const incomingIdentity = sourceIdentityOf(incomingMeta, name)
+	const identitiesMatch = sameSourceIdentity(currentIdentity, incomingIdentity)
+	const remoteVersion = info.remoteVersion || incomingIdentity.version || null
+
+	if (mode === 'normal') {
+		if (!identitiesMatch) {
+			const error = new Error(`远端脚本身份与本地不一致（本地：${currentIdentity.name}${currentIdentity.author ? ' / ' + currentIdentity.author : ''}；远端：${incomingIdentity.name}${incomingIdentity.author ? ' / ' + incomingIdentity.author : ''}）`)
+			error.code = 'identity-mismatch'
+			error.canOverwrite = true
+			error.remoteName = incomingIdentity.name
+			error.remoteAuthor = incomingIdentity.author
+			throw error
+		}
+		if (currentIdentity.version && remoteVersion && compareVersions(remoteVersion, currentIdentity.version) <= 0) {
+			const error = new Error(`远端版本 ${remoteVersion} 不高于本地 ${currentIdentity.version}，正常更新已拒绝`)
+			error.code = 'version-not-newer'
+			error.canOverwrite = true
+			throw error
+		}
+	}
+
+	// 覆盖更新也不应该悄悄制造重复文件：如果远端内容已经存在于另一个音源，
+	// 先拒绝，避免写出备份后才在 sources.save 的重复检查处失败。
+	const sameContent = sources.findSameContent(text)
+	if (sameContent && sameContent !== name) {
+		const error = new Error(`远端内容与已有音源 ${sameContent} 完全相同，已拒绝覆盖`)
+		error.code = 'duplicate-source'
+		throw error
 	}
 
 	// The file may have changed while the network requests were in flight.
@@ -379,16 +619,23 @@ const applyUpdateUnlocked = async name => {
 	return {
 		ok: true,
 		name: saved,
+		mode,
+		identitiesMatch,
+		oldName: currentIdentity.name,
+		oldAuthor: currentIdentity.author,
+		newName: incomingIdentity.name,
+		newAuthor: incomingIdentity.author,
 		oldVersion: info.version,
-		version: after && after.version ? after.version : info.remoteVersion,
-		remoteVersion: info.remoteVersion,
+		version: after && after.version ? after.version : remoteVersion,
+		remoteVersion,
 		updateUrl: info.updateUrl,
 		manifestUrl: info.manifestUrl,
+		updateKind: info.updateKind,
 		backup: path.relative(sources.dir(), backupPath),
 	}
 }
 
-const applyUpdate = name => sourceService.withMutationLock(`source:${name}`, () => applyUpdateUnlocked(name))
+const applyUpdate = (name, options) => sourceService.withMutationLock(`source:${name}`, () => applyUpdateUnlocked(name, options))
 
 module.exports = {
 	fetchPublicText,
@@ -396,7 +643,9 @@ module.exports = {
 	parseHeader,
 	metaOf,
 	compareVersions,
-	isDirectSourceLink,
+	inspectUpdateTarget,
+	sourceIdentityOf,
+	sameSourceIdentity,
 	checkOne,
 	checkAll,
 	applyUpdate,

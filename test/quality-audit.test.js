@@ -12,7 +12,7 @@ const MB = 1024 * 1024
 
 test('quality tiers match the reference project plus flac24bit', () => {
 	assert.deepEqual(quality.QUALITY_TIERS, [
-		'master', 'atmos_plus', 'atmos', 'hires', 'jyeffect', 'flac24bit', 'flac', '320k', '128k',
+		'master', 'atmos_plus', 'atmos', 'hires', 'flac24bit', 'flac', '320k', '128k',
 	])
 	assert.equal(quality.qualityLabel('master'), 'Master')
 	assert.equal(quality.qualityLabel('atmos_plus'), 'Atmos+')

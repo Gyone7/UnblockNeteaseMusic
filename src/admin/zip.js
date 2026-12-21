@@ -27,6 +27,18 @@ const findEndOfCentralDirectory = buffer => {
 	return -1
 }
 
+// Some older upstream bundles were packed on Windows without the UTF-8 flag
+// and store Chinese directory names in GBK. Prefer UTF-8 when the bytes are
+// valid UTF-8, otherwise fall back to GBK so entries like `优质/xxx.js` remain
+// filterable instead of turning into replacement characters.
+const decodeEntryName = (bytes, flags) => {
+	const utf8 = bytes.toString('utf8')
+	if (flags & 0x800) return utf8
+	if (!utf8.includes('\uFFFD')) return utf8
+	try { return new TextDecoder('gbk', { fatal: true }).decode(bytes) }
+	catch (error) { return utf8 }
+}
+
 const readZip = (input, options = {}) => {
 	const limits = Object.assign({}, DEFAULT_LIMITS, options)
 	const buffer = Buffer.isBuffer(input) ? input : Buffer.from(input || '')
@@ -60,7 +72,7 @@ const readZip = (input, options = {}) => {
 		const commentLength = buffer.readUInt16LE(cursor + 32)
 		const localOffset = buffer.readUInt32LE(cursor + 42)
 		const nameBytes = buffer.slice(cursor + 46, cursor + 46 + nameLength)
-		const rawName = nameBytes.toString('utf8')
+		const rawName = decodeEntryName(nameBytes, flags)
 
 		cursor += 46 + nameLength + extraLength + commentLength
 		if (cursor > directoryOffset + directorySize || cursor > buffer.length) throw new Error('zip 中央目录越界')
@@ -84,7 +96,8 @@ const readZip = (input, options = {}) => {
 		const dataStart = local + 30 + localNameLength + localExtraLength
 		const dataEnd = dataStart + compressedSize
 		if (dataEnd > buffer.length || dataEnd > directoryOffset) throw new Error('zip 文件数据越界')
-		const localName = buffer.slice(local + 30, local + 30 + localNameLength).toString('utf8')
+		const localFlags = buffer.readUInt16LE(local + 6)
+		const localName = decodeEntryName(buffer.slice(local + 30, local + 30 + localNameLength), localFlags)
 		if (localName !== rawName) throw new Error('zip 本地文件头与中央目录名称不一致')
 
 		const raw = buffer.slice(dataStart, dataEnd)

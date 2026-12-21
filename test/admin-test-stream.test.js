@@ -24,9 +24,14 @@ const invokeStream = (admin, query) => new Promise(resolve => {
 		res.writableEnded = true
 		resolve({ status, payload })
 	}
+	const params = new URLSearchParams()
+	for (const [key, value] of Object.entries(query)) {
+		if (Array.isArray(value)) value.forEach(item => params.append(key, item))
+		else params.set(key, String(value))
+	}
 	const req = new EventEmitter()
 	req.method = 'GET'
-	req.url = '/api/test/stream?' + new URLSearchParams(query).toString()
+	req.url = '/api/test/stream?' + params.toString()
 	req.headers = {}
 	admin.handle(req, res)
 })
@@ -104,7 +109,13 @@ test('测试流可由当前页面替换，旧结果不会污染新测试', async
 	}
 })
 
-const uiScript = fs.readFileSync(path.join(__dirname, '../src/admin/public/assets/admin.js'), 'utf8').replace(/\r\n/g, '\n')
+const uiDir = path.join(__dirname, '../src/admin/public/assets/js')
+const uiScript = fs.readdirSync(uiDir)
+	.filter(name => name.endsWith('.js'))
+	.sort()
+	.map(name => fs.readFileSync(path.join(uiDir, name), 'utf8'))
+	.join('\n')
+	.replace(/\r\n/g, '\n')
 const extract = (start, end) => {
 	const from = uiScript.indexOf(start)
 	const to = uiScript.indexOf(end, from)
@@ -118,7 +129,7 @@ const startSource = extract('function startTest() {', "\n$('startTest').onclick"
 const setupUi = () => {
 	const elements = new Map()
 	const element = id => {
-		if (!elements.has(id)) elements.set(id, { value: '', textContent: '', innerHTML: '', style: {}, disabled: false, checked: false })
+		if (!elements.has(id)) elements.set(id, { value: '', textContent: '', innerHTML: '', style: {}, disabled: false, checked: false, querySelector: () => ({ innerHTML: '' }) })
 		return elements.get(id)
 	}
 	element('testSource').value = 'old.js'
@@ -144,16 +155,22 @@ const setupUi = () => {
 		$: element,
 		URLSearchParams,
 		EventSource: FakeEventSource,
-		state: { qualities: ['flac'] },
+		state: { qualities: ['flac'], sources: [] },
+		pickedSources: new Set(),
 		es: null,
 		replacePending: false,
 		testLoadSeq: 0,
 		testResultsLoaded: false,
 		groups: new Map(),
 		sourceGroups: new Map(),
+		testSearches: new Map(),
+		testColumns: [],
+		testSourceCount: 0,
 		groupCount: 0,
 		latestTestResults: new Map(),
+		renderTestMeta() {},
 		updateTestToggles() {},
+		updateTestCounts() {},
 		clearResults() { sandbox.stopActiveTest() },
 		prepareGrid() {},
 		addResult() {},
@@ -196,4 +213,99 @@ test('旧测试的迟到事件不能关闭新音源测试或改变按钮状态',
 	assert.equal(sandbox.es, null)
 	assert.equal(elements.get('startTest').disabled, false)
 	assert.equal(elements.get('statusLine').textContent, '测试失败')
+})
+test('测试选中音源会作为多个 source 参数启动同一条测试流', () => {
+	const { sandbox, elements, streams } = setupUi()
+	sandbox.pickedSources = new Set(['a.js', 'b.js'])
+	sandbox.state.sources = [{ name: 'a.js' }, { name: 'b.js' }]
+	elements.get('testSource').value = '__picked__'
+	elements.get('testPlatform').value = 'all'
+	elements.get('testQuality').value = 'flac'
+	sandbox.start()
+	assert.equal(streams.length, 1)
+	const url = new URL(streams[0].url, 'http://localhost')
+	assert.deepEqual(url.searchParams.getAll('source'), ['a.js', 'b.js'])
+	assert.equal(url.searchParams.get('replace'), 'false')
+})
+
+test('全量矩阵测试按音源数量放宽总预算，避免测到一半被总超时打断', async t => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'unm-admin-test-budget-'))
+	const previous = {
+		LX_SOURCES_DIR: process.env.LX_SOURCES_DIR,
+		LX_ROUTING_CONFIG_FILE: process.env.LX_ROUTING_CONFIG_FILE,
+	}
+	process.env.LX_SOURCES_DIR = dir
+	process.env.LX_ROUTING_CONFIG_FILE = path.join(dir, '.routing-config.json')
+	const modules = [adminPath, testerPath, resultsPath, require.resolve('../src/admin/source-service'), require.resolve('../src/admin/sources')]
+	for (const file of modules) delete require.cache[file]
+	const tester = require(testerPath)
+	const results = require(resultsPath)
+	const admin = require(adminPath)
+	const sources = require('../src/admin/sources')
+	let captured = null
+	t.mock.method(results, 'begin', () => {})
+	t.mock.method(results, 'finish', () => {})
+	t.mock.method(results, 'record', () => {})
+	t.mock.method(sources, 'sortedEntries', () => Array.from({ length: 33 }, (_, index) => ({ name: `source-${index}.js` })))
+	t.mock.method(tester, 'run', (options, emit) => {
+		captured = options
+		emit('done', { total: 0, passed: 0, degraded: 0, failed: 0, skipped: 0, ms: 1 })
+		return Promise.resolve()
+	})
+	try {
+		const response = await invokeStream(admin, { source: 'all', platform: 'all', quality: 'all' })
+		assert.equal(response.status, 200)
+		assert.ok(captured, '应该调用 tester.run')
+		assert.equal(captured.totalTimeout, 33 * 90000)
+		assert.match(response.payload, /event: done/)
+	}
+	finally {
+		for (const file of modules) delete require.cache[file]
+		fs.rmSync(dir, { recursive: true, force: true })
+		for (const [key, value] of Object.entries(previous)) {
+			if (value === undefined) delete process.env[key]
+			else process.env[key] = value
+		}
+	}
+})
+
+test('重复 source 查询参数会作为多音源 scope 传给 tester', async t => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'unm-admin-test-scope-'))
+	const previous = {
+		LX_SOURCES_DIR: process.env.LX_SOURCES_DIR,
+		LX_ROUTING_CONFIG_FILE: process.env.LX_ROUTING_CONFIG_FILE,
+	}
+	process.env.LX_SOURCES_DIR = dir
+	process.env.LX_ROUTING_CONFIG_FILE = path.join(dir, '.routing-config.json')
+	const modules = [adminPath, testerPath, resultsPath, require.resolve('../src/admin/source-service'), require.resolve('../src/admin/sources')]
+	for (const file of modules) delete require.cache[file]
+	const tester = require(testerPath)
+	const results = require(resultsPath)
+	const admin = require(adminPath)
+	t.mock.method(results, 'begin', () => {})
+	t.mock.method(results, 'finish', () => {})
+	t.mock.method(results, 'record', () => {})
+	let captured = null
+	t.mock.method(tester, 'run', (options, emit) => {
+		captured = options
+		emit('plan', { sources: ['A', 'B'], platforms: ['wy'], quality: 'flac', planned: 2, concurrency: 6 })
+		emit('done', { total: 0, passed: 0, degraded: 0, failed: 0, skipped: 0, ms: 1 })
+		return Promise.resolve()
+	})
+	try {
+		const response = await invokeStream(admin, { source: ['a.js', 'b.js'], platform: 'all', quality: 'flac' })
+		assert.equal(response.status, 200)
+		assert.ok(captured, '应该调用 tester.run')
+		assert.deepEqual(captured.scope, ['a.js', 'b.js'])
+		assert.equal(captured.totalTimeout, 240000)
+		assert.match(response.payload, /event: done/)
+	}
+	finally {
+		for (const file of modules) delete require.cache[file]
+		fs.rmSync(dir, { recursive: true, force: true })
+		for (const [key, value] of Object.entries(previous)) {
+			if (value === undefined) delete process.env[key]
+			else process.env[key] = value
+		}
+	}
 })

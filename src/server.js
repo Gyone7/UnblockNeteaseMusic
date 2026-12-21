@@ -1,3 +1,4 @@
+const { swallow } = require('./util/swallow')
 const fs = require('fs')
 const net = require('net')
 const path = require('path')
@@ -70,6 +71,29 @@ const finishAborted = ctx => {
 	})
 }
 
+// 没有可用兜底时，API 请求返回规范 502 JSON，而不是直接断开连接。
+// 断连会让客户端把“网络失败”缓存成空账号/空歌单；502 会被当作可重试错误。
+const sendApiError = (ctx, status, code, message) => {
+	const {res} = ctx
+	if (!res || res.writableEnded || res.headersSent) return false
+	const body = JSON.stringify({code, msg: message, message})
+	res.writeHead(status, {
+		'Content-Type': 'application/json; charset=utf-8',
+		'Cache-Control': 'no-store',
+		'Content-Length': String(Buffer.byteLength(body)),
+		'X-Unblock-Fallback': 'none',
+	})
+	res.end(body)
+	if (ctx.log) logs.finish(ctx.log.rid, {
+		status,
+		responseAt: Date.now(),
+		durationMs: Date.now() - (Number(ctx.log.at) || Date.now()),
+		error: message,
+		fallback: 'none',
+	})
+	return true
+}
+
 const proxy = {
 	core: {
 		mitm: (req, res) => {
@@ -104,6 +128,10 @@ const proxy = {
 					// 异常把整段响应丢掉（客户端会表现为空响应、歌单灰、音质不可选）。
 					if (ctx.proxyRes && ctx.proxyRes.body !== undefined) return proxy.mitm.response(ctx)
 					if (hook.request.fallback(ctx)) return proxy.mitm.response(ctx)
+					// 没有任何缓存时，API 请求返回 502 JSON；音频/下载仍直接断开，
+					// 让播放器按网络错误重试，而不是拿到一段伪装成音频的 JSON。
+					const apiPath = ctx.netease && !String(ctx.netease.path || '').includes('url')
+					if (apiPath && sendApiError(ctx, 502, 502, 'upstream unavailable')) return
 					return proxy.mitm.close(ctx)
 				})
 			}
@@ -138,6 +166,9 @@ const proxy = {
 		if (socket) socket.on('error', () => proxy.abort(socket, 'socket'))
 	},
 	log: ctx => {
+		// 每个请求打印一行，播放时每分钟数百行；容器里走 json-file，长期会占满
+		// 磁盘。管理台日志已经完整记录请求，默认允许用 LX_HTTP_LOG=0 静音。
+		if (!config.proxy.httpLog) return
 		const {req, socket, decision} = ctx
 		const mark = {close: '|', blank: '-', proxy: '>'}[decision] || '>'
 		if (socket)
@@ -176,6 +207,27 @@ const proxy = {
 	mitm: {
 		request: ctx => new Promise((resolve, reject) => {
 			if (ctx.decision === 'close') return reject(ctx.error = ctx.decision)
+			// hook 阶段就能决定的回包（例如压掉 Aegis 公钥交换）不再请求上游：
+			// 直接合成一个可写 body 的 proxyRes，后续 after/response 流程不变。
+			if (ctx.localResponse) {
+				const local = ctx.localResponse
+				const body = Buffer.isBuffer(local.body)
+					? local.body
+					: Buffer.from(local.body == null ? '' : String(local.body))
+				ctx.proxyRes = {
+					statusCode: local.statusCode || 200,
+					headers: Object.assign(
+						{'content-type': 'application/json; charset=utf-8'},
+						local.headers,
+						{'content-length': String(body.length)}
+					),
+					body,
+					readable: false,
+					on: () => {},
+					destroy: () => {},
+				}
+				return resolve(ctx.proxyRes)
+			}
 			const {req, res} = ctx
 			const url = parse(req.url)
 			const options = request.configure(req.method, url, req.headers)
@@ -200,7 +252,14 @@ const proxy = {
 				finish(resolve, proxyRes)
 			})
 			.on('error', error => finish(reject, ctx.error = error))
-			const timeoutMs = ctx.vipFallback ? 2500 : config.proxy.connectTimeoutMs
+			// 会员/账号接口不再用 2.5s 的极短超时：带宽被占满时它几乎必然
+			// 触发兜底，反而把“只是慢”的会员请求打成合成响应。给上游 6s，
+			// 真正失败时仍有落盘缓存/合成兜底。
+			// /batch 里常带歌单详情，单独给 12s，避免整批被会员快速超时误杀。
+			const batchRequest = ctx.netease && (ctx.netease.path === '/batch' || ctx.netease.path === '/api/batch')
+			const timeoutMs = batchRequest
+				? config.proxy.batchTimeoutMs
+				: ctx.vipFallback ? config.proxy.vipTimeoutMs : config.proxy.connectTimeoutMs
 			timer = setTimeout(() => {
 				const error = Object.assign(new Error('upstream timeout after ' + timeoutMs + 'ms'), {code: 'ETIMEDOUT'})
 				if (ctx.proxyReq) ctx.proxyReq.destroy(error)
@@ -218,7 +277,9 @@ const proxy = {
 			}
 			proxyRes.on('error', () => proxy.abort(proxyRes.socket, 'proxyRes'))
 			// body 阶段也按空闲超时释放 socket；持续传输的正常音频/大文件不会误伤。
-			if (proxyRes.socket && typeof proxyRes.setTimeout === 'function') proxyRes.setTimeout(config.proxy.connectTimeoutMs, () => proxyRes.destroy(Object.assign(new Error('upstream body timeout'), {code: 'ETIMEDOUT'})))
+			// 歌单详情这类 JSON 在带宽占满时可能长时间低速传输，用 30s 的
+			// bodyTimeoutMs，避免 10s 把 JSON 截断导致客户端把歌单画灰。
+			if (proxyRes.socket && typeof proxyRes.setTimeout === 'function') proxyRes.setTimeout(config.proxy.bodyTimeoutMs, () => proxyRes.destroy(Object.assign(new Error('upstream body timeout'), {code: 'ETIMEDOUT'})))
 			if (proxyRes.readable && proxyRes.body === undefined) {
 				res.writeHead(proxyRes.statusCode, proxyRes.headers)
 				const capture = responseCapture(ctx)
@@ -317,7 +378,7 @@ const proxy = {
 			timer = setTimeout(() => done(head || Buffer.alloc(0)), config.proxy.handshakeTimeoutMs)
 			if (typeof timer.unref === 'function') timer.unref()
 		}).then(data => {
-			try { ctx.socket.sni = sni(data) } catch (error) {}
+			try { ctx.socket.sni = sni(data) } catch (error) { swallow('server.js#1', error) }
 		}),
 		pipe: ctx => {
 			if (ctx.decision === 'blank') return Promise.reject(ctx.error = ctx.decision)
@@ -406,7 +467,7 @@ proxy.requireReady = ctx => {
 	if (!req || req.url === '/proxy.pac') return
 	if (!isNeteaseHost(req)) return
 	let pathname = req.url
-	try { pathname = parse(req.url).pathname || req.url } catch (error) {}
+	try { pathname = parse(req.url).pathname || req.url } catch (error) { swallow('server.js#2', error) }
 	if (!startup.shouldGuard(server.startup.ready, pathname)) return
 
 	return waitForStartup().then(ready => {
@@ -458,7 +519,7 @@ proxy.requireSource = ctx => {
 
 	// Keep the admin log meaningful even when the client is rejected before hook.
 	let pathname = req.url
-	try { pathname = parse(req.url).pathname || req.url } catch (error) {}
+	try { pathname = parse(req.url).pathname || req.url } catch (error) { swallow('server.js#3', error) }
 	logs.add({
 		kind: 'blocked',
 		outcome: 'blocked',

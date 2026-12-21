@@ -1,3 +1,4 @@
+const { swallow } = require('../../util/swallow')
 // Long-lived routing memory.
 //
 // The URL cache only lives for a few minutes and is wiped on restart. What is
@@ -9,6 +10,10 @@ const fs = require('fs')
 const path = require('path')
 const crypto = require('crypto')
 const config = require('../../config')
+const qualityMeta = require('../../quality-meta')
+
+// 已下线档位（jyeffect / spatial*）的历史记录归一到 hires。
+const normalizeQuality = quality => qualityMeta.normalizeRetiredQuality(quality)
 
 const FILE = () => path.join(config.sources.dir, '.quality-memory.json')
 const MAX_CELLS = 4000
@@ -65,15 +70,25 @@ const load = () => {
 		if (!layer) continue
 		for (const [key, entry] of Object.entries(layer.cells || {})) {
 			if (!entry || typeof entry !== 'object') continue
-			cells[key] = cells[key] ? newestCell(cells[key], entry) : entry
+			const parts = key.split('|')
+			const file = parts[0]
+			const platform = parts[1] || ''
+			const quality = normalizeQuality(parts[2] || '')
+			if (entry.tier) entry.tier = normalizeQuality(entry.tier) || quality
+			const nextKey = cellKey(file, platform, quality)
+			cells[nextKey] = cells[nextKey] ? newestCell(cells[nextKey], entry) : entry
 		}
 		for (const [identity, bucket] of Object.entries(layer.songs || {})) {
 			if (!bucket || typeof bucket !== 'object') continue
 			const target = songs[identity] || {}
 			for (const [quality, route] of Object.entries(bucket)) {
 				if (!route || typeof route !== 'object') continue
-				const current = target[quality]
-				if (!current || (Number(route.at) || 0) > (Number(current.at) || 0)) target[quality] = route
+				const normalized = normalizeQuality(quality)
+				const outRoute = Object.assign({}, route)
+				outRoute.quality = normalizeQuality(outRoute.quality) || normalized
+				outRoute.tier = normalizeQuality(outRoute.tier) || normalized
+				const current = target[normalized]
+				if (!current || (Number(route.at) || 0) > (Number(current.at) || 0)) target[normalized] = outRoute
 			}
 			songs[identity] = target
 		}
@@ -118,12 +133,12 @@ const persistNow = () => {
 		try {
 			if (fs.statSync(target).size > 2) fs.copyFileSync(target, `${target}.bak`)
 		}
-		catch (error) {}
+		catch (error) { swallow('provider/lx/quality-memory.js#1', error) }
 		const temporary = `${target}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`
 		fs.writeFileSync(temporary, JSON.stringify(state), 'utf8')
 		fs.renameSync(temporary, target)
 	}
-	catch (error) {}
+	catch (error) { swallow('provider/lx/quality-memory.js#2', error) }
 }
 
 const persist = () => {

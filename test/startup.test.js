@@ -48,19 +48,20 @@ test('blocks a 30-second trial when no full source is available', () => {
 	assert.equal(full.url, 'https://m801.music.126.net/full.mp3')
 })
 
-test('hook recognises the six desktop quality levels and aliases', () => {
+test('hook recognises the five desktop quality levels and aliases', () => {
 	const cases = {
 		lossless: 'flac',
 		hires: 'hires',
-		jyeffect: 'jyeffect',
+		// 已下线的臻音旧名归一为 hires。
+		jyeffect: 'hires',
 		sky: 'sky',
 		vivid: 'vivid',
 		jymaster: 'jymaster',
 		sq: 'flac',
 		hq: '320k',
 		'hi-res': 'hires',
-		spatial: 'jyeffect',
-		'spatial audio': 'jyeffect',
+		spatial: 'hires',
+		'spatial audio': 'hires',
 		surround: 'sky',
 		audio_vivid: 'vivid',
 		master: 'jymaster',
@@ -74,7 +75,7 @@ test('hook recognises the six desktop quality levels and aliases', () => {
 test('hook treats a plain atmos/flac24bit as lower than the exact spatial tier', () => {
 	assert.equal(hook._internal.actualQualityOf({level: 'atmos', type: 'audio/mpeg'}), 'atmos')
 	assert.equal(hook._internal.actualQualityOf({level: 'vivid', type: 'audio/mpeg'}), 'vivid')
-	assert.equal(hook._internal.actualQualityOf({level: 'jyeffect', type: 'audio/mpeg'}), 'jyeffect')
+	assert.equal(hook._internal.actualQualityOf({level: 'jyeffect', type: 'audio/mpeg'}), 'hires')
 	assert.equal(hook._internal.actualQualityOf({level: 'jymaster', type: 'audio/mpeg'}), 'jymaster')
 })
 
@@ -101,13 +102,11 @@ test('hook asks for a source when origin only has the lower same-family tier', (
 	assert.equal(hook._internal.needsSource(playable('atmos'), 'vivid'), true)
 	assert.equal(hook._internal.needsSource(playable('atmos_plus'), 'vivid'), true)
 	assert.equal(hook._internal.needsSource(playable('flac24bit'), 'jyeffect'), true)
-	// Spatial is a distinct effect: a higher-resolution hires/master stream
-	// still cannot satisfy it, otherwise the client silently gets Hi-Res and
-	// the log never shows a jyeffect source request.
-	assert.equal(hook._internal.needsSource(playable('hires'), 'jyeffect'), true)
-	assert.equal(hook._internal.needsSource(playable('jymaster'), 'jyeffect'), true)
+	// 臻音旧名等价于 hires：hires 本体满足，母带更高也满足，不再重复换源。
+	assert.equal(hook._internal.needsSource(playable('hires'), 'jyeffect'), false)
+	assert.equal(hook._internal.needsSource(playable('jymaster'), 'jyeffect'), false)
 	assert.equal(hook._internal.needsSource(playable('jyeffect'), 'jyeffect'), false)
-	// master/jymaster are treated as the same top tier: don't re-fetch every song.
+	// master/jymaster 是同一顶档：不要每首歌都重取。
 	assert.equal(hook._internal.needsSource(playable('master'), 'jymaster'), false)
 	assert.equal(hook._internal.needsSource(playable('jymaster'), 'jymaster'), false)
 })

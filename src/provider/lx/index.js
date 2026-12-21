@@ -1,3 +1,4 @@
+const { swallow } = require('../../util/swallow')
 // lx provider 入口：只保留取链编排（check），其余能力拆到同目录模块。
 const path = require('path')
 const appConfig = require('../../config')
@@ -12,7 +13,7 @@ const { PLATFORM_NAMES, config } = require('./config')
 const searchers = require('./searchers')
 const { singerOf, pickItem, pickCandidates } = require('./match')
 const { queryVariants, pickForKeyword } = require('./query')
-const { qualityLadder, resolveQuality, bestQuality, toStandardQuality, musicInfoFor, qualitySatisfies, qualityMeets, rankOf, isRetiredQuality, minReuseTierFor, maxReuseTierFor } = require('./quality')
+const { qualityLadder, resolveQuality, probeQualityForStage, bestQuality, toStandardQuality, musicInfoFor, qualitySatisfies, qualityMeets, rankOf, isRetiredQuality, minReuseTierFor, maxReuseTierFor, specTierOf } = require('./quality')
 const { resolveSourceFile, resolveSourceFiles, runtimeCache } = require('./source-runtime')
 const { probe } = require('./probe')
 const { sourceContext, attempt, ensureReady, withTimeout } = require('./attempt')
@@ -23,16 +24,21 @@ const activity = require('./activity')
 // Resolve a playable url for a Netease song via the configured LX source.
 // The switch order decides which dimension changes first when something fails:
 // first item in the list is tried most eagerly, last item is the fallback.
-const check = async (info, trace) => {
+const resolveCheck = async (info, trace) => {
 	const startedAt = Date.now()
 	const traceInfo = trace || {}
 	const interactive = !traceInfo.prefetch && !traceInfo.batch
+	if (interactive) {
+		// 交互请求优先：清掉排队中的后台预取，避免它们占用本轮音源配额，
+		// 也避免上一个请求的预取在切歌后还打音源（测试里会串到下一个用例）。
+		try { prefetch.clear() } catch (error) { swallow('provider/lx/index.js#1', error) }
+	}
 	const totalBudget = interactive ? appConfig.switch.interactiveTimeoutMs : appConfig.switch.timeoutMs
 	const deadline = startedAt + totalBudget
 	const attemptsLog = []
 	const schedulePrefetch = () => {
 		if (traceInfo.prefetch || traceInfo.batch || traceInfo.silent) return
-		try { prefetch.schedule(info, quality) } catch (error) {}
+		try { prefetch.schedule(info, quality) } catch (error) { swallow('provider/lx/index.js#2', error) }
 	}
 	// 目前音源都只声明 master，不声明客户端别名 jymaster。若没有任何音源
 	// 真正声明 jymaster，就把它折叠回 master，避免同一批 master 单元格在
@@ -97,20 +103,60 @@ const check = async (info, trace) => {
 	// Reuse a URL that this source already returned recently. Re-probing the CDN
 	// is cheap and never calls the source, so a repeat play does not consume any
 	// per-source listening quota.
-	const cachedCandidate = urlCache.get(info, quality, { minQuality: null })
+	// trace.platforms（在线播放器切音质时锁定当前交付平台）同样约束缓存复用：
+	// 别的平台留下的旧直链不能因为命中缓存而绕过“切音质不换源”。
+	const platformPinned = Array.isArray(traceInfo.platforms) && traceInfo.platforms.length > 0
+	const pinnedPlatformSet = platformPinned ? new Set(platforms.map(code => String(code || '').toLowerCase())) : null
+	const cachedHit = urlCache.get(info, quality, { minQuality: null })
+	const cachedCandidate = cachedHit && pinnedPlatformSet && !pinnedPlatformSet.has(String(cachedHit.platform || '').toLowerCase())
+		? null
+		: cachedHit
 	const cachedQualityKey = quality && quality !== 'all' ? quality : (cachedCandidate && cachedCandidate.quality)
 	const cachedPlatform = cachedCandidate && cachedCandidate.platform
 	const cached = cachedCandidate && cachedPlatform && cachedQualityKey
-		&& !qualityHealth.isBanned(cachedCandidate.source, cachedPlatform, cachedQualityKey)
 		? cachedCandidate
 		: null
+	// 缓存记录的是“上次交付档位”，不一定等于“本次请求可回显的档位”。跨档
+	// 复用（例如上次 hires、这次点 jymaster）时必须按实测 specTier 与本次
+	// 请求重新封顶，否则后台日志会把真实母带写成 hires。
+	const deliveredForRequest = entry => {
+		const actual = entry && (entry.specTier || entry.quality)
+		if (!actual) return entry && entry.quality
+		if (!quality || quality === 'all') return entry.quality
+		return qualityMeets(actual, quality) ? quality : actual
+	}
+	// 缓存里保存了上次实测的容器/规格，命中时整包带出，让外层直接回填响应，
+	// 不必对同一个直链再发一次 Range 探测。旧缓存没有这些字段时外层会自动
+	// 回退到原来的探测逻辑。
+	const resultFromCache = (entry, deliveredQuality) => ({
+		url: entry.url,
+		source: entry.source || null,
+		sourceFile: entry.sourceFile || null,
+		platform: entry.platform || null,
+		quality: deliveredQuality,
+		// 缓存实际交付档位（可能高于本次请求档位，例如缓存 320k 满足 higher）。
+		// match.js 用它恢复标准码率，避免复用缓存时把 320k 误算成 321k。
+		actualQuality: entry.specTier || entry.quality || null,
+		spec: entry.spec || null,
+		specTier: entry.specTier || null,
+		track: entry.track || null,
+		probe: entry.probe || null,
+		cached: true,
+		codec: entry.codec || null,
+		type: entry.type || '',
+		size: Number(entry.size) || 0,
+		br: Number(entry.br) || null,
+		sampleRate: Number(entry.sampleRate) || null,
+		bitsPerSample: Number(entry.bitsPerSample) || null,
+		channels: Number(entry.channels) || null,
+	})
 	if (cachedCandidate && !cached) urlCache.remove(info, quality)
 	if (cached) {
 		// 缓存的键是"请求档位"，但值里记的是上次实际交付的档位。用户请求
-		// jyeffect/hires 时若上次降级拿到了 flac，直接复用会让请求永远停在
+		// hires 时若上次降级拿到了 flac，直接复用会让请求永远停在
 		// 低档位。命中时必须校验实际档位是否满足本次请求，不满足就失效重查。
 		const cachedQualitySatisfies = !quality || !cached.quality || quality === 'all'
-			|| qualityMeets(cached.quality, quality)
+			|| qualitySatisfies(cached.specTier, quality) || qualitySatisfies(cached.quality, quality)
 		if (cachedQualitySatisfies) {
 			// A URL probed seconds ago is still alive. Skipping the HEAD here is
 			// what makes a quality switch/replay feel instant instead of adding
@@ -120,7 +166,7 @@ const check = async (info, trace) => {
 					source: cached.source,
 					platform: cached.platform,
 					platformName: PLATFORM_NAMES[cached.platform] || cached.platform,
-					quality: cached.quality,
+					quality: deliveredForRequest(cached),
 					requestedQuality: quality || null,
 					matched: cached.track || null,
 					ok: true,
@@ -129,7 +175,7 @@ const check = async (info, trace) => {
 					error: null,
 					ms: Date.now() - startedAt,
 				}))
-				return cached.url
+				return resultFromCache(cached, deliveredForRequest(cached))
 			}
 			const probeResult = await probe(cached.url, { deadline })
 			if (probeResult.ok) {
@@ -138,7 +184,7 @@ const check = async (info, trace) => {
 					source: cached.source,
 					platform: cached.platform,
 					platformName: PLATFORM_NAMES[cached.platform] || cached.platform,
-					quality: cached.quality,
+					quality: deliveredForRequest(cached),
 					requestedQuality: quality || null,
 					matched: cached.track || null,
 					ok: true,
@@ -146,7 +192,7 @@ const check = async (info, trace) => {
 					error: null,
 					ms: Date.now() - startedAt,
 				}))
-				return cached.url
+				return resultFromCache(cached, deliveredForRequest(cached))
 			}
 			// 极端网络下 probe 失败可能是网络抖动（超时 / DNS 失败），并不代表
 			// URL 真失效。此时保留缓存并继续走源搜索；若源搜索也失败，旧 URL
@@ -173,18 +219,21 @@ const check = async (info, trace) => {
 	if (!cached && quality && quality !== 'all') {
 		const reuseFloor = minReuseTierFor(quality)
 		const reuseCap = maxReuseTierFor(quality)
-		const reused = urlCache.best(info, { minSpecTier: reuseFloor, maxSpecTier: reuseCap })
+		const reused = urlCache.best(info, Object.assign({ minSpecTier: reuseFloor, maxSpecTier: reuseCap, requestedQuality: quality }, pinnedPlatformSet ? { platforms: Array.from(pinnedPlatformSet) } : {}))
 		if (reused) {
+			// 跨档复用只换 key，不篡改缓存里的真实交付档位：回显与后续判定
+			// 都按实测 specTier 决定，避免“点母带却缓存了一条 320k”被洗白。
+			const deliveredQuality = deliveredForRequest(reused)
 			if (urlCache.isFresh(reused)) {
-				urlCache.set(info, quality, Object.assign({}, reused, { quality }))
+				urlCache.set(info, quality, Object.assign({}, reused))
 				emitMatch(Object.assign(summaryLog(), {
 					source: reused.source,
 					platform: reused.platform,
 					platformName: PLATFORM_NAMES[reused.platform] || reused.platform,
-					quality,
+					quality: deliveredQuality,
 					spec: reused.spec || null,
 					requestedQuality: quality,
-					degraded: false,
+					degraded: !qualityMeets(deliveredQuality, quality),
 					matched: reused.track || null,
 					ok: true,
 					cached: true,
@@ -194,20 +243,20 @@ const check = async (info, trace) => {
 					ms: Date.now() - startedAt,
 				}))
 				schedulePrefetch()
-				return reused.url
+				return resultFromCache(reused, deliveredQuality)
 			}
 			const probeResult = await probe(reused.url, { deadline })
 			if (probeResult.ok) {
 				urlCache.markProbed(reused.key)
-				urlCache.set(info, quality, Object.assign({}, reused, { quality }))
+				urlCache.set(info, quality, Object.assign({}, reused))
 				emitMatch(Object.assign(summaryLog(), {
 					source: reused.source,
 					platform: reused.platform,
 					platformName: PLATFORM_NAMES[reused.platform] || reused.platform,
-					quality,
+					quality: deliveredQuality,
 					spec: reused.spec || null,
 					requestedQuality: quality,
-					degraded: false,
+					degraded: !qualityMeets(deliveredQuality, quality),
 					matched: reused.track || null,
 					ok: true,
 					cached: true,
@@ -216,7 +265,7 @@ const check = async (info, trace) => {
 					ms: Date.now() - startedAt,
 				}))
 				schedulePrefetch()
-				return reused.url
+				return resultFromCache(reused, deliveredQuality)
 			}
 			// 网络抖动时保留旧 URL 作兜底，明确 4xx/5xx 才移除。
 			if (!probeResult.status || probeResult.status >= 500) cachedFallback = cachedFallback || reused
@@ -234,11 +283,7 @@ const check = async (info, trace) => {
 		return Promise.reject(new Error(error))
 	}
 
-	const sourceList = qualityMemory.prepareSourceList(
-		info,
-		quality,
-		files.map(file => sourceContext(file, capabilities[path.basename(file)])),
-	)
+	const sourceList = files.map(file => sourceContext(file, capabilities[path.basename(file)]))
 	// 路由硬约束：第一列必须就是客户端点名的档位。任何“c51 优化”
 	// “lossless 升 master”之类的旁路都不能插到前面；这里再做一次
 	// 归一化校验，发现不一致就把目标档位插回首位并留下错误日志。
@@ -267,19 +312,26 @@ const check = async (info, trace) => {
 	// - no source is privileged as "current/default"; all sources compete equally.
 	// - inside a source: platforms that declare the quality before the rest.
 	const declaredQualitysOf = (context, platform) => {
-		const declared = context.capabilities
-			&& context.capabilities.platforms
-			&& context.capabilities.platforms[platform]
-			&& context.capabilities.platforms[platform].qualitys
+		const platforms = context.capabilities && context.capabilities.platforms
+		// 能力信息整体未知（老脚本或尚未解析）：交给最后一档兜底。
+		if (!platforms || typeof platforms !== 'object' || !Object.keys(platforms).length) return null
+		const info = platforms[platform]
+		// 能力表已明确列出支持平台但没有这个平台：直接判不支持，
+		// 不能因为“最后一档允许兜底”就把不支持该平台的格子也放进候选。
+		if (!info) return []
+		// 显式声明了动作列表但没有 musicUrl：这个平台不能取链，不应当作可用单元格。
+		if (info.supportsMusicUrl === false) return []
+		const declared = info.qualitys
 		return Array.isArray(declared) && declared.length ? declared : null
 	}
 	const supportTierOf = (context, platform, targetQuality) => {
 		const declared = declaredQualitysOf(context, platform)
 		if (!declared) return null
 		// 精确声明目标档位的源必须排在同族低档源前面；否则只声明
-		// flac24bit 的源会在 jyeffect/hires 阶段先返回，真正的空间音频源
-		// 或 Hi-Res 源永远没有机会被试到。
-		if (declared.includes(targetQuality)) return 0
+		// flac24bit 的源会在 hires 阶段先返回，真正的 Hi-Res 源
+		// 永远没有机会被试到。
+		const target = toStandardQuality(targetQuality)
+		if (declared.some(quality => toStandardQuality(quality) === target)) return 0
 		return resolveQuality(declared, targetQuality) ? 1 : 2
 	}
 	let candidates = planRoutes({
@@ -287,20 +339,33 @@ const check = async (info, trace) => {
 		sourceList,
 		platforms,
 		supportOf: supportTierOf,
-		isBlocked: (name, platform, targetQuality) => qualityHealth.isBanned(name, platform, targetQuality),
 	})
 	if (appConfig.switch.debug) {
 		const summary = candidates.slice(0, 6).map(item => `${item.source.name}/${item.platform}/${item.quality}(t${item.capabilityTier})`).join(' > ')
 		console.log(`[route] quality=${quality} route=${summary}`)
 	}
 
-	// 空列清理（硬约束）：只保留“至少有一个单元格能精确声明”的音质档位。
-	// 没有音源声明的档位（sky/vivid，或以后再加的新档位）连列都不保留，后续
-	// 请求就不会把轮次浪费在永远取不到的空列上，阶梯直接落到最高可达档位。
-	const stageHits = new Set(candidates.map(item => item.quality))
-	const deadStages = qualityList.filter(item => !stageHits.has(item))
+	// 空列清理（硬约束）：只保留“至少有一个单元格的声明能真正探到该档”的音质
+	// 档位。声明 flac 的源不应该进 hires/flac24bit 列空跑（每次 skip 也拖时间），
+	// 声明 hires 的源也不该进 flac24bit 列；未知能力的旧脚本只保留最后一档兜底。
+	// 最后一档永远保留，作为跨族兜底。
+	const stageHasCandidate = stage => {
+		for (const source of sourceList) {
+			for (const platform of platforms) {
+				const declared = declaredQualitysOf(source, platform)
+				if (declared === null) continue
+				if (!declared || !declared.length) continue
+				if (resolveQuality(declared, stage) || probeQualityForStage(declared, stage)) return true
+			}
+		}
+		return false
+	}
+	const lastStage = qualityList[qualityList.length - 1]
+	const deadStages = qualityList.filter((item, index) =>
+		index < qualityList.length - 1 && !stageHasCandidate(item))
 	if (deadStages.length) {
-		qualityList = qualityList.filter(item => stageHits.has(item))
+		qualityList = qualityList.filter((item, index) =>
+			index === qualityList.length - 1 || stageHasCandidate(item))
 		console.log('[route-prune] dropped empty stages', JSON.stringify({
 			requested: quality, dropped: deadStages, ladder: qualityList,
 		}))
@@ -311,22 +376,60 @@ const check = async (info, trace) => {
 	// 否则只支持 320k 的源会在 hires 阶段提前成功，真正的 Hi-Res 源就没机会了。
 	const terminalQuality = qualityList[qualityList.length - 1]
 
-	// 同一音质（列）内：失败过的单元格排到后面，其余保持“音源 → 平台”原序。
-	// 失败越近越靠后；从没失败过的排最前。
+	// 同一音质（列）内：失败过的单元格排到后面，其余按“最近成功优先、再保持
+	// 原顺位”排。失败只用失败时间决定列尾顺序，不能被历史成功记录插回前面。
+	// 下一次请求失败格仍然参与取链，只是靠后尝试。
 	const qualityIndex = new Map(qualityList.map((item, i) => [item, i]))
 	const defaultOrder = new Map(candidates.map((item, i) => [item, i]))
+	const preferredByQuality = new Map()
+	for (const stageQuality of qualityList) {
+		preferredByQuality.set(stageQuality, qualityMemory.recallSong(info, stageQuality))
+	}
+	const sourceKeyOf = context => path.basename(String((context && context.file) || ''))
+	const isPreferredCell = candidate => {
+		const preferred = preferredByQuality.get(candidate.quality)
+		return Boolean(preferred && sourceKeyOf(candidate.source) === preferred.sourceFile
+			&& candidate.platform === preferred.platform
+			&& qualityMeets(preferred.quality, candidate.quality))
+	}
+	const lastSuccessCache = new Map()
+	const lastSuccessQualitiesOf = quality => {
+		if (quality === 'master') return ['master', 'jymaster']
+		if (quality === 'jymaster') return ['jymaster', 'master']
+		return [quality]
+	}
+	const lastSuccessAtOf = candidate => {
+		const key = `${candidate.source.name}|${candidate.platform}|${candidate.quality}`
+		if (lastSuccessCache.has(key)) return lastSuccessCache.get(key)
+		let at = 0
+		for (const quality of lastSuccessQualitiesOf(candidate.quality)) {
+			const entry = qualityHealth.getEntry(candidate.source.name, candidate.platform, quality)
+			at = Math.max(at, entry ? Number(entry.lastSuccessAt) || 0 : 0)
+		}
+		lastSuccessCache.set(key, at)
+		return at
+	}
 	candidates.sort((a, b) => {
 		const qa = qualityIndex.has(a.quality) ? qualityIndex.get(a.quality) : 0
 		const qb = qualityIndex.has(b.quality) ? qualityIndex.get(b.quality) : 0
 		if (qa !== qb) return qa - qb
 		const fa = qualityHealth.cellFailureRank(a.quality, a.source.name, a.platform)
 		const fb = qualityHealth.cellFailureRank(b.quality, b.source.name, b.platform)
-		if (fa !== fb) return fa - fb
+		const failedA = fa > 0 ? 1 : 0
+		const failedB = fb > 0 ? 1 : 0
+		if (failedA !== failedB) return failedA - failedB
+		if (failedA) {
+			if (fa !== fb) return fa - fb
+			return defaultOrder.get(a) - defaultOrder.get(b)
+		}
+		const prefA = isPreferredCell(a) ? 1 : 0
+		const prefB = isPreferredCell(b) ? 1 : 0
+		if (prefA !== prefB) return prefB - prefA
+		const sa = lastSuccessAtOf(a)
+		const sb = lastSuccessAtOf(b)
+		if (sa !== sb) return sb - sa
 		return defaultOrder.get(a) - defaultOrder.get(b)
 	})
-	// Long-lived success memory: the source that served this song/quality last
-	// time (even before a container restart) jumps to the front of its column.
-	candidates = qualityMemory.rankCandidates(info, quality, candidates)
 
 	// Search once per platform and reuse the ranked candidate versions across
 	// qualities. Progressive keywords cover decorated titles and long co-artist
@@ -380,22 +483,22 @@ const check = async (info, trace) => {
 	// 每个 source×platform×quality 单元格在一次请求里只打一次：整列扫完即止，
 	// 不重复打同一个格子，避免同一列被重试拖到全局超时。
 	const attemptedCells = new Set()
+	const resolutionRetries = new Set()
 	const missNotes = new Map()
 	let attempts = 0
+	// 全局尝试预算：无论并行到哪一列，总 source×platform×quality 调用次数都
+	// 不能超过 maxAttempts（测试用 2 验证过；以前 3 个源×多列会放大到 6 次）。
+	const maxAttempts = Math.max(1, appConfig.switch.maxAttempts)
 	// 严格按音质列推进：一列必须把所有可用单元格都试完，全部失败才降档。
 	// 不设列级时间片、不按失败数提前关列——只有全局请求预算能终止整次取链。
 
-	// One candidate attempt with all bookkeeping. There is no circuit permit,
-	// half-open token, cell cooldown or platform reservation: only the
-	// source×platform×quality ledger decides whether a cell is banned.
+	// One candidate attempt with all bookkeeping. 失败只影响列尾顺序，不在路由
+	// 阶段跳过任何支持的单元格；同一个单元格在一次请求内只尝试一次。
 	const attemptOne = async (candidate, aborted) => {
 		const context = candidate.source
 		const platform = candidate.platform
 		const canceled = () => Boolean(aborted && aborted())
 		if (canceled()) return { skipped: true, canceled: true }
-		if (qualityHealth.isBanned(context.name, platform, candidate.quality)) {
-			return { skipped: true, reason: 'quality-banned' }
-		}
 		attempts += 1
 		context.attempts += 1
 		context.platformTries.set(platform, (context.platformTries.get(platform) || 0) + 1)
@@ -410,7 +513,7 @@ const check = async (info, trace) => {
 			if (appConfig.switch.debug) {
 				console.log(`[switch] ${context.name} | ${platform} | ${candidate.quality}`)
 			}
-			const result = await attempt(
+			let result = await attempt(
 				context,
 				platform,
 				candidate.quality,
@@ -421,6 +524,28 @@ const check = async (info, trace) => {
 				{ allowFallback: candidate.quality === terminalQuality, minQuality: null, targetQuality, priority: traceInfo.priority || (interactive ? 'high' : 'low') },
 			)
 			if (canceled()) return { skipped: true, canceled: true }
+			// 高标签失败但拿到了 24bit 实测证据时，允许向下探一次 24bit 档
+			// （例如只给 24bit/44.1kHz，就改用 flac24bit 再取一次）。
+			// 没有 probe 证据的失败绝不降档重试，避免把真 MP3 当成 24bit 重试。
+			if (!result.url && !result.skip && result.probe) {
+				const measured = specTierOf(result.probe)
+				const retryKey = `${context.name}|${platform}|${candidate.quality}`
+				if (measured === 'flac24bit' && rankOf(candidate.quality) > rankOf(measured)
+					&& !resolutionRetries.has(retryKey)) {
+					resolutionRetries.add(retryKey)
+					result = await attempt(
+						context,
+						platform,
+						measured,
+						info,
+						() => candidatesOf(platform),
+						tried.get(context.file),
+						deadline,
+						{ allowFallback: false, minQuality: null, targetQuality, priority: traceInfo.priority || (interactive ? 'high' : 'low'), forcedQuality: measured },
+					)
+					if (canceled()) return { skipped: true, canceled: true }
+				}
+			}
 			const attemptMs = Date.now() - attemptStartedAt
 			if (appConfig.switch.debug) {
 				console.log(`   -> ${result.skip ? (result.miss ? 'no-candidate' : 'skip') : (result.url ? 'ok' : (result.error || 'fail'))}`)
@@ -453,7 +578,24 @@ const check = async (info, trace) => {
 			})
 			if (result.url) {
 				context.succeeded = true
+				// 当前列请求高档却只拿到低档文件：低档本身记成功（可缓存/兜底），
+				// 但当前列这一格并未命中，要排到当前列列尾，不能一直占前排。
+				const metColumn = !candidate.quality || !deliveredQuality
+					|| qualityMeets(deliveredQuality, candidate.quality)
+				if (!metColumn) {
+					qualityHealth.bumpCell(candidate.quality, context.name, platform)
+					markQualityFailure(context.name, platform, candidate.quality, {
+						error: `实际档位 ${deliveredQuality} 低于当前列 ${candidate.quality}`,
+						ms: attemptMs,
+						probe: result.probe || null,
+					})
+				}
 				markQualitySuccess(context.name, platform, deliveredQuality)
+				// 请求 master 的源可能回显 jymaster（同属母带档位）：当前列的
+				// 单元格同样算成功，成功时间与失败清除都要落到当前列键上。
+				if (metColumn && candidate.quality && candidate.quality !== deliveredQuality) {
+					markQualitySuccess(context.name, platform, candidate.quality)
+				}
 				runtimeHealth.recordSuccess(context.name, { ms: attemptMs })
 				qualityMemory.recordSuccess(context.file, usedPlatform, deliveredQuality, {
 					ms: attemptMs,
@@ -470,6 +612,13 @@ const check = async (info, trace) => {
 					specTier: result.specTier || null,
 					track: result.track || null,
 					probe: result.probe || null,
+					codec: result.codec || null,
+					type: result.type || '',
+					size: Number(result.size) || 0,
+					br: Number(result.br) || null,
+					sampleRate: Number(result.sampleRate) || null,
+					bitsPerSample: Number(result.bitsPerSample) || null,
+					channels: Number(result.channels) || null,
 				})
 				return {
 					url: result.url,
@@ -480,6 +629,14 @@ const check = async (info, trace) => {
 					spec: result.spec || null,
 					specTier: result.specTier || null,
 					track: result.track || null,
+					probe: result.probe || null,
+					codec: result.codec || null,
+					type: result.type || '',
+					size: Number(result.size) || 0,
+					br: Number(result.br) || null,
+					sampleRate: Number(result.sampleRate) || null,
+					bitsPerSample: Number(result.bitsPerSample) || null,
+					channels: Number(result.channels) || null,
 					ms: Date.now() - startedAt,
 				}
 			}
@@ -489,10 +646,7 @@ const check = async (info, trace) => {
 			return { failed: true }
 		}
 		catch (error) {
-			if (canceled()) {
-				releaseSkipped()
-				return { skipped: true, canceled: true }
-			}
+			if (canceled()) return { skipped: true, canceled: true }
 			const attemptMs = Date.now() - attemptStartedAt
 			const message = String((error && (error.message || error)) || '取链异常')
 			context.lastError = message
@@ -523,6 +677,12 @@ const check = async (info, trace) => {
 	// parallel, but their winners stay behind the quality barrier until every
 	// earlier stage is decided. Candidate/rung/global timers release slow work.
 	const slots = Math.max(1, appConfig.switch.slots)
+	// 同一音质列内的并发上限（hedge=1 表示严格串行，避免一列里同时打出
+	// 4～6 个请求把慢源和风控一起拖死）。总并发仍受 slots 限制。
+	const hedge = Math.max(1, appConfig.switch.hedge)
+	// 交互切档时第二个候选不是立刻并发，而是等第一个候选慢到一定时间后再
+	// 补发（延迟并发），既能把慢源等待压下来，又不会让快请求翻倍打上游。
+	const hedgeDelayMs = interactive ? Math.max(0, Number(appConfig.switch.hedgeDelayMs) || 0) : 0
 	const candidateBudget = appConfig.switch.candidateBudgetMs
 	const perSourceInflight = Math.max(1, appConfig.switch.sourceInflight)
 	const sourceInflight = new Map()
@@ -535,18 +695,18 @@ const check = async (info, trace) => {
 	const perCellInflight = Math.max(1, appConfig.switch.cellInflight)
 	const cellInflight = new Map()
 	const cellKeyOf = candidate => `${candidate.source.name}|${candidate.platform}|${candidate.quality}`
-	// Interactive quality switches must not scan a 60-cell column for 20s. The
-	// memory ranking puts the most likely cells first; cap the column and let
-	// the background prefetch continue the long tail for the next request.
-	const maxCellsPerStage = interactive
-		? Math.max(1, appConfig.switch.maxStageCells)
-		: Math.max(1, appConfig.switch.maxStageCells * 3)
+	// 只有声明/支持当前档位的单元格才会进入该档位候选；不支持档位的格子
+	// 在规划阶段就排除，不能占用候选名额，也不能让当前列没试完就提前降级。
+	const supportsStageQuality = (candidate, stageQuality) => {
+		if (stageQuality === terminalQuality) return true
+		const declared = declaredQualitysOf(candidate.source, candidate.platform)
+		return Boolean(resolveQuality(declared, stageQuality) || probeQualityForStage(declared, stageQuality))
+	}
 	const stages = Array.from(new Set(qualityList)).map((quality, order) => {
-		const all = candidates.filter(candidate => candidate.quality === quality)
-		const picked = all.slice(0, maxCellsPerStage)
-		if (all.length > picked.length && appConfig.switch.debug) {
-			console.log(`[route-cap] ${quality} ${picked.length}/${all.length} cells`)
-		}
+		const picked = candidates.filter(candidate => {
+			if (candidate.quality !== quality) return false
+			return supportsStageQuality(candidate, quality)
+		})
 		return {
 			quality,
 			order,
@@ -556,6 +716,7 @@ const check = async (info, trace) => {
 			inflight: 0,
 			closed: false,
 			settled: false,
+			lastLaunchAt: 0,
 		}
 	})
 	const outcomes = []
@@ -564,9 +725,8 @@ const check = async (info, trace) => {
 	let inflight = 0
 	let globallyDone = false
 	let winner = null
-	let fastFallback = false
-	// 不满足目标档位的赢家先作为“兜底候选”留着：等所有目标档阶段都判完，
-	// 再从中挑实测档位最高的交付；在此之前绝不让它抢赢真档。
+	// 不满足目标档位的赢家先作为“兜底候选”留着：等当前档位列所有单元格
+	// 都尝试结束且没拿到目标档位后，再按实测档位交付；在此之前绝不提前降档。
 	let fallbackWinner = null
 	let bestFallbackAt = 0
 	const resultRank = result => rankOf(result && result.quality)
@@ -575,7 +735,7 @@ const check = async (info, trace) => {
 	const wakeAll = () => {
 		while (settleWaiters.length) {
 			const resolve = settleWaiters.shift()
-			try { resolve() } catch (error) {}
+			try { resolve() } catch (error) { swallow('provider/lx/index.js#3', error) }
 		}
 	}
 	const waitSettle = () => new Promise(resolve => { settleWaiters.push(resolve) })
@@ -596,13 +756,38 @@ const check = async (info, trace) => {
 		stage.pending.length = 0
 	}
 
-	const takeNext = stage => {
+	const activeForStage = stage => {
+		const files = new Set()
+		const platforms = new Set()
+		for (const entry of active.values()) {
+			if (entry.stage !== stage) continue
+			files.add(entry.candidate.source.file)
+			platforms.add(entry.candidate.platform)
+		}
+		return { files, platforms }
+	}
+
+	const takeNext = (stage, avoid) => {
 		// 本列只按“单元格”推进：同一格一次请求只尝试一次，不按平台/音源配额
 		// 提前淘汰。失败会在 drain 里 bump 到列尾，下一次请求自然换别的格子。
 		const permitted = candidate => {
 			const context = candidate.source
-			return !qualityHealth.isBanned(context.name, candidate.platform, candidate.quality)
-				&& !attemptedCells.has(cellKeyOf(candidate))
+			// 严格按列：本列的候选必须“真的可能产出这一档”。跨族声明（flac 源
+			// 进 hires 列、hires 源进 flac24bit 列）在规划期就剔除，不能把
+			// mock/真实音源的 attempt 白白调用一次再靠 skip 兜底。
+			if (candidate.quality !== terminalQuality) {
+				const declared = declaredQualitysOf(context, candidate.platform)
+				if (!declared || !declared.length) return false
+				if (!resolveQuality(declared, candidate.quality)
+					&& !probeQualityForStage(declared, candidate.quality)) return false
+			}
+			else {
+				// 最后一档允许能力未知的旧脚本兜底，但明确不支持该平台的
+				// 格子仍要剔除，避免同音源在不支持的平台上空跑一次。
+				const declared = declaredQualitysOf(context, candidate.platform)
+				if (Array.isArray(declared) && declared.length === 0) return false
+			}
+			return !attemptedCells.has(cellKeyOf(candidate))
 		}
 		// Temporarily unavailable: the source or cell already has its allowed
 		// number of in-flight attempts. These candidates must be kept and retried
@@ -618,6 +803,37 @@ const check = async (info, trace) => {
 		const claim = candidate => {
 			attemptedCells.add(cellKeyOf(candidate))
 			return candidate
+		}
+		// Delayed hedge: prefer the next candidate from a different source and
+		// platform so the second request diversifies upstream risk instead of
+		// hitting the same source/platform that is already slow. If no fully
+		// distinct cell exists, fall back to a different source or platform.
+		if (avoid && avoid.files.size) {
+			const distinct = candidate => !avoid.files.has(candidate.source.file)
+				&& !avoid.platforms.has(candidate.platform)
+			const partial = candidate => !avoid.files.has(candidate.source.file)
+				|| !avoid.platforms.has(candidate.platform)
+			for (const predicate of [distinct, partial]) {
+				for (let i = 0; i < stage.pending.length; i += 1) {
+					const candidate = stage.pending[i]
+					if (!permitted(candidate)) {
+						stage.pending.splice(i, 1)
+						i -= 1
+						continue
+					}
+					if (eligible(candidate) && predicate(candidate)) {
+						stage.pending.splice(i, 1)
+						return claim(candidate)
+					}
+				}
+				for (let i = stage.cursor; i < stage.candidates.length; i += 1) {
+					const candidate = stage.candidates[i]
+					if (eligible(candidate) && predicate(candidate)) {
+						stage.candidates.splice(i, 1)
+						return claim(candidate)
+					}
+				}
+			}
 		}
 		// Deferred candidates first, so a previously busy source/cell is not
 		// starved by newly scanned candidates.
@@ -667,6 +883,7 @@ const check = async (info, trace) => {
 		let timer = null
 		inflight += 1
 		stage.inflight += 1
+		stage.lastLaunchAt = Date.now()
 		active.set(reservation, { candidate, stage })
 		sourceInflight.set(key, (sourceInflight.get(key) || 0) + 1)
 		const platformKey = candidate.platform
@@ -766,11 +983,10 @@ const check = async (info, trace) => {
 		settleStages()
 		if (!winner && targetWinner) acceptWinner(targetWinner.result)
 		else if (!winner && fallbackWinner) {
-			// 严格按列：只要更高列已经判完，而这一列拿到的实际档位不低于
-			// 后面任何一列的目标档位，就立即交付，不再把本列剩余单元格扫完。
-			// 这样“取到就停”，失败单元格仍然会被排到列尾，为下一次铺路。
+			// 严格按列：拿到低档兜底文件只能先存着，必须等它所在档位及之前
+			// 所有档位列都完全尝试结束，才允许交付并降档。
 			const higherUnsettled = stages.some(stage =>
-				stage.order < fallbackWinner.stage.order && !stage.settled && !stage.closed)
+				stage.order <= fallbackWinner.stage.order && !stage.settled && !stage.closed)
 			const laterBestRank = stages.reduce((best, stage) => {
 				if (stage.order <= fallbackWinner.stage.order || stage.settled || stage.closed) return best
 				return Math.max(best, rankOf(stage.quality))
@@ -789,20 +1005,6 @@ const check = async (info, trace) => {
 	while (!winner) {
 		drain()
 		if (winner) break
-		// Fast delivery: a lower-tier URL that is already proven playable is
-		// better than making the client wait 20s for a rare master cell. Return
-		// it now; the same quality is retried in the background and the next
-		// switch hits the URL cache.
-		if (interactive && fallbackWinner && Date.now() - startedAt >= appConfig.switch.fastDeliverMs) {
-			if (appConfig.switch.debug) {
-				console.log('[route-fast] deliver fallback while target scan continues in background', JSON.stringify({
-					requested: quality, delivered: fallbackWinner.result.quality, ms: Date.now() - startedAt,
-				}))
-			}
-			fastFallback = true
-			acceptWinner(fallbackWinner.result)
-			break
-		}
 		if (Date.now() >= deadline) {
 			globallyDone = true
 			for (const reservation of Array.from(active.keys())) reservation.timeout()
@@ -825,21 +1027,39 @@ const check = async (info, trace) => {
 		if (exhausted) {
 			closeStage(currentStage)
 			settleStages()
-			// 这一列已经取到过文件（即使低于目标）：它已经是“能取到的最高一列”，
-			// 直接交付，不再为了更低音质继续空跑。
-			if (!winner && fallbackWinner && fallbackWinner.stage === currentStage) {
-				acceptWinner(fallbackWinner.result)
-				break
-			}
+			// 列内全部失败：继续由 drain 判断是否允许交付低档兜底或进入下一列。
+			// 这里不能无条件接受 fallbackWinner，否则本列拿到较低音质结果时
+			// 会跳过下一档整列（例如母带列拿到普通 flac 后跳过 Hi-Res 列）。
 			continue
 		}
-		while (inflight < slots && currentStage.inflight < Math.min(slots, 6) && Date.now() < deadline) {
-			const candidate = takeNext(currentStage)
+		while (inflight < slots && currentStage.inflight < Math.min(slots, hedge)
+			&& attempts < maxAttempts && Date.now() < deadline) {
+			// 已有一个候选在途时，只有等过 hedgeDelayMs 才补发第二个；
+			// 若第一个候选很快失败，inflight 归零后会立即启动下一个，不受延迟限制。
+			if (currentStage.inflight > 0 && hedgeDelayMs > 0
+				&& Date.now() - Number(currentStage.lastLaunchAt || 0) < hedgeDelayMs) break
+			const avoid = currentStage.inflight > 0 ? activeForStage(currentStage) : null
+			const candidate = takeNext(currentStage, avoid)
 			if (!candidate) break
 			if (!launch(candidate, currentStage)) break
 		}
 		drain()
 		if (winner) break
+		// 总尝试预算用尽：不再启动任何列，按失败结束；把剩余列标记为已关，
+		// 避免 while 循环空转到 deadline。
+		// 总尝试预算用尽：必须等所有在途请求落定再收尾。attempts 在发起时
+		// 同步 +1，若这里直接 break，会把刚发出、马上就能返回的文件丢掉，
+		// 客户端表现为“明明有 url 却提示 no playable url”。
+		if (!winner && attempts >= maxAttempts && inflight === 0) {
+			for (const stage of stages) closeStage(stage)
+			settleStages()
+			// 预算刚好用尽时可能已经拿到一条低于目标的可用文件（例如只声明
+			// flac 的源在 hires 请求下只试了一次）。先让 drain 处理这条兜底，
+			// 有 winner 就正常返回，不能因为计数器归零把已取到的文件扔掉。
+			drain()
+			if (winner) break
+			break
+		}
 		settleStages()
 		if (stages.every(stage => stage.settled)) break
 		await Promise.race([waitSettle(), new Promise(resolve => setTimeout(resolve, 100))])
@@ -847,7 +1067,7 @@ const check = async (info, trace) => {
 
 	if (winner) {
 		flushQualityFailures()
-		// 标记"实际交付档位是否满足请求档位"：跨档降级（jyeffect 请求拿到
+		// 标记"实际交付档位是否满足请求档位"：跨档降级（hires 请求拿到
 		// flac、hires 请求拿到普通 flac）不再伪装成完全成功，日志与 UI
 		// 能据此提示用户，而不是让客户端静默停在错误档位。
 		const degraded = Boolean(targetQuality && winner.quality
@@ -868,10 +1088,7 @@ const check = async (info, trace) => {
 		}))
 		qualityMemory.rememberSong(info, quality, winner)
 		schedulePrefetch()
-		if (fastFallback) {
-			try { prefetch.retry(info, quality) } catch (error) {}
-		}
-		return winner.url
+		return winner
 	}
 
 	// 所有音源都失败，但之前缓存的 URL 只是被网络抖动误判：作为兜底返回，
@@ -882,7 +1099,7 @@ const check = async (info, trace) => {
 			source: cachedFallback.source,
 			platform: cachedFallback.platform,
 			platformName: PLATFORM_NAMES[cachedFallback.platform] || cachedFallback.platform,
-			quality: cachedFallback.quality,
+			quality: deliveredForRequest(cachedFallback),
 			requestedQuality: quality || null,
 			degraded: true,
 			matched: cachedFallback.track || null,
@@ -892,7 +1109,9 @@ const check = async (info, trace) => {
 			error: null,
 			ms: Date.now() - startedAt,
 		}))
-		return cachedFallback.url
+		return Object.assign(resultFromCache(cachedFallback, deliveredForRequest(cachedFallback)), {
+			fallback: 'cached-url-probe-flaky',
+		})
 	}
 
 	globallyDone = true
@@ -936,17 +1155,21 @@ const preheatSources = () => {
 					const context = sourceContext(file, sources.capabilitiesOf(path.basename(file)))
 					await ensureReady(context, { deadline: Date.now() + 15000 })
 				}
-				catch (error) {}
+				catch (error) { swallow('provider/lx/index.js#5', error) }
 			}, 1000 + index * 900)
 			if (timer && typeof timer.unref === 'function') timer.unref()
 		})
 	}
-	catch (error) {}
+	catch (error) { swallow('provider/lx/index.js#6', error) }
 }
 if (appConfig.switch.searchWarm) setTimeout(preheatSources, 1200)
 
+const check = async (info, trace) => (await resolveCheck(info, trace)).url
+const checkDetailed = (info, trace) => resolveCheck(info, trace)
+
 module.exports = {
 	check,
+	checkDetailed,
 	searchers,
 	pickItem,
 	pickCandidates,

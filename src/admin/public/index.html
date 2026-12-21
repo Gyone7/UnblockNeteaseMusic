@@ -1,12 +1,17 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-radius="sharp">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <meta http-equiv="Cache-Control" content="no-store, no-cache, must-revalidate" />
 <meta http-equiv="Pragma" content="no-cache" />
+<meta name="description" content="UnblockNeteaseMusic 管理台：管理音源、检查能力与健康度、调整取链顺序并查看客户端请求日志。" />
+<meta name="color-scheme" content="light dark" />
+<meta name="theme-color" content="#f1f0eb" />
 <title>UnblockNeteaseMusic 管理后台</title>
-<link rel="stylesheet" href="/assets/admin.css">
+<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml" />
+<link rel="stylesheet" href="/assets/admin.css?v=20261218d">
+<link rel="stylesheet" href="/assets/design-system.css?v=20261218a">
 <script>
   // Apply the stored theme before the first paint so a dark-mode reload never
   // flashes a white canvas. The value is re-applied after load by the switcher.
@@ -17,50 +22,23 @@
       var dark = pref === 'dark' || (pref === 'auto' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
       document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
       document.documentElement.setAttribute('data-theme-pref', pref);
+      var meta = document.querySelector('meta[name="theme-color"]');
+      if (meta) meta.setAttribute('content', dark ? '#111315' : '#f1f0eb');
     } catch (e) {}
   })();
 </script>
-<style>
-.routing-table-wrap{max-height:62vh;overflow:auto;border:1px solid var(--line,#e4e6eb);border-radius:12px;margin:12px 0 0;background:var(--panel,#fff)}
-.routing-table{border-collapse:separate;border-spacing:0;width:100%;font-size:11.5px;line-height:1.3}
-.routing-table th,.routing-table td{border-bottom:1px solid var(--line-soft,#eceef2);border-right:1px solid var(--line-soft,#eceef2);padding:4px 7px;text-align:left;white-space:nowrap;background:inherit}
-.routing-table th:last-child,.routing-table td:last-child{border-right:0}
-.routing-table thead th{position:sticky;top:0;z-index:3;background:var(--panel-2,#f7f8fa);font-weight:600;font-size:11.5px}
-.routing-table .rt-rownum{position:sticky;left:0;z-index:2;width:38px;min-width:38px;text-align:right;color:var(--text-faint,#8a8f99);font-weight:500;background:var(--panel,#fff)}
-.routing-table thead .rt-rownum{z-index:4;background:var(--panel-2,#f7f8fa);text-align:center}
-.routing-table tbody tr:nth-child(even) td,.routing-table tbody tr:nth-child(even) .rt-rownum{background:rgba(127,127,127,.035)}
-.routing-table td.rt-empty{background:transparent}
-.routing-table .rt-qhead{display:flex;flex-direction:column;gap:0}
-.routing-table .rt-qhead small{font-weight:400;font-size:9.5px;opacity:.55}
-.routing-table .rt-qhead em{font-style:normal;font-weight:400;font-size:9.5px;opacity:.55}
-.rt-chip{display:inline-flex;align-items:center;gap:4px;padding:1px 6px;border-radius:6px;font-size:11.5px;background:rgba(64,158,255,.1);border:1px solid rgba(64,158,255,.25);color:inherit;max-width:100%;overflow:hidden;text-overflow:ellipsis}
-.rt-chip b{font-weight:500;font-size:10.5px;opacity:.6}
-.rt-chip.tail{background:rgba(230,162,60,.14);border-color:rgba(230,162,60,.45)}
-table.res.test-matrix{width:100%;min-width:0;table-layout:auto}
-#resultTable.test-matrix thead{display:table-header-group !important}
-#resultTable.test-matrix tbody{display:table-row-group !important}
-#resultTable.test-matrix tr{display:table-row !important}
-.test-matrix th,.test-matrix td{padding:4px 6px;border-bottom:1px solid var(--line-soft,#eceef2);border-right:1px solid var(--line-soft,#eceef2);white-space:nowrap}
-.test-matrix thead th{position:sticky;top:0;z-index:3;background:var(--table-head,#f7f8fa);text-align:center;font-size:11px;color:var(--text-dim,#555)}
-.test-matrix .tm-source{position:sticky;left:0;z-index:2;min-width:132px;max-width:180px;text-align:left;background:var(--panel,#fff);font-family:ui-monospace,"Cascadia Code",Consolas,monospace;font-size:11.5px;overflow:hidden;text-overflow:ellipsis}
-.test-matrix thead .tm-source{z-index:5;background:var(--table-head,#f7f8fa);text-align:left}
-.test-matrix .tm-platform{min-width:62px;text-align:left;color:var(--text-dim,#555)}
-.test-matrix .tm-q{min-width:68px}
-.test-matrix td.tm-cell{text-align:center;cursor:pointer;min-width:68px}
-.test-matrix td.tm-cell:hover{background:rgba(64,158,255,.08)}
-.tm-pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11.5px;line-height:1.5}
-.tm-pill.ok{background:rgba(52,199,89,.14);color:var(--ok,#1a7f37)}
-.tm-pill.warn{background:rgba(255,149,0,.16);color:var(--warn,#95601a)}
-.tm-pill.bad{background:rgba(255,59,48,.14);color:var(--bad,#b03838)}
-.tm-pill.skip{background:rgba(127,127,127,.14);color:var(--text-faint,#6b7280)}
-.tm-cell small{display:block;margin-top:1px;font-size:10px;opacity:.6}
-</style>
 </head>
 <body>
 <div class="wrap" id="mainContent">
 <a class="skip-link" href="#mainContent">跳到主要内容</a>
   <header class="top">
-    <div class="logo">♪</div>
+    <div class="logo" aria-hidden="true">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" aria-hidden="true">
+        <path d="M4.5 14v-4M18.5 13v-2" stroke="#f9f8f4" stroke-width="2.4" stroke-linecap="square"/>
+        <path d="M9 18V6" stroke="#8cadff" stroke-width="2.4" stroke-linecap="square"/>
+        <path d="M14 16V8" stroke="#f9f8f4" stroke-width="2.4" stroke-linecap="square"/>
+      </svg>
+    </div>
     <div class="title">
       <div class="app-name">UnblockNeteaseMusic 管理后台</div>
       <p>音源运维 · 播放路由 · 客户端请求日志</p>
@@ -77,14 +55,20 @@ table.res.test-matrix{width:100%;min-width:0;table-layout:auto}
   </header>
 
   <nav class="tabs" role="tablist" aria-label="管理台页面">
-    <button class="tab active" id="tab-manage" role="tab" aria-selected="true" aria-controls="view-manage" tabindex="0" data-view="manage">音源管理</button>
-    <button class="tab" id="tab-test" role="tab" aria-selected="false" aria-controls="view-test" tabindex="-1" data-view="test">音源测试</button>
+    <button class="tab active" id="tab-sources" role="tab" aria-selected="true" aria-controls="view-sources" tabindex="0" data-view="sources">音源</button>
     <button class="tab" id="tab-switch" role="tab" aria-selected="false" aria-controls="view-switch" tabindex="-1" data-view="switch">取链顺序</button>
     <button class="tab" id="tab-logs" role="tab" aria-selected="false" aria-controls="view-logs" tabindex="-1" data-view="logs">日志</button>
   </nav>
 
+  <!-- ===== 音源模块：音源列表 / 测试矩阵 ===== -->
+  <section class="view active" id="view-sources" role="tabpanel" aria-labelledby="tab-sources">
+    <nav class="subtabs" role="tablist" aria-label="音源模块视图">
+      <button class="subtab active" id="tab-manage" role="tab" aria-selected="true" aria-controls="view-manage" tabindex="0" data-subview="manage">音源列表</button>
+      <button class="subtab" id="tab-test" role="tab" aria-selected="false" aria-controls="view-test" tabindex="-1" data-subview="test">测试矩阵</button>
+    </nav>
+
   <!-- ===== 音源管理 ===== -->
-  <section class="view active" id="view-manage" role="tabpanel" aria-labelledby="tab-manage">
+  <section class="subview active" id="view-manage" role="tabpanel" aria-labelledby="tab-manage">
     <header class="view-head manage-head">
       <div>
         <h1>音源管理</h1>
@@ -113,6 +97,11 @@ table.res.test-matrix{width:100%;min-width:0;table-layout:auto}
             <option value="untested">未测试</option>
             <option value="attention">需要关注</option>
           </select>
+          <select id="srcSort" aria-label="音源排序" title="默认按导入时间排序，测试结果不会让音源跳位；需要按健康度排序时再手动选择">
+            <option value="recent">最近导入</option>
+            <option value="name">名称 A-Z</option>
+            <option value="health">健康度优先</option>
+          </select>
         </div>
         <div class="row">
           <button class="btn ghost small" id="srcDisabledBtn" style="display:none">已停用 0 个</button>
@@ -120,17 +109,8 @@ table.res.test-matrix{width:100%;min-width:0;table-layout:auto}
         </div>
       </div>
 
-      <div class="bulkbar" id="srcBulkBar" hidden>
-        <span id="srcPickHint">已选 0 个</span>
-        <div class="row">
-          <button class="btn ghost small" id="srcPickAll">全选</button>
-          <button class="btn ghost small" id="srcBulkDisableBtn">批量停用</button>
-          <button class="btn danger small" id="srcBulkDeleteBtn">批量删除</button>
-        </div>
-      </div>
-
-      <div class="source-list-head" aria-hidden="true">
-        <span>音源</span><span>能力</span><span>健康状态</span><span>操作</span>
+      <div class="source-list-head">
+        <span class="source-list-head-identity"><input type="checkbox" id="srcSelectAll" aria-label="选择当前筛选下的全部音源" /> 音源</span><span>能力</span><span>最近测试</span><span>操作</span>
       </div>
       <div class="source-list" id="sourceList" role="list" aria-label="已导入音源" aria-busy="true">
         <div class="source-skeleton"></div>
@@ -140,6 +120,19 @@ table.res.test-matrix{width:100%;min-width:0;table-layout:auto}
       <div class="library-footer">
         <span>所有已导入音源都会参与故障转移，没有“当前默认”的优先级。</span>
         <button class="btn ghost small" id="srcDedupeBtn">扫描重复音源</button>
+      </div>
+      <div class="bulkbar" id="srcBulkBar" hidden role="region" aria-label="已选音源操作">
+        <div class="bulkbar-summary">
+          <strong id="srcPickHint">已选 0 个</strong>
+          <small>支持滑动 / Shift 连选 / Ctrl 点选 · 操作只作用于当前勾选的音源</small>
+        </div>
+        <div class="row bulkbar-actions">
+          <button class="btn ghost small" id="srcPickAll">全选当前</button>
+          <button class="btn primary small" id="srcBulkTestBtn" title="把勾选的音源带入测试矩阵，确认平台和音质后开始测试">测试选中</button>
+          <button class="btn ghost small" id="srcBulkDisableBtn">停用选中</button>
+          <button class="btn danger small" id="srcBulkDeleteBtn">删除选中</button>
+          <button class="btn ghost small" id="srcBulkClearBtn">取消选择</button>
+        </div>
       </div>
     </div>
 
@@ -156,10 +149,10 @@ table.res.test-matrix{width:100%;min-width:0;table-layout:auto}
   </section>
 
   <!-- ===== 音源测试 ===== -->
-  <section class="view" id="view-test" role="tabpanel" aria-labelledby="tab-test">
+  <section class="subview" id="view-test" role="tabpanel" aria-labelledby="tab-test">
     <header class="view-head">
       <h1>音源测试</h1>
-      <p>按平台和音质实测可用性。测试直接取链核验并记录连续失败次数；它不会改变各音质列的取链顺序，需要恢复原序请到“取链顺序”清空记录。</p>
+      <p>按平台和音质实测可用性，矩阵按 <strong>音源×平台×音质</strong> 展开。测试直接取链核验并记录连续失败次数；它不会改变各音质列的取链顺序，需要恢复原序请到“取链顺序”清空记录。</p>
     </header>
     <div class="card">
       <h2>测试条件</h2>
@@ -188,6 +181,7 @@ table.res.test-matrix{width:100%;min-width:0;table-layout:auto}
         <div class="field field-actions">
           <div class="row">
             <button class="btn primary" id="startTest">开始测试</button>
+            <button class="btn ghost" id="cancelTest" hidden>取消测试</button>
             <button class="btn ghost" id="clearTest">清空结果</button>
           </div>
         </div>
@@ -216,18 +210,19 @@ table.res.test-matrix{width:100%;min-width:0;table-layout:auto}
       </div>
     </div>
   </section>
+  </section>
 
   <!-- ===== 音质封禁 ===== -->
   <section class="view" id="view-switch" role="tabpanel" aria-labelledby="tab-switch">
     <header class="view-head">
       <h1>取链顺序</h1>
-      <p>严格按音质列推进：请求哪一档，就只在该档这一列取链；列内按“音源 → 平台”，失败过的单元格排到列尾；整列都取不到，才降一档进入下一列。列与客户端音质菜单一一对应（标准 128K、极高 320K、无损 SQ、高清臻音、超清母带），已退役的沉浸环绕声 / 臻音全景声不再出现在这里。</p>
+      <p>严格按音质列推进：请求哪一档，就只在该档这一列取链；列内按“音源 → 平台”，失败过的单元格排到列尾；整列都取不到，才降一档进入下一列。列与客户端音质菜单一一对应（标准 128K、极高 320K、无损 SQ、Hi-Res、超清母带），已退役的沉浸环绕声 / 臻音全景声不再出现在这里。</p>
     </header>
     <div class="card">
       <div class="runtime-toolbar">
         <div>
           <h2>音质列与单元格</h2>
-          <p class="sub">每一列固定一个客户端音质，按顺位从上到下取链（先音源、再平台）。失败的单元格排到本列末尾并标成橙色，下次请求先试前面的单元格；整列都取不到才降一档。“超清母带”列挂的是音源声明 master 的单元格，“高清臻音”列挂的是 flac24bit（按 24bit/96kHz 实测抬档回显）。</p>
+          <p class="sub">每一列固定一个客户端音质，按顺位从上到下取链（先音源、再平台）。不支持的档位格子会在规划阶段直接过滤，不会占取链名额；当前列所有支持的候选都尝试完且没有命中后，才降级到下一档。失败过的单元格排到本列末尾并标成橙色，下次请求先试前面的单元格。“超清母带”列只挂音源声明 master / jymaster 的单元格；“Hi-Res”列只挂声明 hires 的单元格，并按 24bit/48kHz 实测核验。空列会保留并标注“暂无音源声明”，与客户端菜单始终一致。</p>
         </div>
         <div class="row" style="gap:8px;align-items:center">
           <button class="btn ghost small" id="runtimeResetAllBtn">清空列尾记录</button>
@@ -275,9 +270,27 @@ table.res.test-matrix{width:100%;min-width:0;table-layout:auto}
         </div>
       </div>
       <div class="log-stats" id="logStats"><span class="log-stat">加载中…</span></div>
-      <div class="log-analytics" id="logAnalytics"></div>
+      <details class="log-advanced" id="logAdvanced">
+        <summary>高级 / 诊断</summary>
+        <div class="log-advanced-body">
+          <div class="log-analytics" id="logAnalytics"></div>
+          <div class="log-tools">
+            <div class="log-limits">
+              <span class="log-tool-label">配额</span>
+              <label class="log-limit-field">音源 <input type="number" id="logSourceLimit" min="50" max="2000" step="10" /></label>
+              <label class="log-limit-field">其他 <input type="number" id="logOtherLimit" min="20" max="1000" step="10" /></label>
+              <span class="log-tool-hint">总计 <b id="logMaxLimit">—</b></span>
+              <button type="button" class="btn ghost small" id="saveLogLimits">保存配额</button>
+            </div>
+          </div>
+          <details class="log-help">
+            <summary>统计口径说明</summary>
+            <p>“音源日志”只统计实际调用外部音源的请求；“换源失败”也只统计这些请求里没取到地址的。普通接口透传和后台轮询的失败（网易 4xx/5xx、解析失败、客户端中断等）归入“上游失败”，不计入换源失败与音源失效率。原曲直出、普通 API 透传请在“全部请求”查看；自动续费、播放状态上报、时间校准等客户端后台轮询已聚合到“后台轮询”，与音源无关。歌名/歌手/专辑由网易云详情接口补齐，不调用外部音源，不扣音源次数。</p>
+          </details>
+        </div>
+      </details>
       <div class="log-search">
-        <input type="search" id="logSearch" placeholder="搜索歌名 / 歌手 / 音源 / 错误 / RID / 路径" aria-label="搜索日志" />
+        <input type="search" id="logSearch" placeholder="搜索歌名 / 歌手 / 音源 / 错误 / RID" aria-label="搜索日志" />
         <select id="logSourceFilter" aria-label="按音源筛选"><option value="">全部音源</option></select>
         <select id="logPlatformFilter" aria-label="按平台筛选"><option value="">全部平台</option></select>
         <select id="logQualityFilter" aria-label="按音质筛选"><option value="">全部音质</option></select>
@@ -285,20 +298,7 @@ table.res.test-matrix{width:100%;min-width:0;table-layout:auto}
         <button type="button" class="btn ghost small" id="applyLogFilters">搜索</button>
         <button type="button" class="btn ghost small" id="resetLogFilters">重置</button>
       </div>
-      <div class="log-tools">
-        <div class="log-limits">
-          <span class="log-tool-label">配额</span>
-          <label class="log-limit-field">音源 <input type="number" id="logSourceLimit" min="50" max="2000" step="10" /></label>
-          <label class="log-limit-field">其他 <input type="number" id="logOtherLimit" min="20" max="1000" step="10" /></label>
-          <span class="log-tool-hint">总计 <b id="logMaxLimit">—</b></span>
-          <button type="button" class="btn ghost small" id="saveLogLimits">保存配额</button>
-        </div>
-      </div>
       <div class="log-filters" id="logFilters"></div>
-      <details class="log-help">
-        <summary>统计口径说明</summary>
-        <p>“音源日志”只统计实际调用外部音源的请求；“换源失败”也只统计这些请求里没取到地址的。普通接口透传和后台轮询的失败（网易 4xx/5xx、解析失败、客户端中断等）归入“上游失败”，不计入换源失败与音源失效率。原曲直出、普通 API 透传请在“全部请求”查看；自动续费、播放状态上报、时间校准等客户端后台轮询已聚合到“后台轮询”，与音源无关。歌名/歌手/专辑由网易云详情接口补齐，不调用外部音源，不扣音源次数。</p>
-      </details>
       <div class="table-wrap" tabindex="0" role="region" aria-label="请求日志，可滚动">
         <table class="res log-table">
           <colgroup>
@@ -439,6 +439,56 @@ table.res.test-matrix{width:100%;min-width:0;table-layout:auto}
         <div class="status-line" id="ghaRepoStatus" role="status" aria-live="polite"></div>
         <div id="ghaRepos"></div>
       </div>
+      <div class="gh-section">
+        <div class="runtime-toolbar">
+          <div>
+            <h3>3. 精选源站</h3>
+            <p class="sub">从整理并检测过音源的站点读取清单，下载后在本地沙箱重新实测，只有通过测试的才会导入。外部状态只做预筛选。</p>
+          </div>
+          <div class="row">
+            <button class="btn danger small" id="curatedStopBtn" hidden>停止</button>
+            <button class="btn primary" id="curatedSyncAllBtn">同步全部启用站点</button>
+          </div>
+        </div>
+        <div class="gha-settings">
+          <label class="check-label"><input type="checkbox" id="curatedEnabled" /> 定时自动同步</label>
+          <label class="gha-field">间隔小时
+            <input id="curatedIntervalHours" type="number" min="1" max="168" step="1" aria-label="精选源自动同步间隔小时" />
+          </label>
+          <label class="gha-field">并发
+            <input id="curatedConcurrency" type="number" min="1" max="6" step="1" aria-label="精选源本地测试并发数" />
+          </label>
+          <label class="gha-field">每站候选上限
+            <input id="curatedCandidateLimit" type="number" min="1" max="200" step="1" aria-label="每站每轮最多本地测试多少个候选音源" />
+          </label>
+          <button class="btn small" id="curatedSaveBtn">保存设置</button>
+        </div>
+        <div class="status-line" id="curatedStateLine" role="status" aria-live="polite">正在读取状态…</div>
+        <div class="gha-progress" id="curatedProgress" hidden>
+          <div class="gha-bar"><span id="curatedBarFill"></span></div>
+          <div class="gha-progress-text" id="curatedProgressText">—</div>
+        </div>
+        <div class="gha-imported" id="curatedResult"></div>
+        <div id="curatedSites"></div>
+        <div class="curated-add">
+          <h4>添加自定义精选源</h4>
+          <div class="gha-settings curated-settings">
+            <label class="gha-field">类型
+              <select id="curatedSiteKind" aria-label="自定义精选源类型">
+                <option value="json-list">JSON 音源清单</option>
+                <option value="readme-remote">README 在线导入</option>
+              </select>
+            </label>
+            <label class="gha-field">名称
+              <input id="curatedSiteTitle" type="text" maxlength="60" autocomplete="off" placeholder="例如：某音源整理站" aria-label="自定义精选源名称" />
+            </label>
+            <label class="gha-field curated-url-field">地址
+              <input id="curatedSiteUrl" type="text" autocomplete="off" spellcheck="false" placeholder="https://example.com/sources.json" aria-label="自定义精选源清单地址" />
+            </label>
+            <button class="btn small" id="curatedSiteAddBtn">添加站点</button>
+          </div>
+        </div>
+      </div>
     </div>
   </div>
 </div>
@@ -504,7 +554,24 @@ table.res.test-matrix{width:100%;min-width:0;table-layout:auto}
   </div>
 </div>
 
-<div class="toast" id="toast" role="status" aria-live="polite" aria-atomic="true"></div>
+<div class="modal-mask" id="appDialogMask" hidden>
+  <div class="modal app-dialog" role="dialog" aria-modal="true" aria-labelledby="appDialogTitle" aria-describedby="appDialogText">
+    <div class="modal-head">
+      <h3 id="appDialogTitle">确认</h3>
+      <button class="x" type="button" id="appDialogClose" aria-label="关闭">×</button>
+    </div>
+    <div class="modal-body">
+      <p class="app-dialog-text" id="appDialogText"></p>
+      <input id="appDialogInput" type="text" autocomplete="off" hidden />
+      <p class="app-dialog-error" id="appDialogError" role="alert" hidden></p>
+    </div>
+    <div class="modal-foot">
+      <button class="btn ghost" type="button" id="appDialogCancel">取消</button>
+      <button class="btn" type="button" id="appDialogOk">确定</button>
+    </div>
+  </div>
+</div>
+<div class="toast-stack" id="toastStack" role="region" aria-label="操作提示" aria-live="polite" aria-atomic="false"></div>
 
 <div class="cmdk-mask" id="cmdkMask" hidden>
   <div class="cmdk" role="dialog" aria-modal="true" aria-label="命令面板">
@@ -518,6 +585,12 @@ table.res.test-matrix{width:100%;min-width:0;table-layout:auto}
   </div>
 </div>
 
-<script src="/assets/admin.js" defer></script>
+<script src="/assets/js/00-core.js?v=20261218a" defer></script>
+<script src="/assets/js/10-github.js?v=20261218a" defer></script>
+<script src="/assets/js/20-updates.js?v=20261218a" defer></script>
+<script src="/assets/js/30-logs.js?v=20261218a" defer></script>
+<script src="/assets/js/40-test.js?v=20261218a" defer></script>
 </body>
 </html>
+
+

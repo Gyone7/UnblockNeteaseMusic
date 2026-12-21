@@ -1,3 +1,4 @@
+const { swallow } = require('../../util/swallow')
 // Source × platform × quality circuit breaker.
 //
 // A single source can be healthy on one platform/quality and broken on another.
@@ -13,6 +14,12 @@
 // legacy entries instead of silently banning every platform for that quality.
 const fs = require('fs')
 const path = require('path')
+const qualityMeta = require('../../quality-meta')
+
+// 已下线档位（jyeffect / spatial*）的历史记录归一到 hires；旧缓存读取时
+// 不再把它们渲染成独立列，也不崩。
+const normalizeQuality = quality => qualityMeta.normalizeRetiredQuality(quality)
+const normalizeErrorText = text => qualityMeta.normalizeLegacyText(text)
 
 const SOURCE_DIR = () => path.resolve(process.cwd(), process.env.LX_SOURCES_DIR || 'sources')
 const STATE_FILE = () => process.env.LX_QUALITY_HEALTH_FILE || path.join(SOURCE_DIR(), '.quality-health.json')
@@ -67,6 +74,7 @@ const normalizeEntry = (source, platform, quality, raw) => {
 	entry.consecutiveFailures = Math.max(0, Number(entry.consecutiveFailures) || 0)
 	entry.banCount = Math.max(0, Number(entry.banCount) || 0)
 	entry.banned = Boolean(entry.banned)
+	entry.lastError = entry.lastError ? normalizeErrorText(String(entry.lastError)) : null
 	return entry
 }
 
@@ -98,7 +106,7 @@ const load = () => {
 			const parts = String(key).split('|')
 			const source = clean(value.source || parts[0])
 			const platform = clean(value.platform || (parts.length >= 3 ? parts[1] : ''))
-			const quality = clean(value.quality || (parts.length >= 3 ? parts[2] : ''))
+			const quality = normalizeQuality(value.quality || (parts.length >= 3 ? parts[2] : ''))
 			// version 1 key format is `source|quality`; it has no platform and is
 			// intentionally discarded.
 			if (!source || !platform || !quality) continue
@@ -108,7 +116,10 @@ const load = () => {
 		const sourceFailures = raw && raw.cellFailures && typeof raw.cellFailures === 'object' ? raw.cellFailures : {}
 		for (const [key, at] of Object.entries(sourceFailures)) {
 			const ts = Number(at)
-			if (ts > 0) cellFailures[key] = ts
+			if (ts > 0) {
+				const [cellQuality, cellSource, cellPlatform] = key.split('\u0000')
+				cellFailures[cellKey(normalizeQuality(cellQuality), clean(cellSource), clean(cellPlatform))] = ts
+			}
 		}
 		state = { version: 2, pairs: next, cellFailures }
 	}
@@ -134,12 +145,12 @@ const persistNow = () => {
 		try {
 			if (fs.statSync(STATE_FILE()).size > 2) fs.copyFileSync(STATE_FILE(), STATE_BACKUP())
 		}
-		catch (error) {}
+		catch (error) { swallow('provider/lx/quality-health.js#1', error) }
 		const tmp = `${STATE_FILE()}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`
 		fs.writeFileSync(tmp, text, 'utf8')
 		fs.renameSync(tmp, STATE_FILE())
 	}
-	catch (error) {}
+	catch (error) { swallow('provider/lx/quality-health.js#2', error) }
 }
 
 // Writes are small and infrequent (only when an attempt crosses the threshold or
@@ -171,12 +182,9 @@ const releaseExpired = entry => {
 	return true
 }
 
-// 路由封禁：连续失败达到上限，或明确判定“音源虚标”（声明 24bit 实际给
-// 16bit/320k），就把这一格从取链路径里摘掉，直到封禁到期。
-// 之前这里恒返回 false（只排序不拦截），结果 25 个声明 hires、30 个声明
-// flac24bit 的死格每次请求都要重扫一遍，单次取链被拖到 10～18 秒，客户端
-// 等不到响应就表现为“切不上音质”。封禁恢复后死格不再参与，阶梯里的空列
-// 会被 index.js 的 route-prune 剪掉，请求可以立刻落到能交付的档位。
+// 失败记录里的 banned 仅作为后台探测/诊断标记保留；取链路由不再因为
+// banned 跳过单元格，失败只通过 bumpCell 把该格排到当前音质列末尾，
+// 下一次请求仍然会参与尝试。
 const isBanned = (source, platform, quality) => {
 	if (source == null || platform == null || quality == null) return false
 	const entry = getEntry(source, platform, quality)
@@ -360,6 +368,17 @@ const snapshot = () => {
 		})
 		.filter(item => item.quality && item.source && item.platform)
 		.sort((a, b) => a.failedAt - b.failedAt)
+	// 每个单元格最近一次成功的时间；只用于取链排序（成功过的排在列前）
+	// 与管理台展示顺序，不改变失败记录本身的语义。
+	const successes = Object.values(state.pairs)
+		.filter(entry => Number(entry.lastSuccessAt) > 0)
+		.map(entry => ({
+			quality: entry.quality,
+			source: entry.source,
+			platform: entry.platform,
+			lastSuccessAt: Number(entry.lastSuccessAt),
+		}))
+		.sort((a, b) => b.lastSuccessAt - a.lastSuccessAt)
 	if (changed) persist()
 	return {
 		version: 2,
@@ -370,6 +389,7 @@ const snapshot = () => {
 		// 每个“音源×平台×音质”单元格最近一次失败的时间；前端按它渲染
 		// 每个音质列的真实取链顺序（失败过的排到列尾）。
 		cells,
+		successes,
 	}
 }
 

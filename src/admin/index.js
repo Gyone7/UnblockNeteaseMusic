@@ -1,3 +1,4 @@
+const { swallow } = require('../util/swallow')
 const http = require('http')
 const fs = require('fs')
 const path = require('path')
@@ -13,6 +14,7 @@ const autoPipeline = require('./auto-pipeline')
 const testResults = require('./test-results')
 const github = require('./github')
 const githubAuto = require('./github-auto')
+const curatedSources = require('./curated-sources')
 const logs = require('./logs')
 const runtimeHealth = require('../provider/lx/runtime-health')
 const qualityHealth = require('../provider/lx/quality-health')
@@ -22,7 +24,6 @@ const scheduler = require('./scheduler')
 const qualityProbe = require('./quality-probe')
 const routingConfig = require('../routing-config')
 const quality = require('../provider/lx/quality')
-
 let activeTest = null
 
 const adminConfig = config.admin
@@ -30,9 +31,23 @@ const MAX_IMPORT_BYTES = config.admin.maxImportBytes
 const HTML_FILE = path.join(__dirname, 'public', 'index.html')
 const ASSET_FILES = new Map([
 	['/assets/admin.css', { file: path.join(__dirname, 'public', 'assets', 'admin.css'), type: 'text/css; charset=utf-8' }],
-	['/assets/admin.js', { file: path.join(__dirname, 'public', 'assets', 'admin.js'), type: 'text/javascript; charset=utf-8' }],
+	['/assets/design-system.css', { file: path.join(__dirname, 'public', 'assets', 'design-system.css'), type: 'text/css; charset=utf-8' }],
+	['/assets/favicon.svg', { file: path.join(__dirname, 'public', 'assets', 'favicon.svg'), type: 'image/svg+xml; charset=utf-8' }],
 ])
-
+for (const name of ['IBMPlexSans-400.woff2', 'IBMPlexSans-500.woff2', 'IBMPlexSans-600.woff2', 'IBMPlexMono-400.woff2', 'IBMPlexMono-500.woff2']) {
+	ASSET_FILES.set(`/assets/fonts/${name}`, {
+		file: path.join(__dirname, 'public', 'assets', 'fonts', name),
+		type: 'font/woff2',
+	})
+}
+// 前端按功能拆成 5 个脚本（00 基础 → 40 测试），按顺序加载。
+// 只暴露固定白名单，避免把 assets 目录变成任意文件读取。
+for (const name of ['00-core.js', '10-github.js', '20-updates.js', '30-logs.js', '40-test.js']) {
+	ASSET_FILES.set(`/assets/js/${name}`, {
+		file: path.join(__dirname, 'public', 'assets', 'js', name),
+		type: 'text/javascript; charset=utf-8',
+	})
+}
 const readBody = (req, limit = config.admin.bodyMaxBytes) =>
 	new Promise((resolve, reject) => {
 		const chunks = []
@@ -79,7 +94,7 @@ const QUALITY_LABEL = quality.QUALITY_LABELS
 // /health is liveness, not a source test.
 const healthPayload = () => {
 	let sourceCount = 0
-	try { sourceCount = sources.entries().length } catch (error) {}
+	try { sourceCount = sources.entries().length } catch (error) { swallow('admin/index.js#1', error) }
 	return {
 		ok: true,
 		status: 'ok',
@@ -137,17 +152,14 @@ const statePayload = () => {
 		}),
 		routingConfig: routingConfig.publicSnapshot(),
 		// 音质元数据：rank/label/order 单一来源，前端不再硬编码排序与中文名。
-		// order 只下发客户端菜单真能点、我们也真能交付的 5 档；内部阶梯
-		// （hires/atmos/flac24bit 等）仍按全量 rank 参与取链，但不作为音质列
-		// 展示，避免“取链顺序”里出现客户端根本没入口的空列。
+		// order 是客户端菜单的真实顺序（升序，前端反转后从 Master 到标准）；
+		// 桌面客户端 3.1.43 实测 5 档，不能按 rank 排。
 		qualityMeta: {
 			rank: quality.QUALITY_RANK,
 			label: QUALITY_LABEL,
-			order: quality.CLIENT_QUALITIES
-				.slice()
-				.sort((a, b) => (quality.QUALITY_RANK[a] - quality.QUALITY_RANK[b]) || a.localeCompare(b)),
+			order: quality.CLIENT_QUALITIES.slice(),
 			// 客户端档位 -> 实际取链档位：前端据此把 master 格子挂到 jymaster
-			// 列、flac24bit 格子挂到 jyeffect 列，列内不再空白。
+			// 列、hires 格子挂到 hires 列，列内不再空白。
 			stage: quality.CLIENT_STAGE,
 			retired: Array.from(quality.RETIRED_QUALITIES),
 		},
@@ -331,6 +343,20 @@ on('GET', '/api/github/auto/state', ({ res }) =>
 
 on('POST', '/api/github/auto/settings', async ({ req, res }) => {
 	const body = await readJson(req)
+	if (body && body.times !== undefined) {
+		const rawList = Array.isArray(body.times) ? body.times : String(body.times || '').split(/[,，\s]+/)
+		const entries = rawList.map(value => String(value == null ? '' : value).trim()).filter(Boolean)
+		if (!entries.length) {
+			return json(res, 400, { ok: false, error: '请至少填写一个检索时间（HH:MM，例如 03:00）' })
+		}
+		const invalid = entries.find(value => {
+			const match = /^(\d{1,2}):(\d{2})$/.exec(value)
+			return !match || Number(match[1]) > 23 || Number(match[2]) > 59
+		})
+		if (invalid) {
+			return json(res, 400, { ok: false, error: `时间格式不对：${invalid}（用 HH:MM，00:00–23:59，例如 03:00）` })
+		}
+	}
 	const settings = githubAuto.saveSettings(body || {})
 	return json(res, 200, { ok: true, settings, nextRunAt: githubAuto.status().nextRunAt })
 })
@@ -361,6 +387,45 @@ on('POST', '/api/github/auto/remove', async ({ req, res }) => {
 	return json(res, 200, Object.assign({ ok: true }, result))
 })
 
+// ---- 精选音源站同步 ----
+// 清单读取、下载、本地沙箱复测与导入都是后台任务；页面轮询 state 看进度。
+on('GET', '/api/curated/state', ({ res }) => json(res, 200, curatedSources.status()))
+
+on('POST', '/api/curated/settings', async ({ req, res }) => {
+	const body = await readJson(req)
+	const settings = curatedSources.saveSettings(body || {})
+	return json(res, 200, { ok: true, settings, nextRunAt: curatedSources.status().nextRunAt })
+})
+
+on('POST', '/api/curated/sync', async ({ req, res }) => {
+	const body = await readJson(req)
+	if (curatedSources.isRunning()) return json(res, 409, { ok: false, error: '已有精选源同步任务正在运行', progress: curatedSources.status().progress })
+	curatedSources.sync({
+		siteId: body.siteId ? String(body.siteId) : '',
+		limit: body.limit,
+		trigger: 'manual',
+	}).catch(() => {})
+	return json(res, 200, { ok: true, started: true, progress: curatedSources.status().progress })
+})
+
+on('POST', '/api/curated/stop', ({ res }) => {
+	const result = curatedSources.stop()
+	return json(res, 200, Object.assign({ ok: true }, result, { progress: curatedSources.status().progress }))
+})
+
+on('POST', '/api/curated/sites/save', async ({ req, res }) => {
+	const body = await readJson(req)
+	const site = curatedSources.saveSite(body || {})
+	return json(res, 200, { ok: true, site, sites: curatedSources.status().sites })
+})
+
+on('POST', '/api/curated/sites/remove', async ({ req, res }) => {
+	const body = await readJson(req)
+	if (!body.id) return json(res, 400, { ok: false, error: '缺少站点 ID' })
+	const result = curatedSources.removeSite(body.id)
+	return json(res, 200, Object.assign({ ok: true }, result, { sites: curatedSources.status().sites }))
+})
+
 // ---- 音源管理 ----
 
 const batchNames = body => {
@@ -374,6 +439,15 @@ on('POST', '/api/sources/disable', async ({ req, res }) => {
 	const names = batchNames(body)
 	const result = sourceService.disableSources(names)
 	return json(res, 200, { ok: result.disabled.length > 0, disabled: result.disabled, failed: result.failed, state: statePayload() })
+})
+
+on('POST', '/api/sources/recheck', async ({ req, res }) => {
+	const body = await readJson(req)
+	const names = batchNames(body)
+	if (!names.length) return json(res, 400, { ok: false, error: '缺少要复测的音源' })
+	const snapshot = autoPipeline.enqueue(names)
+	if (!snapshot.enabled) return json(res, 200, { ok: false, error: '自动体检流水线未启用' })
+	return json(res, 200, { ok: true, queued: names, auto: snapshot, state: statePayload() })
 })
 
 on('POST', '/api/sources/enable', async ({ req, res }) => {
@@ -418,8 +492,9 @@ on('POST', '/api/sources/inspect', async ({ req, res }) => {
 on('POST', '/api/sources/update', async ({ req, res }) => {
 	const body = await readJson(req)
 	if (!body.name) return json(res, 400, { ok: false, error: '缺少音源名称' })
+	const mode = body.mode === 'overwrite' ? 'overwrite' : 'normal'
 	try {
-		const result = await updates.applyUpdate(body.name)
+		const result = await updates.applyUpdate(body.name, { mode })
 		if (result.ok) {
 			urlCache.clear()
 			autoPipeline.enqueue([body.name])
@@ -427,20 +502,44 @@ on('POST', '/api/sources/update', async ({ req, res }) => {
 		return json(res, 200, Object.assign({ state: statePayload() }, result))
 	}
 	catch (error) {
-		return json(res, 400, { ok: false, error: (error && error.message) || '更新失败' })
+		return json(res, 400, {
+			ok: false,
+			error: (error && error.message) || '更新失败',
+			code: error && error.code || null,
+			canOverwrite: Boolean(error && error.canOverwrite),
+			remoteName: error && error.remoteName || null,
+			remoteAuthor: error && error.remoteAuthor || null,
+			canAuto: error && error.canOverwrite === true ? true : undefined,
+		})
 	}
 })
 
 on('PUT', '/api/sources', async ({ query, req, res }) => {
-	const name = query.name || 'source.js'
+	const requested = query.name || 'source.js'
 	const body = await readBody(req)
 	try {
-		const result = sourceService.importSource(name, body)
+		// Drop-in uploads must never silently replace an unrelated source that
+		// happens to share the filename. Keep the old file and create `-2` instead.
+		// Serialize with GitHub auto-pulls that may supersede the same @name family.
+		const scriptName = sources.suggestedName(body) || requested
+		const lockKey = `source:${sources.sanitizeName(scriptName) || scriptName}`
+		const result = await sourceService.withMutationLock(lockKey, () => {
+			const name = sources.uniqueName(requested, body) || requested
+			return sourceService.importSource(name, body)
+		})
 		autoPipeline.enqueue([result.name])
 		return json(res, 200, { ok: true, ...result, meta: updates.metaOf(result.name), state: statePayload() })
 	}
 	catch (error) {
-		return json(res, 400, { ok: false, error: (error && error.message) || '导入失败' })
+		// 透传服务层归类的状态码/错误码：重复内容冲突 409 CONFLICT、
+		// 内容超限 413、参数/内容非法 400；不再统一降级成 400。
+		const publicError = errors.toPublic(error)
+		return json(res, publicError.status, {
+			ok: false,
+			code: publicError.code,
+			status: publicError.status,
+			error: publicError.error,
+		})
 	}
 })
 
@@ -460,12 +559,26 @@ on('POST', '/api/sources/import-url', async ({ req, res }) => {
 			})
 			const text = response.text
 			if (!text || text.length < 10) throw new Error('响应内容为空')
+			const validation = sources.validateSourceContent(text)
 			// Derive the filename from the script's @name (falling back to the URL
 			// path) and never overwrite an unrelated script that shares it.
-			const requested = body.name || sources.suggestedName(text) || filenameFromUrl(raw)
-			const name = body.name ? requested : (sources.uniqueName(requested, text) || requested)
-			const result = sourceService.importSource(name, text)
-			results.push({ url: raw, ok: true, ...result, meta: updates.metaOf(result.name) })
+			// Serialize with GitHub auto-pulls that may supersede the same @name family.
+			const scriptName = sources.suggestedName(text)
+			const requested = body.name || scriptName || filenameFromUrl(raw)
+			const lockLabel = scriptName || requested
+			const lockKey = `source:${sources.sanitizeName(lockLabel) || lockLabel}`
+			const result = await sourceService.withMutationLock(lockKey, () => {
+				const name = sources.uniqueName(requested, text) || requested
+				return sourceService.importSource(name, text)
+			})
+			results.push({
+				url: raw,
+				ok: true,
+				...result,
+				kind: 'script',
+				warnings: validation.warnings,
+				meta: updates.metaOf(result.name),
+			})
 		}
 		catch (error) {
 			results.push({ url: raw, ok: false, error: error && error.message })
@@ -558,11 +671,11 @@ on('GET', '/api/logs/stream', ({ req, res }) => {
 	res.write('retry: 1500\n\n')
 	const unsubscribe = logs.subscribe(() => {
 		try { res.write('event: logs-update\ndata: {}\n\n') }
-		catch (error) {}
+		catch (error) { swallow('admin/index.js#2', error) }
 	})
 	const keepAlive = setInterval(() => {
 		try { res.write(': keep-alive\n\n') }
-		catch (error) {}
+		catch (error) { swallow('admin/index.js#3', error) }
 	}, 15000)
 	if (keepAlive.unref) keepAlive.unref()
 	let cleaned = false
@@ -579,11 +692,8 @@ on('GET', '/api/logs', ({ query, res }) => {
 	const options = Object.assign({}, query, {
 		pageSize: query.pageSize || query.limit,
 	})
-	const result = logs.paged(options)
+	const result = logs.query(options)
 	return json(res, 200, Object.assign(result, {
-		stats: logs.summary(options),
-		counts: logs.counted(options),
-		facets: logs.facets(options),
 		storage: logs.storageInfo(),
 		max: logs.limits().max,
 		limits: logs.limits(),
@@ -593,13 +703,22 @@ on('GET', '/api/logs', ({ query, res }) => {
 on('GET', '/api/logs/export', ({ query, res }) => {
 	const format = String(query.format || 'json').toLowerCase()
 	const result = logs.exportData(query, format === 'csv' ? 'csv' : 'json')
-	res.writeHead(200, {
+	// Chrome 15x turns any `text/csv` response carrying `Content-Disposition`
+	// (attachment *or* inline) into a download and hands fetch/XHR an empty 204,
+	// which broke the console export button. The fetch path passes `inline=1` and
+	// gets the filename from a plain header; direct links keep the attachment
+	// disposition so the browser still saves the file by name.
+	const inline = String(query.inline || '') === '1'
+	const headers = {
 		'Content-Type': result.contentType,
-		'Content-Disposition': 'attachment; filename="' + result.filename + '"',
+		'Content-Length': Buffer.byteLength(result.body),
+		'X-Export-Filename': result.filename,
 		'Cache-Control': 'no-store, no-cache, must-revalidate',
 		'Pragma': 'no-cache',
 		'Expires': '0',
-	})
+	}
+	if (!inline) headers['Content-Disposition'] = 'attachment; filename="' + result.filename + '"'
+	res.writeHead(200, headers)
 	res.end(result.body)
 })
 
@@ -639,6 +758,16 @@ on('POST', '/api/test/results/clear', ({ res }) =>
 	json(res, 200, Object.assign({ ok: true }, testResults.clear()))
 )
 
+// 取消正在运行的音源测试：只置中止位，让 tester 自己收尾（阻止后续结果，
+// 但保留已完成的部分）。页面下次打开仍能看到已完成的格子。
+on('POST', '/api/test/cancel', ({ res }) => {
+	if (!activeTest || !activeTest.control) {
+		return json(res, 200, { ok: true, cancelled: false, message: '没有正在运行的测试' })
+	}
+	activeTest.control.aborted = true
+	return json(res, 200, { ok: true, cancelled: true, message: '已请求取消，正在收尾' })
+})
+
 on('GET', '/api/test/stream', async ({ query, req, res }) => {
 	const sendError = message => {
 		res.writeHead(200, {
@@ -664,12 +793,26 @@ on('GET', '/api/test/stream', async ({ query, req, res }) => {
 		'Connection': 'keep-alive',
 	})
 	const requestedTimeout = Number(q.totalTimeout)
-	// An all-source sweep now runs each source's platforms serially at a
-	// rate-limit-safe pace. Ten sources can legitimately take ~3 minutes when
-	// several upstreams hit their 12s timeout, so leave a little more room than
-	// the old single-source default without weakening the per-source cap.
-	const fallbackTimeout = (q.source || 'all') === 'all' ? 240000 : 180000
-	const totalTimeout = Number.isFinite(requestedTimeout) ? Math.max(1000, Math.min(300000, requestedTimeout)) : fallbackTimeout
+	const rawSource = q.source
+	const sourceScope = Array.isArray(rawSource)
+		? Array.from(new Set(rawSource.map(name => String(name || '').trim()).filter(Boolean)))
+		: (String(rawSource || 'all').trim() || 'all')
+	const multiSource = Array.isArray(sourceScope) && sourceScope.length > 1
+	// 整表扫描不再按固定 4 分钟截止：33 个音源 × 5 平台 × 全部音质实测约需
+	// 10～15 分钟，固定 240s 会在第 12 个音源左右强行中止。按源数给足预算
+	//（每源 90 秒，最少 4 分钟、最多 1 小时），既不提前停，也保留兜底超时。
+	let sourceCount = 1
+	if (sourceScope === 'all') {
+		try { sourceCount = Math.max(1, sources.sortedEntries().length) }
+		catch (error) { sourceCount = 1 }
+	}
+	else if (Array.isArray(sourceScope)) sourceCount = Math.max(1, sourceScope.length)
+	const fallbackTimeout = sourceScope === 'all' || multiSource
+		? Math.min(3600000, Math.max(240000, sourceCount * 90000))
+		: 180000
+	const totalTimeout = Number.isFinite(requestedTimeout)
+		? Math.max(1000, Math.min(3600000, requestedTimeout))
+		: fallbackTimeout
 	const control = { aborted: false }
 	token.control = control
 	let finished = false
@@ -684,17 +827,15 @@ on('GET', '/api/test/stream', async ({ query, req, res }) => {
 		try { res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`) }
 		catch (error) { control.aborted = true }
 	}
+	const timeoutMessage = `音源测试总超时（${Math.round(totalTimeout / 1000)}s）`
 	const timer = setTimeout(() => {
 		if (finished || activeTest !== token) return
 		control.aborted = true
-		// Keep `finished` false: tester.run emits its terminal `done`
-		// (test-results.running = false) when it notices the abort, and
-		// emit() must still be allowed to write that frame. The finally
-		// block below closes the stream right afterwards.
-		try { res.write(`event: error\ndata: ${JSON.stringify({ message: `音源测试总超时（${Math.round(totalTimeout / 1000)}s），已取消` })}\n\n`) } catch (error) {}
-		// Do NOT res.end() here: tester.run emits its terminal `done`
-		// when it observes control.aborted, and the finally block
-		// closes the stream right after run() returns.
+		control.abortReason = timeoutMessage
+		// 不要直接写自定义 error 事件：浏览器收到 error 会立刻关闭 SSE，
+		// 服务端 onClose 随即调用 testResults.finish()，结果里会留下
+		// running=false 且 done=null 的半截报告。这里只置中止位，让 tester
+		// 在当前请求返回后正常发出带 aborted 的 done 帧，保存完整部分结果。
 	}, totalTimeout)
 	const onClose = () => {
 		if (finished || activeTest !== token) return
@@ -707,7 +848,7 @@ on('GET', '/api/test/stream', async ({ query, req, res }) => {
 	}
 	res.on('close', onClose)
 	const options = {
-		scope: q.source || 'all',
+		scope: sourceScope,
 		platform: q.platform || 'all',
 		quality: q.quality || 'all',
 		keyword: q.keyword || '晴天',
@@ -730,7 +871,7 @@ on('GET', '/api/test/stream', async ({ query, req, res }) => {
 		}
 		res.removeListener('close', onClose)
 		if (!res.writableEnded) {
-			try { res.end() } catch (error) {}
+			try { res.end() } catch (error) { swallow('admin/index.js#5', error) }
 		}
 	}
 })
@@ -759,13 +900,14 @@ const start = () =>
 		const server = http.createServer(handle)
 		server.on('error', reject)
 		server.listen(adminConfig.port, adminConfig.bind, () => {
-			try { sourceService.reconcileTestResults() } catch (error) {}
+			try { sourceService.reconcileTestResults() } catch (error) { swallow('admin/index.js#6', error) }
 			scheduler.start()
 			qualityProbe.start()
-			try { autoPipeline.start() } catch (error) {}
-			try { require('./capability-warmer').start() } catch (error) {}
-			try { github.startAutoPull() } catch (error) {}
-			try { githubAuto.startScheduler() } catch (error) {}
+			try { autoPipeline.start() } catch (error) { swallow('admin/index.js#7', error) }
+			try { require('./capability-warmer').start() } catch (error) { swallow('admin/index.js#8', error) }
+			try { github.startAutoPull() } catch (error) { swallow('admin/index.js#9', error) }
+			try { githubAuto.startScheduler() } catch (error) { swallow('admin/index.js#10', error) }
+			try { curatedSources.startScheduler() } catch (error) { swallow('admin/index.js#11', error) }
 			console.log(`LX admin UI running @ http://${adminConfig.bind}:${adminConfig.port}`)
 			resolve(server)
 		})

@@ -1,3 +1,7 @@
+const { swallow } = require('../util/swallow')
+const fs = require('fs')
+const os = require('os')
+const path = require('path')
 const sourceRuntime = require('../provider/lx/source-runtime')
 const scheduler = require('../provider/lx/scheduler')
 const activity = require('../provider/lx/activity')
@@ -5,7 +9,7 @@ const qualityHealth = require('../provider/lx/quality-health')
 const declarations = require('../provider/lx/declarations')
 const { searchers, pickForKeyword, musicInfoFor, resolveQuality, toStandardQuality } = require('../provider/lx/index')
 const { probeFlacDetails } = require('../provider/lx/probe')
-const { deliveredTier, CLIENT_QUALITIES, CLIENT_STAGE } = require('../provider/lx/quality')
+const { deliveredTier, CLIENT_QUALITIES, CLIENT_STAGE, normalizeSourceQualities } = require('../provider/lx/quality')
 const request = require('../request')
 const sources = require('./sources')
 const qualityAudit = require('./quality-audit')
@@ -31,11 +35,10 @@ const keywordFor = (code, options = {}) =>
 // Official LX custom-source qualities. Sources may declare extra aliases for
 // their own compatibility; "全部音质" still expands from the source declaration,
 // while the explicit dropdown uses the reference project's full tier set
-// (master / atmos_plus / atmos / hires / jyeffect / flac24bit / flac / 320k / 128k).
-// jyeffect 对应客户端“空间音频”，必须与 hires 分开测，不能把 24bit FLAC
-// 当成真正的空间音频交付。
-// 测试下拉与客户端音质菜单同口径：只列客户端真能点的 5 档（高→低）。
-// 音源侧的 hires/atmos/atmos_plus/24bit 仍由 quality-audit 的后台审计覆盖，
+// (master / atmos_plus / atmos / hires / flac24bit / flac / 320k / 128k).
+// 测试下拉与客户端音质菜单同口径：桌面客户端 3.1.43 实测 5 档（高→低：
+// Master / Hi-Res / 无损 / 极高 / 标准）。
+// 音源侧的 atmos/atmos_plus/24bit 仍由 quality-audit 的后台审计覆盖，
 // 不在界面上单独出现，否则管理台档位数量和客户端对不上。
 const QUALITIES = CLIENT_QUALITIES.slice().reverse()
 
@@ -51,7 +54,6 @@ const BITRATE_RANGE = {
 	'320k': [250, 480],
 	flac: [400, 5000],
 	flac24bit: [700, 4500],
-	jyeffect: [400, 5000],
 	hires: [1000, 9000],
 	atmos: [250, 1600],
 	atmos_plus: [250, 1200],
@@ -71,7 +73,7 @@ const rangeLabel = quality => {
 	const range = rangeOf(quality)
 	return range ? `${range[0]}–${range[1]} kbps` : null
 }
-const LOSSLESS = new Set(['flac', 'flac24bit', '24bit', 'hires', 'atmos', 'atmos_plus', 'master', 'jymaster', 'jyeffect', 'sky', 'vivid'])
+const LOSSLESS = new Set(['flac', 'flac24bit', '24bit', 'hires', 'atmos', 'atmos_plus', 'master', 'jymaster', 'sky', 'vivid'])
 const LOSSLESS_FORMATS = new Set(['FLAC', 'WAV', 'ALAC', 'APE', 'WAVPACK'])
 const LOSSY_FORMATS = new Set(['MP3', 'AAC/M4A', 'OGG/OPUS'])
 
@@ -94,10 +96,13 @@ const formatOf = result => {
 }
 
 const DEFAULT_CONCURRENCY = 6
-// LX-M's quality checker serializes platforms and keeps at most two quality
-// workers per platform because custom sources often share one rate-limit key.
-// 1.3s spacing is the same budget as 50 requests / 60s with a small margin.
-const DEFAULT_SOURCE_INTERVAL_MS = 1300
+// 全量矩阵每个源内部仍然串行（context.queue，同一时刻只允许 1 个取链在途），
+// 但请求起始间隔从 1.3s 收紧到 300ms：实测通过格耗时 p99 仅 ~1.1s，1.3s 间隔
+// 只是人为拖慢失败格的清扫；真正的限流仍由 429 冷却（context.nextCallAt）兜底。
+const DEFAULT_SOURCE_INTERVAL_MS = 300
+// 单格取链超时：实测通过格最大耗时 ~3.3s（p99 ~1.1s），12s 超时让每个超时格
+// 白等两倍时长（同平台两档排队就是 2×timeout），收敛到 6s 仍有约 2 倍余量。
+const DEFAULT_SOURCE_TIMEOUT_MS = 6000
 const MAX_PLATFORM_QUALITY_CONCURRENCY = 2
 
 // Batch testing is a maintenance job. Whenever the client has just asked for a
@@ -565,6 +570,15 @@ const searchMusicInfo = async (platform, keyword, deadline = 0) => {
 }
 
 const resolveTargets = scope => {
+	if (Array.isArray(scope)) {
+		const names = Array.from(new Set(scope.map(name => String(name || '').trim()).filter(Boolean)))
+		if (!names.length) throw new Error('没有可用音源')
+		return names.map(name => {
+			const entry = sources.resolveEntry(name)
+			if (!entry) throw new Error('音源不存在: ' + name)
+			return entry
+		})
+	}
 	if (scope === 'all') {
 		const list = sources.sortedEntries()
 		if (!list.length) throw new Error('没有可用音源')
@@ -713,19 +727,17 @@ const ensureReady = async (context, timeoutMs = 21000, deadline = 0) => {
 }
 
 const qualitiesFor = (runtime, platform, requested) => {
-	const declared = (runtime.sources && runtime.sources[platform] && runtime.sources[platform].qualitys) || []
-	if (!runtime.sources || !runtime.sources[platform]) return { declared: [], qualities: [], supported: false }
-	if (Array.isArray(runtime.sources[platform].actions)
-		&& runtime.sources[platform].actions.length
-		&& !runtime.sources[platform].actions.includes('musicUrl')) {
+	const platformInfo = runtime.sources && runtime.sources[platform]
+	const declared = normalizeSourceQualities(platformInfo && platformInfo.qualitys)
+	if (!platformInfo) return { declared: [], qualities: [], supported: false }
+	if (!declarations.supportsMusicUrl(platformInfo)) {
 		return { declared, qualities: [], supported: false }
 	}
-	// 参考项目 sourceTest 固定遍历完整档位表，不管音源有没有声明：
-	// 未声明的档位也要实际请求一次并给出失败/降级结论，否则结果里会缺
-	// master / atmos_plus / atmos / hires，看起来像“测试没跑”。
-	// “全部音质”只按客户端 5 档对应的实际取链档位测（master / flac24bit /
-	// flac / 320k / 128k）。hires/atmos/atmos_plus/24bit 这些客户端没有入口的
-	// 音源侧档位不再混进结果，保证管理台和客户端档位数量一致。
+	// “全部音质”按客户端 5 档对应的实际取链档位测（master / hires /
+	// flac / 320k / 128k）。atmos/atmos_plus/24bit 是音源侧档位，
+	// 仍由 quality-audit 的后台审计覆盖，不混进客户端测试下拉。
+	// 单档测试（如显式选 master）仍会实际请求一次，未声明也返回失败/降级结论，
+	// 方便定位“音源看起来支持、实际取不到”的问题。
 	if (requested === 'all') {
 		const stages = Array.from(new Set(
 			CLIENT_QUALITIES.slice().reverse().map(quality => CLIENT_STAGE[quality] || quality)
@@ -737,6 +749,95 @@ const qualitiesFor = (runtime, platform, requested) => {
 }
 
 const displayNameOf = name => sources.displayNameOf(name) || name
+
+// ---------- 失效源自动跳过 --------------------------------------------------
+// 规则：全量扫描（scope='all'）时，连续 2 轮「有实测格但 0 精确通过」的源不再
+// 进入矩阵；距上次实测超过 12 小时或源文件（mtime/size）发生变化时强制复测
+// 一轮，避免把临时故障或已经恢复的源永久踢出。状态单独存 .weak-skip.json，
+// 不占用 .health.json（quickTest 也会写健康表，会冲掉全量扫描的连续计数）。
+const WEAK_SKIP_FILE = '.weak-skip.json'
+const WEAK_SKIP_STREAK = 2
+const WEAK_SKIP_RETEST_MS = 12 * 60 * 60 * 1000
+
+const weakSkipFile = () => path.join(sources.dir(), WEAK_SKIP_FILE)
+const readWeakSkip = () => {
+	try {
+		const parsed = JSON.parse(fs.readFileSync(weakSkipFile(), 'utf8'))
+		if (parsed && typeof parsed === 'object' && parsed.sources && typeof parsed.sources === 'object') return parsed
+	}
+	catch (error) { /* 首次运行没有该文件 */ }
+	return { version: 1, sources: {} }
+}
+const writeWeakSkip = data => {
+	try {
+		sources.ensureDir()
+		const file = weakSkipFile()
+		const tmp = file + '.tmp'
+		fs.writeFileSync(tmp, JSON.stringify(data, null, 2))
+		fs.renameSync(tmp, file)
+	}
+	catch (error) { swallow('admin/tester.js#weak-skip', error) }
+}
+const weakSkipEntry = (data, target) => {
+	const stored = data.sources[target.name]
+	if (stored) return stored
+	// 首次启用该文件时，从 .health.json 最近一次 full 全量结果继承 0 通过记录，
+	// 已连续 0 通过的源不必再白测两轮才被识别。
+	let health = null
+	try { health = sources.healthOf(target.name) } catch (error) { health = null }
+	if (!health || health.mode !== 'full' || Number(health.passed) !== 0 || !(Number(health.total) > 0)) return null
+	const at = Number(health.at) || 0
+	// 源文件在该次结果落盘之后被改过，说明已有新版本，不能沿用旧结论。
+	if (target.mtime != null && at && Number(target.mtime) > at) return null
+	return {
+		zeroStreak: 1,
+		lastFullRunAt: at,
+		mtime: target.mtime != null ? Number(target.mtime) : null,
+		size: target.size != null ? Number(target.size) : null,
+		passed: 0,
+		total: Number(health.total) || 0,
+	}
+}
+const shouldSkipWeak = (target, stored, now = Date.now()) => {
+	if (!stored || Number(stored.zeroStreak) < WEAK_SKIP_STREAK) return false
+	if (target.mtime != null && stored.mtime != null) {
+		if (Number(target.mtime) !== Number(stored.mtime) || Number(target.size || 0) !== Number(stored.size || 0)) return false
+	}
+	const lastAt = Number(stored.lastFullRunAt) || 0
+	if (!lastAt || now - lastAt >= WEAK_SKIP_RETEST_MS) return false
+	return true
+}
+const persistWeakSkip = (data, testedTargets, statBySource) => {
+	const state = data || readWeakSkip()
+	const now = Date.now()
+	let changed = false
+	for (const target of testedTargets) {
+		const stat = statBySource.get(target.name)
+		const total = Number(stat && stat.total) || 0
+		if (!total) continue
+		const passed = Number(stat.passed) || 0
+		const prev = state.sources[target.name] || weakSkipEntry(state, target) || {}
+		const zeroStreak = passed === 0 ? (Number(prev.zeroStreak) || 0) + 1 : 0
+		state.sources[target.name] = {
+			zeroStreak,
+			lastRunAt: now,
+			lastFullRunAt: now,
+			mtime: target.mtime != null ? Number(target.mtime) : null,
+			size: target.size != null ? Number(target.size) : null,
+			passed,
+			total,
+		}
+		changed = true
+	}
+	try {
+		const alive = new Set(sources.sortedEntries().map(entry => entry.name))
+		for (const name of Object.keys(state.sources)) {
+			if (!alive.has(name)) { delete state.sources[name]; changed = true }
+		}
+	}
+	catch (error) { /* 清理失败不影响主流程 */ }
+	if (changed) writeWeakSkip(state)
+}
 
 // Test reports always show the source's `@name` (the friendly name), never the
 // .js filename that happens to sit in the sources directory. When two files
@@ -807,8 +908,27 @@ const run = async (options, emit, control = {}) => {
 	const { scope, platform, quality } = options
 	const keyword = options.keyword || DEFAULT_KEYWORD
 	const resolve = options.__resolveTargets || resolveTargets
-	const targets = resolve(scope)
-	const sourceLabels = labelsForTargets(targets)
+	const allTargets = resolve(scope)
+	const sourceLabels = labelsForTargets(allTargets)
+	// 仅全量扫描自动跳过失效源；用户显式勾选的具体音源始终照测。
+	const fullSweep = scope === 'all'
+	const weakState = fullSweep && options.skipWeakSources !== false ? readWeakSkip() : null
+	const weakSkipped = []
+	const targets = weakState
+		? allTargets.filter(target => {
+			const stored = weakSkipEntry(weakState, target)
+			if (shouldSkipWeak(target, stored)) {
+				weakSkipped.push({
+					sourceFile: target.name,
+					source: sourceLabels.get(target.name) || target.name,
+					zeroStreak: Number(stored.zeroStreak) || 0,
+					lastFullRunAt: Number(stored.lastFullRunAt) || 0,
+				})
+				return false
+			}
+			return true
+		})
+		: allTargets
 	const platforms = platform === 'all' ? PLATFORMS : [platform]
 	const concurrency = Math.max(1, Math.min(16, Number(options.concurrency) || DEFAULT_CONCURRENCY))
 	const qualityCount = quality === 'all' ? QUALITIES.length : 1
@@ -826,7 +946,7 @@ const run = async (options, emit, control = {}) => {
 		const usable = platforms.filter(code => {
 			const platform = capabilities[code]
 			if (!platform) return false
-			return !(Array.isArray(platform.actions) && platform.actions.length && !platform.actions.includes('musicUrl'))
+			return declarations.supportsMusicUrl(platform)
 		})
 		const undeclared = platforms.length - usable.length
 		return sum + usable.length * qualityCount + undeclared
@@ -836,6 +956,11 @@ const run = async (options, emit, control = {}) => {
 	// missing or invalid values.
 	const timeoutValue = Number(options.totalTimeout)
 	const deadline = startedAt + (Number.isFinite(timeoutValue) ? Math.max(0, timeoutValue) : 180000)
+	const abortReason = () => {
+		if (control && control.abortReason) return String(control.abortReason)
+		if (Date.now() > deadline && !(control && control.aborted)) return '音源测试总超时'
+		return null
+	}
 	const statBySource = new Map()
 	const qualityResults = new Map()
 	const notify = (event, payload) => {
@@ -848,6 +973,7 @@ const run = async (options, emit, control = {}) => {
 	notify('plan', {
 		sources: targets.map(target => sourceLabels.get(target.name)),
 		sourceFiles: targets.map(target => target.name),
+		weakSkipped: weakSkipped.map(item => ({ sourceFile: item.sourceFile, source: item.source })),
 		platforms,
 		quality,
 		qualityCount: quality === 'all' ? QUALITIES.length : 1,
@@ -862,29 +988,43 @@ const run = async (options, emit, control = {}) => {
 		if (!musicInfoPromises.has(code)) {
 			musicInfoPromises.set(code, (async () => {
 				const searchKeyword = keywordFor(code, options)
-				try {
-					const info = await (options.__searchMusicInfo || searchMusicInfo)(code, searchKeyword, deadline)
-					musicInfoByPlatform[code] = info
-					notify('search', {
-						platform: code,
-						platformName: PLATFORM_NAMES[code] || code,
-						keyword: searchKeyword,
-						found: Boolean(info),
-						item: info && { name: info.name, singer: info.singer },
-					})
-					return info
+				const searchFn = options.__searchMusicInfo || searchMusicInfo
+				let info = null
+				let lastError = null
+				for (let attempt = 0; attempt < 2; attempt++) {
+					try {
+						info = await searchFn(code, searchKeyword, deadline)
+						lastError = null
+						break
+					}
+					catch (error) {
+						// 搜索接口偶发失败（如 QQ 搜索一次异常）会连坐整个平台的所有音源格，
+						// 最多重试 1 次，避免一轮全量扫描丢掉整个平台。
+						lastError = error
+						if (attempt === 0 && !expired()) await new Promise(resolve => setTimeout(resolve, 300))
+					}
 				}
-				catch (error) {
+				if (lastError) {
 					musicInfoByPlatform[code] = null
 					notify('search', {
 						platform: code,
 						platformName: PLATFORM_NAMES[code] || code,
 						keyword: searchKeyword,
 						found: false,
-						error: error && error.message,
+						error: lastError && lastError.message,
+						retried: true,
 					})
 					return null
 				}
+				musicInfoByPlatform[code] = info
+				notify('search', {
+					platform: code,
+					platformName: PLATFORM_NAMES[code] || code,
+					keyword: searchKeyword,
+					found: Boolean(info),
+					item: info && { name: info.name, singer: info.singer },
+				})
+				return info
 			})())
 		}
 		return musicInfoPromises.get(code)
@@ -961,7 +1101,7 @@ const run = async (options, emit, control = {}) => {
 			bump(sourceName, { skipped: true, failureKind: 'unsupported' })
 			return
 		}
-		if (Array.isArray(platformInfo.actions) && platformInfo.actions.length && !platformInfo.actions.includes('musicUrl')) {
+		if (!declarations.supportsMusicUrl(platformInfo)) {
 			notify('result', {
 				source: sourceDisplay, sourceFile: sourceName, platform: code, platformName, quality: null, ok: false,
 				skipped: true, failureKind: 'unsupported',
@@ -1008,7 +1148,7 @@ const run = async (options, emit, control = {}) => {
 			headTimeout: Number(options.headTimeout) || 5000,
 			getTimeout: Number(options.getTimeout) || 8000,
 			sniffTimeout: Number(options.sniffTimeout) || 5000,
-			sourceTimeout: Number(options.sourceTimeout) || 12000,
+			sourceTimeout: Number(options.sourceTimeout) || DEFAULT_SOURCE_TIMEOUT_MS,
 			deadline,
 		}
 		const { probe: probeQualities, skip: skippedQualities } = qualityPlan(declared, qualities, quality)
@@ -1041,10 +1181,11 @@ const run = async (options, emit, control = {}) => {
 		})
 	}
 
-	// A full sweep is a maintenance job: keep it well below the old 16-source
-	// fan-out so playback requests always find free upstream slots. Users can
-	// still raise it explicitly, but the default protects the client.
-	const sourceConcurrency = Math.min(2, Math.max(1, concurrency), contexts.length || 1)
+	// 并发上限由 concurrency 参数决定（管理台默认 6）。这里原先写死
+	// Math.min(2, ...)，导致 concurrency ≥2 后参数完全不生效、全量矩阵只有
+	// ~1.9 路并行（940 格 821s）。单源内部仍严格串行（context.queue），不会
+	// 给同一个源的共享 API key 增加并发请求。
+	const sourceConcurrency = Math.min(Math.max(1, concurrency), contexts.length || 1)
 	await mapLimit(contexts, sourceConcurrency, async context => {
 		for (const code of platforms) {
 			if (expired()) return
@@ -1076,9 +1217,11 @@ const run = async (options, emit, control = {}) => {
 			ms: Date.now() - startedAt,
 			concurrency,
 			aborted: true,
+			reason: abortReason(),
 			planned,
 			completed: summary.total + summary.skipped,
 			remaining: Math.max(0, planned - summary.total - summary.skipped),
+			weakSkipped: weakSkipped.map(item => ({ sourceFile: item.sourceFile, source: item.source })),
 			sources: Array.from(statBySource).map(([name, stat]) => ({
 				name: sourceLabels.get(name) || displayNameOf(name), sourceFile: name, passed: stat.passed, degraded: stat.degraded,
 				total: stat.total, skipped: stat.skipped,
@@ -1099,9 +1242,11 @@ const run = async (options, emit, control = {}) => {
 			report.push({ name: displayName, sourceFile: name, passed: 0, degraded: 0, total: 0, skipped: stat.skipped, rate: null })
 			continue
 		}
-		const health = sources.recordHealth(name, Object.assign({ keyword }, stat))
+		const health = sources.recordHealth(name, Object.assign({ keyword, mode: 'full' }, stat))
 		report.push({ name: displayName, sourceFile: name, passed: stat.passed, degraded: stat.degraded, total: stat.total, skipped: stat.skipped, rate: health && health.rate })
 	}
+	// 全量扫描正常结束后才更新「连续 0 通过」计数；被中止/超时的半截结果不算一轮。
+	if (fullSweep) persistWeakSkip(weakState, targets, statBySource)
 
 	notify('done', Object.assign({}, summary, {
 		ms: Date.now() - startedAt,
@@ -1109,15 +1254,20 @@ const run = async (options, emit, control = {}) => {
 		planned,
 		completed: summary.total + summary.skipped,
 		remaining: 0,
+		weakSkipped: weakSkipped.map(item => ({ sourceFile: item.sourceFile, source: item.source })),
 		sources: report,
 	}))
 	return summary
 }
 
-// Fast health check for a named source: a handful of platforms in parallel,
+// Fast health check for a source entry: a handful of platforms in parallel,
 // one quality each, bounded so a single source check never hangs.
-const quickTest = async (name, options = {}) => {
-	const context = createContext(resolveTargets(name)[0])
+// `persist: false` is used by the GitHub importer: it must test a candidate
+// before it is written into the source library, so a failed script leaves no
+// health/capability/quality-ban records behind.
+const quickTestEntry = async (entry, options = {}) => {
+	const context = createContext(entry)
+	const persist = options.persist !== false
 	await cooperativePause(null, 8000)
 	const platforms = options.platforms || PLATFORMS
 	const keyword = options.keyword || DEFAULT_KEYWORD
@@ -1133,11 +1283,11 @@ const quickTest = async (name, options = {}) => {
 	}
 	catch (error) {
 		const result = { source: displayNameOf(context.entry.name), sourceFile: context.entry.name, ok: false, passed: 0, degraded: 0, total: 0, error: '音源加载失败: ' + (error && error.message), results: [], ms: Date.now() - startedAt }
-		sources.recordHealth(name, { passed: 0, degraded: 0, total: 0 })
+		if (persist) sources.recordHealth(context.entry.name, { passed: 0, degraded: 0, total: 0 })
 		return result
 	}
 
-	rememberCapabilities(context)
+	if (persist) rememberCapabilities(context)
 
 	const jobs = []
 	const searchable = []
@@ -1180,10 +1330,23 @@ const quickTest = async (name, options = {}) => {
 	const passed = tested.filter(item => item.ok).length
 	const degraded = tested.filter(item => item.degraded).length
 	const total = tested.length
+	const skipped = results.length - total
+	// 声明了 musicUrl 的平台才算有效声明。快速体检只抽一个档位，
+	// 覆盖数用来解释“1/1”不是全量通过，而是只测到这 1 个平台。
+	const declared = platforms.filter(code => Boolean(runtime.sources && runtime.sources[code])).length
 	const displayName = displayNameOf(context.entry.name)
-	const report = { source: displayName, sourceFile: context.entry.name, ok: passed + degraded > 0, passed, degraded, total, skipped: results.length - total, results, ms: Date.now() - startedAt }
-	if (total) {
-		sources.recordHealth(name, { passed, degraded, total, keyword })
+	const report = { source: displayName, sourceFile: context.entry.name, ok: passed + degraded > 0, passed, degraded, total, skipped, declared, results, ms: Date.now() - startedAt }
+	if (total && persist) {
+		const failures = tested
+			.filter(item => !item.ok)
+			.slice(0, 4)
+			.map(item => ({
+				platform: item.platform,
+				platformName: item.platformName || PLATFORM_NAMES[item.platform] || item.platform,
+				quality: item.quality,
+				error: String(item.error || item.hint || '未返回可播放链接').slice(0, 180),
+			}))
+		sources.recordHealth(context.entry.name, { passed, degraded, total, skipped, declared, mode: 'quick', keyword, failures })
 		const byQuality = new Map()
 		for (const item of tested) {
 			const q = item.quality || requested
@@ -1196,12 +1359,48 @@ const quickTest = async (name, options = {}) => {
 	return report
 }
 
+// resolveTargets 对不存在音源会抛错（run/全量扫描路径依赖该行为）；
+// 单文件入口（体检/快速测试/探测）把“不存在”当作失败结果返回，由路由按
+// 接口约定回 400/404，而不是把普通 Error 归为 500 INTERNAL。
+const resolveEntryOrNull = name => {
+	try { return resolveTargets(name)[0] || null }
+	catch (error) { return null }
+}
+
+const quickTest = async (name, options = {}) => {
+	const target = resolveEntryOrNull(name)
+	if (!target) {
+		return { source: displayNameOf(name), sourceFile: name, ok: false, passed: 0, degraded: 0, total: 0, error: '音源不存在', results: [], ms: 0 }
+	}
+	return quickTestEntry(target, options)
+}
+
+// Test a script from memory before importing it. The temporary file is only
+// visible to the LX runtime; it is not listed by the admin source library.
+const quickTestText = async (text, options = {}) => {
+	const content = String(text == null ? '' : text)
+	sources.validateSourceContent(content)
+	const label = String(options.name || 'candidate').trim() || 'candidate'
+	const file = path.join(os.tmpdir(), `lx-quick-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.js`)
+	fs.writeFileSync(file, content, { encoding: 'utf8', flag: 'wx' })
+	try {
+		return await quickTestEntry(
+			{ name: label, path: file, enabled: true },
+			Object.assign({}, options, { persist: false }),
+		)
+	}
+	finally {
+		try { sourceRuntime.forgetRuntime(file) } catch (error) { swallow('admin/tester.js#1', error) }
+		try { fs.unlinkSync(file) } catch (error) { swallow('admin/tester.js#2', error) }
+	}
+}
+
 // Background/manual probe for one banned source×platform×quality cell. It
 // deliberately bypasses the normal route ban (it is the escape hatch), tries
 // the requested platform, and unbans that cell only when an exact playable URL
 // comes back.
 const probeQuality = async (name, platform, quality, options = {}) => {
-	const target = resolveTargets(name)[0]
+	const target = resolveEntryOrNull(name)
 	const startedAt = Date.now()
 	const requestedPlatform = platform && platform !== 'all' ? String(platform) : null
 	if (!target) {
@@ -1275,7 +1474,17 @@ const probeQuality = async (name, platform, quality, options = {}) => {
 // imported script during `/api/state` would execute untrusted code and can be
 // slow when a source performs network calls during initialization.
 const inspectSource = async (name, options = {}) => {
-	const context = createContext(resolveTargets(name)[0])
+	const target = resolveEntryOrNull(name)
+	if (!target) {
+		return {
+			ok: false,
+			name,
+			capabilities: null,
+			error: '音源不存在: ' + name,
+			ms: 0,
+		}
+	}
+	const context = createContext(target)
 	const timeout = Number(options.loadTimeout) || 12000
 	const startedAt = Date.now()
 	try {
@@ -1311,6 +1520,6 @@ const __testing = {
 
 module.exports = {
 	PLATFORMS, PLATFORM_NAMES, QUALITIES,
-	run, quickTest, probeQuality, inspectSource, probeUrl, validateQuality,
+	run, quickTest, quickTestText, probeQuality, inspectSource, probeUrl, validateQuality,
 	__testing,
 }

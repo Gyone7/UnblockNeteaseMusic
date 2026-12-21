@@ -3,6 +3,7 @@
 // value(path, fallback) 读取用户覆盖值，未配置时继续使用环境变量默认值。
 const fs = require('fs')
 const path = require('path')
+const errors = require('./errors')
 
 const PLATFORM_CODES = ['kg', 'kw', 'tx', 'mg', 'wy']
 const SOURCE_MODES = ['auto', 'prefer', 'avoid']
@@ -27,6 +28,7 @@ const BUDGETS = {
 	atmosTries: { min: 1, max: 10, integer: true },
 	maxAttempts: { min: 1, max: 128, integer: true },
 	cellInflight: { min: 1, max: 8, integer: true },
+	hedge: { min: 1, max: 6, integer: true },
 }
 
 const COOLDOWNS = {
@@ -36,6 +38,26 @@ const COOLDOWNS = {
 }
 
 const BASE_BUDGETS = {
+	slots: 6,
+	candidateBudgetMs: 4000,
+	rungBudgetMs: 0,
+	sourceInflight: 2,
+	readyTimeoutMs: 3000,
+	candidates: 1,
+	qualityTries: 2,
+	sourceTries: 3,
+	timeoutMs: 15000,
+	rungFailures: 2,
+	atmosTries: 2,
+	maxAttempts: 128,
+	cellInflight: 2,
+	hedge: 4,
+}
+
+// v1 默认预算。老配置文件里的这些值代表“旧默认”，不是用户自定义；
+// 升级到 v2 时统一替换成新默认（slots 2 / 串行 hedge / 12 次总预算），
+// 而 candidateBudgetMs=1234 这种明显手改过的值必须保留。
+const V1_BUDGETS = {
 	slots: 6,
 	candidateBudgetMs: 4000,
 	rungBudgetMs: 0,
@@ -70,7 +92,7 @@ const PRESETS = {
 		label: '速度优先',
 		note: '更小超时、更高并发，适合音源多且健康',
 		budgets: Object.assign(clone(BASE_BUDGETS), {
-			slots: 8,
+			slots: 4,
 			candidateBudgetMs: 2500,
 			rungBudgetMs: 2000,
 			sourceInflight: 3,
@@ -81,8 +103,9 @@ const PRESETS = {
 			timeoutMs: 12000,
 			rungFailures: 10,
 			atmosTries: 2,
-			maxAttempts: 24,
+			maxAttempts: 128,
 			cellInflight: 3,
+			hedge: 4,
 		}),
 		cooldowns: Object.assign(clone(BASE_COOLDOWNS), {
 			runtimeFailures: 2,
@@ -105,8 +128,9 @@ const PRESETS = {
 			timeoutMs: 40000,
 			rungFailures: 6,
 			atmosTries: 4,
-			maxAttempts: 48,
-			cellInflight: 2,
+			maxAttempts: 128,
+			cellInflight: 3,
+			hedge: 4,
 		}),
 		cooldowns: Object.assign(clone(BASE_COOLDOWNS), {
 			runtimeFailures: 4,
@@ -129,8 +153,9 @@ const PRESETS = {
 			timeoutMs: 60000,
 			rungFailures: 4,
 			atmosTries: 2,
-			maxAttempts: 32,
+			maxAttempts: 128,
 			cellInflight: 1,
+			hedge: 1,
 		}),
 		cooldowns: Object.assign(clone(BASE_COOLDOWNS), {
 			runtimeFailures: 3,
@@ -142,7 +167,7 @@ const PRESETS = {
 
 const QUALITY_RANK = {
 	'32k': 0, '64k': 1, '128k': 2, '192k': 3, '256k': 4, '320k': 5,
-	flac: 6, flac24bit: 7, '24bit': 7, jyeffect: 7.2,
+	flac: 6, flac24bit: 7, '24bit': 7,
 	atmos: 8, atmos_plus: 8.1, sky: 8.2, vivid: 8.3,
 	hires: 9, master: 10, jymaster: 10,
 }
@@ -154,9 +179,9 @@ const rankOf = quality => {
 	return Object.prototype.hasOwnProperty.call(QUALITY_RANK, value) ? QUALITY_RANK[value] : -1
 }
 
-// 与 src/provider/lx/quality 的退役档位保持一致：没有任何音源能精确声明的
-// 档位不允许被 floor / preference / 预设插回阶梯（取链侧也会再拦一次）。
-const RETIRED_QUALITIES = new Set(['sky', 'vivid'])
+// 显式请求 sky/vivid 时仍要保留对应列（旧客户端/管理台测试档位会用到）；
+// 没有声明的空列由 index.js 的 deadStages 动态清理，不能在这里静态删除。
+const RETIRED_QUALITIES = new Set()
 const isRetiredQuality = quality => RETIRED_QUALITIES.has(String(quality || ''))
 
 const floorOf = value => {
@@ -164,11 +189,14 @@ const floorOf = value => {
 	if (!text || text === 'none' || text === 'null') return null
 	if (text === 'master') return 'jymaster'
 	if (text === '24bit') return 'flac24bit'
+	// 旧配置里 floor 写的是已下线的臻音档位（jyeffect / spatial*），归一为 hires，
+	// 不再按未知档位报错 500 / 400。
+	if (text === 'jyeffect' || text.startsWith('spatial')) return 'hires'
 	return QUALITY_FLOORS.includes(text) ? text : null
 }
 
 const defaults = () => ({
-	version: 1,
+	version: 2,
 	preset: 'balanced',
 	budgets: clone(BASE_BUDGETS),
 	cooldowns: clone(BASE_COOLDOWNS),
@@ -362,6 +390,7 @@ let state = defaults()
 const load = () => {
 	try {
 		const data = JSON.parse(fs.readFileSync(CONFIG_FILE(), 'utf8'))
+		const version = Number(data.version) || 1
 		const next = defaults()
 		next.preset = normalizePresetName(data.preset) || 'custom'
 		if (next.preset === 'balanced' || !Object.prototype.hasOwnProperty.call(PRESETS, next.preset)) {
@@ -374,7 +403,12 @@ const load = () => {
 		}
 		for (const [key, spec] of Object.entries(BUDGETS)) {
 			if (data.budgets && data.budgets[key] != null) {
-				next.budgets[key] = normalizeNumber(data.budgets[key], spec, next.budgets[key], false)
+				const value = normalizeNumber(data.budgets[key], spec, next.budgets[key], false)
+				// v1 默认值不代表用户选择：迁移时用新默认覆盖；只有非默认的
+				// 手改值（例如 candidateBudgetMs=1234）才保留。
+				const legacyDefault = version < 2 && V1_BUDGETS[key] != null
+					&& Number(data.budgets[key]) === V1_BUDGETS[key]
+				if (!legacyDefault) next.budgets[key] = value
 			}
 		}
 		for (const [key, spec] of Object.entries(COOLDOWNS)) {
@@ -436,7 +470,7 @@ const qualityList = (requested, base) => {
 	const preferenceTier = preference === 'master' ? 'jymaster' : (preference === 'hires' ? 'hires' : (preference === 'flac' ? 'flac' : null))
 	let result = source
 	if (floor && requestedRank < floorRank) result = [floor].concat(result)
-	// 仅在 lossless/flac 请求上插入母带预选，避免把 hires/vivid/sky/jyeffect 顶掉
+	// 仅在 lossless/flac 请求上插入母带预选，避免把 hires/vivid/sky 顶掉
 	if (preferenceTier && requestedRank === rankOf('flac')) result = [preferenceTier].concat(result)
 	if (floorRank >= 0) result = result.filter(item => rankOf(item) >= floorRank)
 	result = result.filter(item => !isRetiredQuality(item))
@@ -444,10 +478,15 @@ const qualityList = (requested, base) => {
 	return result.slice(0, 4)
 }
 
-const update = body => {
+const rejectInvalid = error => {
+	if (errors.isAppError(error)) throw error
+	throw new errors.AppError('BAD_REQUEST', (error && error.message) || '配置格式错误')
+}
+
+const updateUnsafe = body => {
 	const raw = body && typeof body === 'object' && !Array.isArray(body) ? body : {}
 	const presetName = normalizePresetName(raw.preset)
-	if (raw.preset != null && !presetName) throw new Error('未知的策略预设：' + raw.preset)
+	if (raw.preset != null && !presetName) throw new errors.AppError('BAD_REQUEST', '未知的策略预设：' + raw.preset)
 	// 全部校验通过后才替换内存并落盘，避免非法 PATCH 留下半改的运行时策略。
 	const next = clone(state)
 	if (presetName && presetName !== 'custom') {
@@ -489,11 +528,16 @@ const update = body => {
 	return publicSnapshot()
 }
 
-const replaceConfig = raw => {
+const update = body => {
+	try { return updateUnsafe(body) }
+	catch (error) { rejectInvalid(error) }
+}
+
+const replaceConfigUnsafe = raw => {
 	const data = raw && raw.config && typeof raw.config === 'object' ? raw.config : raw
-	if (!data || typeof data !== 'object') throw new Error('配置格式错误')
+	if (!data || typeof data !== 'object') throw new errors.AppError('BAD_REQUEST', '配置格式错误')
 	const presetName = normalizePresetName(data.preset)
-	if (data.preset != null && !presetName) throw new Error('未知的策略预设：' + data.preset)
+	if (data.preset != null && !presetName) throw new errors.AppError('BAD_REQUEST', '未知的策略预设：' + data.preset)
 	const next = defaults()
 	next.preset = presetName || 'custom'
 	if (presetName && presetName !== 'custom') {
@@ -515,6 +559,11 @@ const replaceConfig = raw => {
 	save(next)
 	state = next
 	return publicSnapshot()
+}
+
+const replaceConfig = raw => {
+	try { return replaceConfigUnsafe(raw) }
+	catch (error) { rejectInvalid(error) }
 }
 
 const reset = () => {

@@ -5,6 +5,7 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
+const errors = require('../src/errors')
 
 // 这些模块都缓存持久化路径或内存状态；每个用例必须整套重新加载。
 const modules = [
@@ -155,7 +156,15 @@ test('后续导入不会覆盖任何音源', withContext(ctx => {
 	assert.deepEqual(ctx.sources.entries().map(entry => entry.name).sort(), ['first.js', 'second.js'])
 }))
 
-test('更新已有音源清空 capabilities/runtime/quality ban', withContext(ctx => {
+test('相同内容重复导入归类为 CONFLICT(409)，且不写入重复文件', withContext(ctx => {
+	const content = uniqueScript('same-content')
+	ctx.importSource('a.js', content)
+	const conflict = expectServiceError(() => ctx.service.importSource('b.js', content), 'CONFLICT', 409)
+	assert.match(conflict.message, /已存在相同内容的音源/)
+	assert.deepEqual(ctx.sources.entries().map(entry => entry.name), ['a.js'])
+}))
+
+test('更新已有音源清空 capabilities/runtime/quality ban/旧体检', withContext(ctx => {
 	ctx.importSource('active.js')
 	seedState(ctx, 'active.js')
 	assert.ok(ctx.runtime.snapshotOne('active.js').failures > 0)
@@ -168,7 +177,7 @@ test('更新已有音源清空 capabilities/runtime/quality ban', withContext(ct
 	assert.equal(ctx.runtime.snapshot()['active.js'], undefined)
 	assert.equal(ctx.quality.isBanned('active.js', 'kg', 'flac'), false)
 	assert.deepEqual(ctx.quality.snapshot().pairs.filter(item => item.source === 'active.js'), [])
-	assert.equal(ctx.sources.healthOf('active.js').passed, 4, '更新不应丢失手动测试结果')
+	assert.equal(ctx.sources.healthOf('active.js'), null, '新文件不能继续显示旧文件的体检结果')
 	assert.match(fs.readFileSync(path.join(ctx.dir, 'active.js'), 'utf8'), /updated/)
 }))
 
@@ -264,6 +273,46 @@ test('停用音源可通过 removeDisabled 删除', withContext(async ctx => {
 	await assertCleared(ctx, 'disabled.js')
 }))
 
+test('只有降级结果时健康记录仍算可用', withContext(ctx => {
+	ctx.importSource('degraded-only.js')
+	const health = ctx.sources.recordHealth('degraded-only.js', { passed: 0, degraded: 2, total: 5 })
+	assert.equal(health.ok, true)
+	assert.equal(health.passed, 0)
+	assert.equal(health.degraded, 2)
+}))
+
+test('音源列表排序不随体检结果变化', withContext(ctx => {
+	ctx.importSource('sort-a.js')
+	ctx.importSource('sort-b.js')
+	const before = ctx.sources.sortedEntries().map(entry => entry.name)
+	ctx.sources.recordHealth('sort-b.js', { passed: 9, degraded: 0, total: 9 })
+	ctx.sources.recordHealth('sort-a.js', { passed: 0, degraded: 0, total: 9 })
+	const after = ctx.sources.sortedEntries().map(entry => entry.name)
+	assert.deepEqual(after, before)
+}))
+
+test('同名重新导入会清掉旧文件的体检记录', withContext(ctx => {
+	ctx.importSource('reimport.js')
+	ctx.sources.recordHealth('reimport.js', { passed: 0, degraded: 0, total: 2, declared: 2 })
+	assert.equal(ctx.sources.healthOf('reimport.js').passed, 0)
+	ctx.service.importSource('reimport.js', uniqueScript('reimport-second'))
+	assert.equal(ctx.sources.healthOf('reimport.js'), null)
+}))
+
+test('停用目录已有同名文件时归档旧文件，仍能停用当前音源', withContext(ctx => {
+	ctx.importSource('same-disabled.js')
+	assert.equal(ctx.service.disableSource('same-disabled.js'), 'same-disabled.js')
+	assert.equal(fs.existsSync(path.join(ctx.sources.disabledDir(), 'same-disabled.js')), true)
+
+	ctx.sources.save('same-disabled.js', uniqueScript('same-disabled-second'))
+	assert.equal(ctx.service.disableSource('same-disabled.js'), 'same-disabled.js')
+	assert.equal(fs.existsSync(path.join(ctx.sources.disabledDir(), 'same-disabled.js')), true)
+	const archived = fs.readdirSync(ctx.sources.disabledDir())
+		.filter(name => name.startsWith('.history-'))
+		.map(name => path.join(ctx.sources.disabledDir(), name, 'same-disabled.js'))
+	assert.equal(archived.some(file => fs.existsSync(file)), true)
+}))
+
 test('批量删除和批量停用部分失败不影响成功项', withContext(ctx => {
 	ctx.importSource('one.js')
 	ctx.importSource('two.js')
@@ -297,6 +346,44 @@ test('批量删除和批量停用部分失败不影响成功项', withContext(ct
 	assert.equal(ctx.sources.healthOf('three.js'), null)
 	assert.equal(ctx.sources.healthOf('four.js'), null)
 	assert.deepEqual(ctx.quality.snapshot().pairs, [])
+}))
+
+const expectServiceError = (fn, code, status) => {
+	let caught
+	try { fn() } catch (error) { caught = error }
+	assert.ok(caught, '预期抛出错误，但没有抛出')
+	assert.equal(caught.code, code)
+	assert.equal(caught.status, status)
+	return caught
+}
+
+test('不存在音源的删除/重命名/停用/恢复归类为 SOURCE_NOT_FOUND(404) 而非 500', withContext(ctx => {
+	ctx.importSource('active.js')
+
+	const missingDelete = expectServiceError(() => ctx.service.removeSource('__missing__.js'), 'SOURCE_NOT_FOUND', 404)
+	expectServiceError(() => ctx.service.renameSource('__missing__.js', 'renamed.js'), 'SOURCE_NOT_FOUND', 404)
+	expectServiceError(() => ctx.service.disableSource('__missing__.js'), 'SOURCE_NOT_FOUND', 404)
+	expectServiceError(() => ctx.service.enableSource('__missing__.js'), 'SOURCE_NOT_FOUND', 404)
+
+	// 停用完再删停用目录里不存在的项，同样是 404。
+	expectServiceError(() => ctx.service.removeSource('__missing__.js', { disabled: true }), 'SOURCE_NOT_FOUND', 404)
+
+	// 经 toPublic 出口序列化时也必须保持 404 / SOURCE_NOT_FOUND，不能回落 500 INTERNAL。
+	const publicError = errors.toPublic(missingDelete)
+	assert.equal(publicError.status, 404)
+	assert.equal(publicError.code, 'SOURCE_NOT_FOUND')
+}))
+
+test('重命名/恢复撞到已有同名音源归类为 CONFLICT(409) 而非 500', withContext(ctx => {
+	ctx.importSource('first.js')
+	ctx.importSource('second.js')
+
+	expectServiceError(() => ctx.service.renameSource('first.js', 'second.js'), 'CONFLICT', 409)
+
+	// first.js 停用后再导入同名新源，停用区与活动目录同时存在同名，恢复即冲突。
+	ctx.service.disableSource('first.js')
+	ctx.importSource('first.js')
+	expectServiceError(() => ctx.service.enableSource('first.js'), 'CONFLICT', 409)
 }))
 
 test('去重清理被移动音源的运行状态并保留保留项', withContext(async ctx => {

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+const { swallow } = require('./util/swallow')
 
 const package = require('../package.json')
 const config = require('./cli.js')
@@ -117,7 +118,7 @@ const preloadSources = () => {
 						meta: { name: snapshot.scriptName, version: snapshot.version },
 					})
 				}
-				catch (error) {}
+				catch (error) { swallow('app.js#1', error) }
 			}))
 		const firstReady = typeof Promise.any === 'function'
 			? Promise.any(attempts).then(() => true).catch(() => false)
@@ -175,9 +176,50 @@ Promise.all([prefetch(httpdns), prefetch(httpdns2)].concat(target.map(host => ti
 
 // 先把上次的能力快照读进内存，再启动管理台。这样容器刚起来、第一个
 // /api/state 请求到达时，“取链顺序”已经是满表，而不是等后台探测回填。
-try { require('./admin/sources').readCapabilities() } catch (error) {}
+try { require('./admin/sources').readCapabilities() } catch (error) { swallow('app.js#2', error) }
 
 // LX 音源管理台（音源导入 / 链接导入 / 五平台全音质测试）。
+let adminServer = null
 if (appConfig.admin.enabled) {
-	require('./admin').start().catch(error => console.log('admin UI disabled:', error && error.message));
+	require('./admin').start()
+		.then(server => { adminServer = server })
+		.catch(error => console.log('admin UI disabled:', error && error.message));
 }
+
+// 容器/服务重启时先把兜底缓存落盘，再关闭监听。
+// 不做这一步，sources/.fallback/ 里 3 秒防抖的最后一次写入会丢：重启后的
+// 第一批 /batch 没有账号/会员可回放，客户端会把“空缓存”当成未登录。
+let shuttingDown = false
+const closeServer = server => new Promise(resolve => {
+	if (!server || !server.listening) return resolve()
+	try { if (typeof server.closeIdleConnections === 'function') server.closeIdleConnections() } catch (error) { swallow('app.js#shutdown-idle', error) }
+	server.close(() => resolve())
+})
+const shutdown = signal => {
+	if (shuttingDown) return
+	shuttingDown = true
+	const startedAt = Date.now()
+	console.log(`[shutdown] ${signal}: flushing fallback caches`)
+	try {
+		const caches = (hook._internal && hook._internal.fallbackCaches) || {}
+		Object.keys(caches).forEach(name => {
+			try { caches[name].flush() }
+			catch (error) { swallow('app.js#shutdown-flush-' + name, error) }
+		})
+	}
+	catch (error) { swallow('app.js#shutdown-flush', error) }
+	// 兜底：容器默认 10 秒后 SIGKILL，这里最多等 5 秒。
+	const forced = setTimeout(() => {
+		console.log('[shutdown] forced exit')
+		process.exit(0)
+	}, 5000)
+	if (typeof forced.unref === 'function') forced.unref()
+	Promise.all([closeServer(server.http), closeServer(server.https), closeServer(adminServer)])
+		.catch(error => swallow('app.js#shutdown-close', error))
+		.then(() => {
+			console.log(`[shutdown] done in ${Date.now() - startedAt}ms`)
+			process.exit(0)
+		})
+}
+process.on('SIGTERM', () => shutdown('SIGTERM'))
+process.on('SIGINT', () => shutdown('SIGINT'))

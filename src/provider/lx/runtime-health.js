@@ -1,6 +1,8 @@
+const { swallow } = require('../../util/swallow')
 const fs = require('fs')
 const path = require('path')
 const config = require('../../config')
+const qualityMeta = require('../../quality-meta')
 
 // Runtime routing state for LX sources. Manual test results are only a prior;
 // this module records what actually happened while serving playback requests.
@@ -23,7 +25,12 @@ const activeTokens = new Map()
 const load = () => {
 	try {
 		const data = JSON.parse(fs.readFileSync(stateFile(), 'utf8'))
-		if (data && data.sources && typeof data.sources === 'object') state = data.sources
+		if (data && data.sources && typeof data.sources === 'object') {
+			state = data.sources
+			for (const record of Object.values(state)) {
+				if (record && record.lastError) record.lastError = qualityMeta.normalizeLegacyText(String(record.lastError))
+			}
+		}
 		else state = {}
 	}
 	catch (error) {
@@ -48,7 +55,7 @@ const save = () => {
 			}), 'utf8')
 			fs.renameSync(tmp, stateFile())
 		}
-		catch (error) {}
+		catch (error) { swallow('provider/lx/runtime-health.js#1', error) }
 	}, 250)
 	if (typeof saveTimer.unref === 'function') saveTimer.unref()
 }

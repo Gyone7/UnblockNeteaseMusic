@@ -15,6 +15,7 @@ const queue = []
 const queued = new Set()
 let running = false
 let lastRun = null
+let generation = 0
 
 const targetsOf = quality => {
 	const tier = toStandardQuality(quality)
@@ -27,7 +28,6 @@ const targetsOf = quality => {
 		'hires': ['master', 'jymaster'],
 		'master': ['jymaster'],
 		'jymaster': [],
-		'jyeffect': ['master', 'jymaster'],
 		'atmos': ['master'],
 		'atmos_plus': ['master'],
 	}
@@ -87,8 +87,10 @@ const enqueueTail = added => {
 const pump = async () => {
 	if (running) return
 	running = true
+	const myGeneration = generation
 	try {
 		while (queue.length) {
+			if (myGeneration !== generation) break
 			const item = queue.shift()
 			queued.delete(item.key)
 			// Prefetch is useful only when it is invisible. If the client is in
@@ -96,6 +98,7 @@ const pump = async () => {
 			// back and try again after the burst; the scheduler low pool is also
 			// paused during that window.
 			const idle = await activity.waitIdle(3000, 500)
+			if (myGeneration !== generation) break
 			if (!idle) {
 				queue.push(item)
 				queued.add(item.key)
@@ -131,6 +134,13 @@ const pump = async () => {
 	}
 }
 
+// 用户主动切歌/切音质时，后台预取必须让路：清空队列并让正在跑的批次在
+// 下一个检查点退出，避免预取和交互请求争抢音源并发与风控配额。
+const clear = () => {
+	generation += 1
+	queue.length = 0
+	queued.clear()
+}
 const stats = () => ({ queued: queue.length, running, lastRun })
 
-module.exports = { schedule, retry, stats }
+module.exports = { schedule, retry, clear, stats }

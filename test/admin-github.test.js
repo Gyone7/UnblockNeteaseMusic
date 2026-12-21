@@ -10,14 +10,28 @@ const crypto = require('node:crypto')
 const githubPath = require.resolve('../src/admin/github')
 const runtimePath = require.resolve('../src/provider/lx/runtime')
 const declarationsPath = require.resolve('../src/provider/lx/declarations')
+const probePoolPath = require.resolve('../src/admin/probe-pool')
 
 const setup = t => {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'unm-admin-github-'))
 	const previous = process.env.LX_SOURCES_DIR
 	process.env.LX_SOURCES_DIR = dir
-	for (const file of [githubPath, runtimePath, declarationsPath, require.resolve('../src/admin/source-service'), require.resolve('../src/admin/sources')]) delete require.cache[file]
+	for (const file of [githubPath, runtimePath, declarationsPath, probePoolPath, require.resolve('../src/admin/source-service'), require.resolve('../src/admin/sources')]) delete require.cache[file]
 	const seen = []
 	t.mock.method(require('../src/provider/lx/declarations'), 'snapshot', () => ({ platforms: { kg: { qualitys: ['flac'] } }, scriptName: 'probe', version: '1' }))
+	// 现在探测在 worker 里执行；测试只关心“每个并发探测写独立临时文件且事后
+	// 清理”，所以把 probe-pool 换成读文件并记录路径的假实现。
+	const probePool = require(probePoolPath)
+	t.mock.method(probePool, 'probe', async file => {
+		seen.push({ file, text: fs.readFileSync(file, 'utf8') })
+		return {
+			ok: true,
+			platforms: { kg: { qualitys: ['flac'] } },
+			best: 'flac',
+			meta: { name: 'probe', version: '1' },
+			error: null,
+		}
+	})
 	require.cache[runtimePath] = {
 		id: runtimePath, filename: runtimePath, loaded: true,
 		exports: { createRuntime(file) { seen.push({ file, text: fs.readFileSync(file, 'utf8') }); return { ready: Promise.resolve() } } },
@@ -27,7 +41,7 @@ const setup = t => {
 	return {
 		dir, seen, github, sourceService,
 		cleanup() {
-			for (const file of [githubPath, runtimePath, declarationsPath, require.resolve('../src/admin/source-service'), require.resolve('../src/admin/sources')]) delete require.cache[file]
+			for (const file of [githubPath, runtimePath, declarationsPath, probePoolPath, require.resolve('../src/admin/source-service'), require.resolve('../src/admin/sources')]) delete require.cache[file]
 			fs.rmSync(dir, { recursive: true, force: true })
 			if (previous === undefined) delete process.env.LX_SOURCES_DIR
 			else process.env.LX_SOURCES_DIR = previous
@@ -129,6 +143,34 @@ test('GitHub 拉取期间重命名不会被旧快照覆盖或重建', async t =>
 		const origins = JSON.parse(fs.readFileSync(path.join(ctx.dir, '.github-origin.json'), 'utf8'))
 		assert.deepEqual(Object.keys(origins), ['new.js'])
 		assert.equal(origins['new.js'].repo, 'owner/repo')
+	}
+	finally { ctx.cleanup() }
+})
+
+test('GitHub 拉取遇到远端身份变化时拒绝覆盖', async t => {
+	const ctx = setup(t)
+	const original = `/**\n * @name local-source\n * @author 作者甲\n * @version 1.0.0\n */\nglobalThis.lx = { request() {} }\n`
+	const downloaded = `/**\n * @name other-source\n * @author 作者乙\n * @version 2.0.0\n */\nglobalThis.lx = { request() { return 2 } }\n`
+	ctx.sourceService.importSource('local.js', original)
+	fs.writeFileSync(path.join(ctx.dir, '.github-origin.json'), JSON.stringify({
+		'local.js': {
+			repo: 'owner/repo', branch: 'main', path: 'source.js',
+			sha: crypto.createHash('sha256').update(original).digest('hex'), version: '1.0.0',
+		},
+	}))
+	t.mock.method(globalThis, 'fetch', async () => {
+		let sent = false
+		return { ok: true, status: 200, headers: new Headers(), body: { getReader: () => ({
+			read: async () => sent ? { done: true } : (sent = true, { done: false, value: Buffer.from(downloaded) }),
+			cancel: async () => {},
+		}) } }
+	})
+	try {
+		const result = await ctx.github.pull({ repo: 'owner/repo' })
+		assert.equal(result.failed.length, 1)
+		assert.equal(result.failed[0].name, 'local.js')
+		assert.match(result.failed[0].error, /身份已变化/)
+		assert.equal(fs.readFileSync(path.join(ctx.dir, 'local.js'), 'utf8'), original)
 	}
 	finally { ctx.cleanup() }
 })

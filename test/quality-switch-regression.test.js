@@ -13,7 +13,8 @@ test('音质 rank 和客户端别名只有一个实现', () => {
 	assert.equal(quality.normalizeClientLevel({ level: 'lossless' }), 'flac')
 	assert.equal(quality.normalizeClientLevel({ level: 'hires' }), 'hires')
 	assert.equal(quality.normalizeClientLevel({ level: 'master' }), 'jymaster')
-	assert.equal(quality.normalizeClientLevel({ level: 'jyeffect', br: 999000 }), 'jyeffect')
+	// 已下线的臻音旧名归一为 hires。
+	assert.equal(quality.normalizeClientLevel({ level: 'jyeffect', br: 999000 }), 'hires')
 })
 
 test('档位解析只接受精确声明，降级由阶梯显式负责', () => {
@@ -26,9 +27,7 @@ test('档位解析只接受精确声明，降级由阶梯显式负责', () => {
 })
 
 test('早期阶梯不允许低档或跨效果档冒充', () => {
-	assert.equal(quality.acceptsForStage('flac24bit', 'jyeffect', false), false)
-	assert.equal(quality.acceptsForStage('hires', 'jyeffect', false), false)
-	assert.equal(quality.acceptsForStage('jyeffect', 'jyeffect', false), true)
+	assert.equal(quality.acceptsForStage('flac24bit', 'hires', false), false)
 	assert.equal(quality.acceptsForStage('master', 'hires', false), false)
 	assert.equal(quality.acceptsForStage('jymaster', 'master', false), true)
 	assert.equal(quality.acceptsForStage('flac', 'hires', false), false)
@@ -38,7 +37,7 @@ test('早期阶梯不允许低档或跨效果档冒充', () => {
 })
 
 test('高标签只有在下一档实测分辨率合格时才允许重试', () => {
-	assert.equal(quality.probeQualityForStage(['flac24bit', 'flac'], 'jyeffect'), null)
+	assert.equal(quality.probeQualityForStage(['flac24bit', 'flac'], 'hires'), null)
 	assert.equal(quality.probeQualityForStage(['flac24bit'], 'flac'), 'flac24bit')
 	const cd24 = { flac: true, bitsPerSample: 24, sampleRate: 44100 }
 	assert.ok(quality.flacResolutionError(cd24, 'hires', 'hires'))
@@ -46,8 +45,9 @@ test('高标签只有在下一档实测分辨率合格时才允许重试', () =>
 })
 
 test('交付满足判定同时用于缓存和客户端回显', () => {
+	// 臻音旧名等价于 hires：flac 不够，hires 够。
 	assert.equal(quality.qualitySatisfies('flac', 'jyeffect'), false)
-	assert.equal(quality.qualitySatisfies('hires', 'jyeffect'), false)
+	assert.equal(quality.qualitySatisfies('hires', 'jyeffect'), true)
 	assert.equal(quality.qualitySatisfies('jyeffect', 'jyeffect'), true)
 	assert.equal(quality.qualitySatisfies('master', 'hires'), true)
 	assert.equal(quality.qualitySatisfies('flac', 'flac'), true)
@@ -61,6 +61,7 @@ test('降级缓存不会锁死高音质切换', () => {
 	urlCache.set(info, 'jyeffect', {
 		url: 'https://cdn.example/flac.flac', quality: 'flac', source: 'src', platform: 'wy',
 	})
+	// 旧缓存键归一到 hires，flac 不满足 hires，不命中。
 	assert.equal(urlCache.get(info, 'jyeffect', { minQuality: null }), null)
 	urlCache.set(info, 'hires', {
 		url: 'https://cdn.example/master.flac', quality: 'master', source: 'src', platform: 'wy',

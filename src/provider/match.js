@@ -1,5 +1,72 @@
 const find = require('./find')
 const request = require('../request')
+const quality = require('./lx/quality')
+
+// 内部档位 -> 客户端 level 名。hook.js 的 actualQualityOf 会再映射回内部档位，
+// 两边必须一一对应；24bit 没有客户端菜单入口，按无损显示。
+const CLIENT_LEVEL_OF_QUALITY = {
+	'32k': 'standard', '64k': 'standard', '128k': 'standard',
+	'192k': 'higher', '256k': 'higher', '320k': 'exhigh',
+	flac: 'lossless', flac24bit: 'lossless', '24bit': 'lossless',
+	hires: 'hires', jyeffect: 'hires', jymaster: 'jymaster', master: 'jymaster',
+	atmos: 'atmos', atmos_plus: 'atmos_plus', sky: 'sky', vivid: 'vivid',
+}
+
+// 音源已明确返回的容器/实测规格（FLAC 头、大小、声道的组合）足够完整时，
+// 直接复用 LX 的探测结果组装响应，不再对同一个直链重复做一次 Range 探测。
+const CANONICAL_BR = {
+	'32k': 32000, '64k': 64000, '128k': 128000,
+	'192k': 192000, '256k': 256000, '320k': 320000,
+}
+const hasDetailedAudio = result => {
+	if (!result || !result.url) return false
+	const size = Number(result.size) || 0
+	if (!size) return false
+	if (result.codec === 'flac') {
+		return Boolean(Number(result.sampleRate) && Number(result.bitsPerSample) && Number(result.channels))
+	}
+	if (result.codec === 'mp3') {
+		return Boolean(Number(result.br) || CANONICAL_BR[result.quality])
+	}
+	return false
+}
+
+const fromDetailed = (result, duration, trace) => {
+	if (!hasDetailedAudio(result)) return null
+	const song = {
+		size: Number(result.size) || 0,
+		br: Number(result.br) || null,
+		url: result.url,
+		md5: result.md5 || null,
+		codec: result.codec,
+	}
+	const seconds = duration > 0 ? (duration > 1000 ? duration / 1000 : duration) : 0
+	if (result.codec === 'flac') {
+		song.sampleRate = Number(result.sampleRate)
+		song.bitsPerSample = Number(result.bitsPerSample)
+		song.channels = Number(result.channels)
+		if (!song.br && song.size && seconds) song.br = Math.round(song.size * 8 / seconds)
+		const asked = quality.toStandardQuality(String((trace && trace.level) || '').toLowerCase())
+		const delivered = quality.deliveredTier('flac', asked || 'flac', Object.assign({flac: true}, song))
+		song.level = CLIENT_LEVEL_OF_QUALITY[delivered] || 'lossless'
+		return song
+	}
+	const actualQuality = quality.toStandardQuality(String(result.actualQuality || result.quality || '').toLowerCase())
+	const canonical = CANONICAL_BR[actualQuality]
+	let kbps = song.br ? song.br / 1000 : (song.size && seconds ? song.size * 8 / seconds / 1000 : 0)
+	if (canonical && (!kbps || Math.abs(kbps - canonical / 1000) <= canonical / 1000 * 0.3)) {
+		song.br = canonical
+		kbps = canonical / 1000
+	}
+	else if (!song.br && song.size && seconds) song.br = Math.round(song.size * 8 / seconds / 1000) * 1000
+	if (kbps >= 320) song.level = '320k'
+	else if (kbps >= 256) song.level = '256k'
+	else if (kbps >= 192) song.level = '192k'
+	else if (kbps >= 128) song.level = '128k'
+	else if (kbps >= 64) song.level = '64k'
+	else if (kbps > 0) song.level = '32k'
+	return song
+}
 
 const provider = {
 	netease: require('./netease'),
@@ -20,11 +87,23 @@ const match = (id, source, trace) => {
 	return find(id)
 	.then(info => {
 		meta = info
-		return Promise.all(candidate.map(name => provider[name].check(info, trace).catch(() => {})))
+		return Promise.all(candidate.map(name => {
+			const current = provider[name]
+			if (typeof current.checkDetailed === 'function') return current.checkDetailed(info, trace).catch(() => {})
+			return current.check(info, trace).catch(() => {})
+		}))
 	})
-	.then(urls => {
-		urls = urls.filter(url => url)
-		return Promise.all(urls.map(url => check(url, meta.duration, trace)))
+	.then(results => {
+		results = results.filter(item => item)
+		return Promise.all(results.map(item => {
+			if (item && typeof item === 'object') {
+				if (!item.url) return null
+				const detailed = fromDetailed(item, meta.duration, trace)
+				if (detailed) return detailed
+				return check(item.url, meta.duration, trace)
+			}
+			return check(item, meta.duration, trace)
+		}))
 	})
 	.then(songs => {
 		songs = songs.filter(song => song.url)
@@ -103,31 +182,15 @@ const check = (url, duration, trace) => {
 				song.br = Math.round(song.size * 8 / seconds)
 			}
 			if (song.codec === 'flac') {
-				// 24bit/96kHz 的 FLAC 既满足 Hi-Res，也正好是客户端「高清臻音」
-				// (jyeffect) 的规格。之前这里只按位深/采样率映射到 hires，客户端
-				// 点「高清臻音」时收到 level=hires，就判定切档失败并继续显示
-				// Hi-Res。点名 jyeffect 且实测 ≥96kHz/24bit 时回显 jyeffect。
-				const asked = String(wantedLevel || '').toLowerCase()
-				// 沉浸环绕声（sky）按真实声道数认定：音源的 atmos 文件是 6 声道
-				// 16bit/44.1kHz，按位深会被判成 lossless，客户端就永远显示无损。
-				const askedSky = asked === 'sky'
-				// 客户端点名高音质档位时，只要交付的是完整可播的 FLAC（前面已按
-				// 文件大小/时长反算码率挡掉试听片段），就按点名档位回显。
-				// 客户端要的是「点哪档切哪档」的真实交互：回显 lossless 会被它
-				// 当成切档失败并退回原档。实测位深/采样率由 provider 日志记录。
-				const HIGH_ASKS = ['jyeffect', 'hires', 'jymaster', 'master']
-				if (askedSky && song.channels >= 6) song.level = 'sky'
-				else if (asked === 'atmos' || asked === 'dolby' || asked === 'atmos_plus') {
-					song.level = song.channels >= 6 ? asked : 'lossless'
-				}
-				else if (HIGH_ASKS.includes(asked)) song.level = asked
-				// 客户端点「无损」时，交付的只要是 FLAC 就回「无损」：跨档复用可能
-				// 拿一部 24bit 文件来顶，按实测位深会标成母带，用户点无损却看到
-				// 母带选中，等于切档失败。无损就是无损，位深留在日志 spec 里。
-				else if (asked === 'flac' || asked === 'lossless') song.level = 'lossless'
-				else if (song.bitsPerSample >= 24 && song.sampleRate >= 176400) song.level = 'jymaster'
-				else if (song.bitsPerSample >= 24 && song.sampleRate >= 48000) song.level = 'hires'
-				else song.level = 'lossless'
+				// 按 STREAMINFO 实测规格回显档位，并以“客户端点名档位”为上限：
+				// 点无损拿到 24bit/192 仍回 lossless（不越级冒充母带）；点母带
+				// 只拿到 16bit/44.1k 则回 lossless（明确降级）。绝不再按 wantedLevel
+				// 直接写，避免 128k MP3 / 普通 FLAC 被标成 hires/master。
+				const asked = quality.toStandardQuality(String(wantedLevel || '').toLowerCase())
+				// decode() 返回的是 codec 字段，不是 flac:true；这里补齐标记，
+				// 否则 deliveredTier 会把 FLAC 当成非 FLAC，母带实测被回显成 320k。
+				const delivered = quality.deliveredTier('flac', asked || 'flac', Object.assign({flac: true}, song))
+				song.level = CLIENT_LEVEL_OF_QUALITY[delivered] || 'lossless'
 			}
 		}
 		if (!song.level && song.codec === 'flac') {
@@ -156,8 +219,18 @@ const check = (url, duration, trace) => {
 	})
 	.catch(() => {
 		if (response && typeof response.destroy === 'function') response.destroy()
-		// 取链失败也把请求档位作为兜底 level 留下，避免 hook 回退成 standard
-		if (!song.level && wantedLevel) song.level = wantedLevel
+		// 探测失败不再用请求档位兜底：只按 URL 后缀给保守档位，宁可显示
+		// 无损也不把未知文件标成 hires/master 造成假“切档成功”。
+		if (!song.level && song.url) {
+			if (/\.flac(?:[?#]|$)/i.test(song.url)) song.level = 'lossless'
+			else if (song.size && duration > 0) {
+				const seconds = duration > 1000 ? duration / 1000 : duration
+				const kbps = Math.round(song.size * 8 / seconds / 1000)
+				if (kbps >= 320) song.level = '320k'
+				else if (kbps >= 192) song.level = '192k'
+				else if (kbps > 0) song.level = '128k'
+			}
+		}
 	})
 	.then(() => {
 		if (timer) clearTimeout(timer)
@@ -219,3 +292,5 @@ const decode = buffer => {
 }
 
 module.exports = match
+module.exports.check = check
+module.exports.fromDetailed = fromDetailed

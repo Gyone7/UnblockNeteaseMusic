@@ -127,6 +127,35 @@ test('patches the account vip flag', () => {
 	assert.equal(cvip.profile.vipType, 11)
 })
 
+test('patches front/vip/info without userId from the same batch account', () => {
+	const body = {
+		'/api/music-vip-membership/front/vip/info': {
+			message: '成功',
+			data: {
+				redVipLevel: 3,
+				redVipAnnualCount: -1,
+				musicPackage: {vipCode: 220, expireTime: 1780415999000},
+				associator: {vipCode: 100, expireTime: 1780415999000},
+				redplus: {vipCode: 300, expireTime: 1753199999000},
+			},
+		},
+		'/api/nuser/account/get': {
+			code: 200,
+			account: {id: 541801533, userId: 541801533, vipType: 0},
+			profile: {userId: 541801533, vipType: 0},
+		},
+	}
+	assert.equal(vip.applyLocalVip(body, '/api/batch', {mode: 'svip', uids: []}), true)
+	const info = body['/api/music-vip-membership/front/vip/info'].data
+	assert.equal(info.userId, 541801533)
+	assert.equal(info.redVipLevel, 8)
+	assert.equal(info.redVipAnnualCount, 1)
+	assert.equal(info.associator.rights, true)
+	assert.equal(info.musicPackage.vipCode, 230)
+	assert.equal(info.redplus.rights, true)
+	assert.equal(body['/api/nuser/account/get'].profile.vipType, 100)
+})
+
 test('patches account vip type with an svip badge', () => {
 	const account = {profile: {userId: 7, vipType: 0, vipRights: {redplus: {rights: true}}}}
 	vip.applyLocalVip(account, '/api/nuser/account/get', {mode: 'svip', uids: []})
@@ -167,9 +196,9 @@ test('records the owner from vip info and patches that user detail', () => {
 
 test('sets the retained high-quality capability bits and clears the trial and removed bits', () => {
 	const qualityBits =
-		(1 << 12) | (1 << 14) | (1 << 16) | (1 << 17)
+		(1 << 12) | (1 << 14) | (1 << 16)
 	const removedBits =
-		(1 << 18) | (1 << 21)
+		(1 << 17) | (1 << 18) | (1 << 21)
 	const item = {
 		flag: 3638276, // 含试听位和歌曲的高音质能力位
 		pl: 320000, dl: 320000, plLevel: 'exhigh', dlLevel: 'exhigh',
@@ -199,7 +228,8 @@ test('hides the Hi-Res capability bit without removing Master', () => {
 	// maxbr 只抬到母带 4999000：5999000 会让客户端菜单重新渲染出已退役的
 	// “沉浸环绕声”，而这一档没有音源能交付。
 	assert.equal(item.maxbr, 4999000)
-	// sky(18) / vivid(21) 能力位必须清掉，菜单只留能真正交付的档位。
+	// sky(18) / vivid(21) / 臻音(17) 能力位必须清掉，菜单只留能真正交付的档位。
+	assert.equal(item.flag & (1 << 17), 0)
 	assert.equal(item.flag & (1 << 18), 0)
 	assert.equal(item.flag & (1 << 21), 0)
 })
@@ -267,4 +297,51 @@ test('reads the member tier from ENABLE_LOCAL_VIP', () => {
 		if (previous === undefined) delete process.env.ENABLE_LOCAL_VIP
 		else process.env.ENABLE_LOCAL_VIP = previous
 	}
+})
+
+test('synthesized account carries the real uid in both account and profile', () => {
+	const body = vip.synthesizeResponse('/api/nuser/account/get', {mode: 'svip', uids: [], ownerUid: 10001})
+	assert.equal(body.code, 200)
+	assert.equal(body.account.id, 10001)
+	assert.equal(body.account.userId, 10001)
+	assert.equal(body.account.vipType, 100)
+	assert.equal(body.profile.userId, 10001)
+	assert.equal(body.profile.vipType, 100)
+	assert.equal(body.profile.vipRights.redplus.rights, true)
+})
+
+test('synthesized vip info never falls back to uid 0', () => {
+	assert.equal(vip.synthesizeResponse('/api/music-vip-membership/client/vip/info', {mode: 'svip', uids: [], ownerUid: 0}), null)
+	assert.equal(vip.synthesizeResponse('/api/nuser/account/get', {mode: 'svip', uids: [], ownerUid: 0}), null)
+	assert.equal(vip.synthesizeResponse('/api/v1/user/detail/123', {mode: 'svip', uids: [], ownerUid: 0}), null)
+	// 路径里的 uid 与当前登录 uid 不一致时也不能合成。
+	assert.equal(vip.synthesizeResponse('/api/v1/user/detail/123', {mode: 'svip', uids: [], ownerUid: 10001}), null)
+	assert.equal(vip.synthesizeResponse('/api/v1/user/detail/10001', {mode: 'svip', uids: [], ownerUid: 10001}).profile.userId, 10001)
+})
+
+test('batch synthesis returns only the VIP sub-responses it can build', () => {
+	const batch = vip.synthesizeResponse('/batch', {
+		mode: 'svip',
+		uids: [],
+		ownerUid: 10001,
+		param: {
+			'/api/nuser/account/get': {e_r: true},
+			'/api/music-vip-membership/client/vip/info': {e_r: true},
+			'/api/v3/playlist/detail': {id: 123},
+		},
+	})
+	assert.ok(batch)
+	assert.equal(batch['/api/nuser/account/get'].profile.userId, 10001)
+	assert.equal(batch['/api/music-vip-membership/client/vip/info'].data.userId, 10001)
+	assert.equal(batch['/api/v3/playlist/detail'], undefined)
+	// 没有任何可合成的 VIP 子路径时返回 null，避免给客户端一个空 batch。
+	assert.equal(vip.synthesizeResponse('/batch', {
+		mode: 'svip', uids: [], ownerUid: 10001, param: {'/api/v3/playlist/detail': {id: 123}},
+	}), null)
+})
+
+test('a per-login owner hint keeps another account detail untouched', () => {
+	const other = {profile: {userId: 20002, vipType: 0}}
+	assert.equal(vip.applyLocalVip(other, '/api/v1/user/detail/20002', {mode: 'svip', uids: [], ownerUid: 10001}), false)
+	assert.equal(other.profile.vipType, 0)
 })

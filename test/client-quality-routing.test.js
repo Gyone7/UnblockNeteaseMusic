@@ -66,14 +66,15 @@ test('客户端每个档位都从自己的精确阶梯开始，不二次升级',
 	fs.writeFileSync(path.join(dir, 'all-quality.js'), '// test source\n')
 	const calls = []
 	const provider = loadProvider(t, {
-		'all-quality.js': { platforms: { wy: { qualitys: ['master', 'hires', 'flac24bit', 'flac', '320k', 'jyeffect', 'sky', 'vivid', 'atmos', 'atmos_plus'] } } },
+		'all-quality.js': { platforms: { wy: { qualitys: ['master', 'hires', 'flac24bit', 'flac', '320k', 'sky', 'vivid', 'atmos', 'atmos_plus'] } } },
 	}, async (context, platform, quality) => {
 		calls.push(quality)
 		return { url: `https://cdn.example/${quality}`, platform, quality }
 	})
 	const cases = [
 		['jymaster', 'master'], ['hires', 'hires'], ['lossless', 'flac'],
-		['jyeffect', 'jyeffect'], ['sky', 'sky'], ['vivid', 'vivid'],
+		// 已下线的臻音旧名静默归一为 hires。
+		['jyeffect', 'hires'], ['sky', 'sky'], ['vivid', 'vivid'],
 		['atmos', 'atmos'], ['atmos_plus', 'atmos_plus'], ['exhigh', '320k'],
 	]
 	for (const [level, expected] of cases) {
@@ -101,17 +102,17 @@ test('真实 FLAC 分辨率满足下一档时允许一次降级重试', async t 
 	fs.writeFileSync(path.join(dir, 'flac24.js'), '// test source\n')
 	const calls = []
 	const provider = loadProvider(t, {
-		'flac24.js': { platforms: { wy: { qualitys: ['jyeffect', 'hires'] } } },
+		'flac24.js': { platforms: { wy: { qualitys: ['hires'] } } },
 	}, async (context, platform, quality) => {
 		calls.push(quality)
-		if (quality === 'jyeffect') return {
-			error: '音质不符：空间音频要求 24bit/48kHz，实际 24bit/44100Hz FLAC',
-			quality: 'jyeffect',
+		if (quality === 'hires') return {
+			error: '音质不符：Hi-Res 要求 24bit/48kHz，实际 24bit/44100Hz FLAC',
+			quality: 'hires',
 			probe: { flac: true, bitsPerSample: 24, sampleRate: 44100 },
 		}
-		return { url: 'https://cdn.example/24bit.flac', platform, quality: 'hires' }
+		return { url: 'https://cdn.example/24bit.flac', platform, quality: 'flac24bit' }
 	})
-	const url = await provider.check({ id: 'flac24-song', name: 'song' }, { level: 'jyeffect' })
+	const url = await provider.check({ id: 'flac24-song', name: 'song' }, { level: 'hires' })
 	assert.equal(url, 'https://cdn.example/24bit.flac')
-	assert.deepEqual(calls, ['jyeffect', 'flac24bit'])
+	assert.deepEqual(calls, ['hires', 'flac24bit'])
 })

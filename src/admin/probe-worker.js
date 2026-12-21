@@ -1,3 +1,4 @@
+const { swallow } = require('../util/swallow')
 // Isolated capability probe.
 //
 // GitHub analysis executes third-party LX scripts. A script with a long
@@ -14,7 +15,7 @@ const silent = new Proxy({}, {
 })
 
 const finish = payload => {
-	try { parentPort.postMessage(payload) } catch (error) {}
+	try { parentPort.postMessage(payload) } catch (error) { swallow('admin/probe-worker.js#1', error) }
 	// Give the message one turn to flush, then leave. The runtime may keep
 	// timers/sockets from the probed script alive.
 	setTimeout(() => process.exit(0), 30).unref()
@@ -37,7 +38,7 @@ const main = async () => {
 		const platforms = {}
 		let best = null
 		let bestRank = -1
-		const rank = { '128k': 0, '320k': 1, 'flac': 2, 'flac24bit': 3, 'hires': 4, 'jymaster': 5, 'master': 6, 'jyeffect': 5, 'atmos': 5, 'atmos_plus': 5 }
+		const rank = { '128k': 0, '320k': 1, 'flac': 2, 'flac24bit': 3, 'hires': 4, 'jymaster': 5, 'master': 6, 'atmos': 5, 'atmos_plus': 5 }
 		for (const [code, info] of Object.entries(snapshot.platforms || {})) {
 			if (code === 'local') continue
 			const qualitys = (info && info.qualitys) || []

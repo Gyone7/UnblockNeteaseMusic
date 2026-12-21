@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+const { swallow } = require('./util/swallow')
 const cache = require('./cache')
 const parse = require('url').parse
 require('./provider/insure').disable = true
@@ -18,7 +19,7 @@ const distribute = (url, router) =>
 	.then(() => {
 		const route = url.pathname.slice(1).split('/').map(path => decodeURIComponent(path))
 		let pointer = router, argument = decodeURIComponent(url.query)
-		try {argument = JSON.parse(argument)} catch(e) {}
+		try {argument = JSON.parse(argument)} catch (e) { swallow('bridge.js#1', e) }
 		const miss = route.some(path => {
 			if (path in pointer) pointer = pointer[path]
 			else return true

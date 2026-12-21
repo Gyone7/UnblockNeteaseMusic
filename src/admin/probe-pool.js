@@ -1,3 +1,4 @@
+const { swallow } = require('../util/swallow')
 // Small worker pool for isolated LX script probes.
 const path = require('path')
 const { Worker } = require('worker_threads')
@@ -19,7 +20,7 @@ const spawn = task => {
 		if (settled) return
 		settled = true
 		clearTimeout(timer)
-		try { worker.terminate() } catch (error) {}
+		try { worker.terminate() } catch (error) { swallow('admin/probe-pool.js#1', error) }
 		active = Math.max(0, active - 1)
 		completed += 1
 		if (failed) task.reject(payload)

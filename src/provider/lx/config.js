@@ -10,7 +10,7 @@ const PLATFORM_NAMES = {
 }
 
 // 客户端请求的音质等级 -> LX 音源声明的音质。高音质档位保留客户端原名
-// （jymaster/jyeffect/sky/vivid），由 quality.js 的偏好顺序精确优先；音源
+// （jymaster/sky/vivid），由 quality.js 的偏好顺序精确优先；音源
 // 不支持时仍会走 qualityLadder 自动降级。英文展示名只作为兼容别名。
 const LEVEL_QUALITY = {
 	standard: '128k',
@@ -18,7 +18,6 @@ const LEVEL_QUALITY = {
 	exhigh: '320k',
 	lossless: 'flac',
 	hires: 'hires',
-	jyeffect: 'jyeffect',
 	sky: 'sky',
 	vivid: 'vivid',
 	dolby: 'atmos',
@@ -27,7 +26,14 @@ const LEVEL_QUALITY = {
 	jymaster: 'jymaster',
 	master: 'jymaster',
 	surround: 'sky',
-	spatial: 'jyeffect',
+	// 已下线的臻音 / 空间音频旧名，归一为 hires。
+	jyeffect: 'hires',
+	spatial: 'hires',
+	'spatial audio': 'hires',
+	spatial_audio: 'hires',
+	spatialaudio: 'hires',
+	spatial_effect: 'hires',
+	'spatial-audio': 'hires',
 	audio_vivid: 'vivid',
 	audiovivid: 'vivid',
 	sq: 'flac',
@@ -49,7 +55,12 @@ const qualityOf = trace => {
 }
 
 const config = trace => {
-	const platforms = appConfig.sources.platforms
+	// trace.platforms（可选）用于在线播放器“切音质不换源”：只允许当前正在交付的平台参与取链，
+	// 取不到就按质量确认窗口给出降级结果或失败回退，不再静默跳到别的平台。
+	const pinned = Array.isArray(trace && trace.platforms)
+		? Array.from(new Set(trace.platforms.map(code => String(code || '').toLowerCase()).filter(code => PLATFORM_NAMES[code])))
+		: []
+	const platforms = pinned.length ? pinned : appConfig.sources.platforms
 	let quality = null
 	// 客户端点名哪一档，就先走哪一列。immerseType=c51 只保留在日志里，
 	// 不能覆盖 level；否则客户端要 Master，路由却从 Atmos 开始。
