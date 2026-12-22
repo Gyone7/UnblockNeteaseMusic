@@ -224,7 +224,7 @@ function syncLogLimits(limits, force) {
 
 function fmtMs(ms) {
   const value = Number(ms) || 0;
-  return value >= 1000 ? (value / 1000).toFixed(2) + ' s' : value + ' ms';
+  return value >= 1000 ? (value / 1000).toFixed(1) + ' s' : Math.round(value) + ' ms';
 }
 
 function logResult(item) {
@@ -310,8 +310,7 @@ function renderLogs(data) {
   const limits = (data && data.limits) || logLimits || { max: 400, source: 300, other: 100 };
   syncLogLimits(limits);
   $('logStats').innerHTML = [
-    `累计请求 <b>${events}</b> 次`,
-    `记录 <b>${records}</b> 条${aggregated ? ` · 聚合 <b>${aggregated}</b> 组` : ''}`,
+    `请求 <b>${events}</b> 条 · 记录 <b>${records}</b>${aggregated ? ` · 聚合 <b>${aggregated}</b> 组` : ''}`,
     playback
       ? `播放取链 <b>${playback}</b> 次 · 原曲直出 <b>${playbackDirect}</b> · 外部音源 <b>${playbackSuccess}</b> · 播放失败 <b>${playbackFailed}</b>`
       : '',
@@ -321,22 +320,42 @@ function renderLogs(data) {
   ].filter(Boolean).map(text => `<span class="log-stat">${text}</span>`).join('');
 
   if (!items.length) {
-    const emptyText = {
-      source: '当前没有调用外部音源的播放请求。若“全部请求”里显示“原曲直出 / 网易原曲可用”，说明网易直接返回了可播放地址，未触发换源；“换源成功”只统计外部音源实际替换并交付的请求。',
-      playback: '还没有播放取链请求。客户端切歌/播放时会请求 /song/enhance/player/url，这里会记录每一次，包括原曲直出。',
-      success: '暂无换源成功日志。',
-      failed: '暂无换源失败日志。只有真正调用了外部音源却没取到地址的请求才会出现在这里；网易上游报错请到“上游失败”查看。',
-      upstream: '暂无上游失败日志。这里只记录从未调用外部音源的失败请求（网易 4xx/5xx、解析失败、客户端中断等）。',
-      blocked: '暂无 403 拦截日志。',
-      direct: '暂无未触发换源的请求。普通接口透传和高频轮询仍会记录，供后续分析。',
-      pending: '暂无处理中的请求。',
-      all: '还没有客户端请求日志。播放器连接代理后，歌单/搜索/播放/下载请求都会显示在这里。',
+    const emptyTitle = {
+      source: '暂无外部音源调用记录',
+      playback: '暂无播放取链请求',
+      success: '暂无换源成功日志',
+      failed: '暂无换源失败日志',
+      upstream: '暂无上游失败日志',
+      blocked: '暂无 403 拦截日志',
+      direct: '暂无未触发换源的请求',
+      pending: '暂无处理中的请求',
+      all: '还没有客户端请求日志',
     }[logFilter] || '暂无日志。';
-    const scope = [logSource && `音源「${logSource}」`, logError && `错误「${logError}」`].filter(Boolean).join(' · ');
-    const scopeText = scope
-      ? ` 当前筛选：${esc(scope)}；该筛选在当前范围没有匹配记录，可点上方标签取消。`
-      : '';
-    $('logBody').innerHTML = `<tr><td colspan="6" class="empty">${emptyText}${scopeText}</td></tr>`;
+    const emptyDesc = {
+      source: '当前没有调用外部音源的播放请求。若“全部请求”里显示“原曲直出 / 网易原曲可用”，说明网易直接返回了可播放地址，未触发换源；“换源成功”只统计外部音源实际替换并交付的请求。',
+      playback: '客户端切歌/播放时会请求 /song/enhance/player/url，这里会记录每一次，包括原曲直出。',
+      success: '外部音源实际替换并交付的请求才会记在这里。',
+      failed: '只有真正调用了外部音源却没取到地址的请求才会出现在这里；网易上游报错请到“上游失败”查看。',
+      upstream: '这里只记录从未调用外部音源的失败请求（网易 4xx/5xx、解析失败、客户端中断等）。',
+      blocked: '被 403 拦截的请求会记在这里。',
+      direct: '普通接口透传和高频轮询仍会记录，供后续分析。',
+      pending: '正在处理中的请求会记在这里。',
+      all: '播放器连接代理后，歌单/搜索/播放/下载请求都会显示在这里。',
+    }[logFilter] || '';
+    const scopeParts = [];
+    if (logQ) scopeParts.push(`关键词「${logQ}」`);
+    if (logSource) scopeParts.push(`音源「${logSource}」`);
+    if (logPlatform) scopeParts.push(`平台「${platformNameOf(logPlatform)}」`);
+    if (logQuality) scopeParts.push(`音质「${qualityLabel(logQuality)}」`);
+    if (logError) scopeParts.push(`错误「${logError}」`);
+    const filterActive = scopeParts.length > 0;
+    const scopeText = scopeParts.length ? `当前筛选：${scopeParts.map(esc).join(' · ')}` : '';
+    const body = filterActive
+      ? emptyStateHtml('没有符合当前筛选条件的日志', scopeText, '<button class="btn ghost small" id="logEmptyReset" type="button">清空筛选并查看全部</button>')
+      : emptyStateHtml(emptyTitle, emptyDesc);
+    $('logBody').innerHTML = `<tr><td colspan="6" class="empty">${body}</td></tr>`;
+    const resetBtn = $('logEmptyReset');
+    if (resetBtn) resetBtn.onclick = resetLogFilters;
     return;
   }
 
@@ -402,8 +421,8 @@ function logRowHtml(item) {
         </td>
         <td class="log-c-path" data-label="客户端接口">
           <div class="log-action" title="${esc(actionLabel)}">${esc(actionLabel)}</div>
-          <span class="log-path" title="${esc(item.path || '')}">${esc(shortPath(item.path))}</span>
-          <div class="log-subline">${esc(item.method || '')}${item.status ? ' · HTTP ' + item.status : ''}${uaLabel ? ' · ' + esc(uaLabel) : ''}</div>
+          <span class="log-path" title="${esc(item.path || '')}"><span class="log-path-text">${esc(shortPath(item.path))}</span><span class="log-path-meta">${esc(item.method || '')}${item.status ? ' · HTTP ' + item.status : ''}</span></span>
+          <div class="log-subline">${uaLabel ? esc(uaLabel) : ''}</div>
         </td>
         <td class="log-c-song${item.name || trackIds.length ? '' : ' is-empty'}" data-label="歌曲">
           <div class="log-song" title="${esc(item.name || (trackIds.length ? 'ID ' + trackIds.join(', ') : ''))}">${esc(songLabel)}</div>
@@ -424,7 +443,10 @@ function logRowHtml(item) {
           ${repeatLine}
           ${directNote ? `<div class="log-subline">${esc(directNote)}</div>` : ''}
           ${deliveryLine}
-          <div class="log-subline">${duration}${item.error ? ' · ' + esc(item.error) : ''}</div>
+          <div class="log-result-meta${item.error ? ' has-error' : ''}">
+            ${duration ? `<span class="log-duration">${esc(duration)}</span>` : ''}
+            ${item.error ? `<span class="log-error-text">${esc(item.error)}</span>` : ''}
+          </div>
         </td>
       </tr>`;
 }
@@ -522,6 +544,14 @@ async function loadLogs(silent, force) {
     }
   }
   catch (e) {
+    if (seq === logLoadSeq) {
+      const body = $('logBody');
+      if (body) {
+        body.innerHTML = `<tr><td colspan="6" class="empty">${errorStateHtml(e.message)}</td></tr>`;
+        const btn = body.querySelector('[data-retry]');
+        if (btn) retryHandlers.set(btn, () => loadLogs(false, true));
+      }
+    }
     if (!silent) toast(e.message, true);
   }
   finally {
@@ -734,7 +764,7 @@ function openLogDetail(item) {
     html += detailRow('音质', match.quality || '');
     html += detailRow('耗时', match.ms != null ? fmtMs(match.ms) : '');
     html += detailRow('尝试次数', String(match.attempts || 0));
-    if (match.cached) html += detailRow('交付方式', '成功直链缓存命中（未再次请求音源、不扣音源次数）', 'ok');
+    if (match.cached) html += detailRow('交付方式', '成功链接缓存命中（未再次请求音源、不扣音源次数）', 'ok');
     html += detailRow('目标歌曲', [item.name || match.name, item.singer || match.singer].filter(Boolean).join(' / '));
     if (match.matched) html += detailRow('实际命中', [match.matched.name, match.matched.singer, match.matched.albumName].filter(Boolean).join(' / '));
     html += detailRow('错误', match.error || '', 'err');
@@ -817,7 +847,7 @@ function legacyCopyText(text) {
   finally {
     document.body.removeChild(area);
   }
-  if (!ok) throw new Error('浏览器拒绝了复制操作');
+  if (!ok) throw new Error('浏览器拒绝了剪贴板访问（非安全上下文或权限被拒）');
 }
 
 async function copyText(text) {
@@ -826,7 +856,9 @@ async function copyText(text) {
       await navigator.clipboard.writeText(text);
       return;
     }
-    catch (e) {}
+    catch (e) {
+      // 落到兼容回退：execCommand。
+    }
   }
   legacyCopyText(text);
 }
@@ -837,7 +869,9 @@ $('logModalCopy').onclick = async () => {
     await copyText(JSON.stringify(logDetail, null, 2));
     toast('诊断包 JSON 已复制');
   }
-  catch (e) { toast('复制失败：' + (e.message || '浏览器不允许访问剪贴板'), true); }
+  catch (e) {
+    toast('复制失败：' + (e.message || '浏览器不允许访问剪贴板') + '。可手动选中详情内容复制。', true);
+  }
 };
 
 function applyLogFilters() {

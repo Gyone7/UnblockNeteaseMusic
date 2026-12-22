@@ -19,11 +19,11 @@ function openUpdateModal(item) {
   updateModalItem = item;
   const official = Boolean(item.official || item.officialAlert);
   const kindText = item.updateKind === 'page'
-    ? '更新网站页面（不是脚本直链）'
+    ? '更新网站页面（不是脚本链接）'
     : item.updateKind === 'manifest'
       ? 'JSON 更新清单（未指向可下载脚本）'
       : item.updateKind === 'script'
-        ? '音源脚本直链'
+        ? '音源脚本链接'
         : '无法识别';
   const identityWarning = canAuto && item.identityMatches === false
     ? `<div class="update-hint warn">远端脚本的 @name/@author 与本地不一致，正常更新会被拒绝；如确认要替换，请使用覆盖更新。</div>`
@@ -43,7 +43,7 @@ function openUpdateModal(item) {
       : `<div class="kv"><span class="k">版本</span><span class="v">${esc(item.version || '未知')} → ${esc(item.remoteVersion || '未知')}</span></div>`,
     `<div class="kv"><span class="k">识别类型</span><span class="v">${esc(kindText)}</span></div>`,
     `<div class="kv"><span class="k">来源</span><span class="v">${official ? '脚本 lx.updateAlert 事件（官方）' : '项目扩展 @update_url 清单'}</span></div>`,
-    `<div class="kv"><span class="k">更新方式</span><span class="v">${canAuto ? '脚本直链，可正常更新或覆盖更新，自动备份旧文件' : (item.updateKind === 'page' ? '更新网站页面，不是音源脚本直链，只能打开页面手动下载' : '没有可自动替换的脚本直链，请按来源地址手动处理')}</span></div>`,
+    `<div class="kv"><span class="k">更新方式</span><span class="v">${canAuto ? '脚本链接，可正常更新或覆盖更新，自动备份旧文件' : (item.updateKind === 'page' ? '更新网站页面，不是音源脚本链接，只能打开页面手动下载' : '没有可自动替换的脚本链接，请按来源地址手动处理')}</span></div>`,
     identityWarning,
     canAuto ? `<div class="update-mode" id="updateModePicker">
       <div class="update-mode-title">选择更新方式</div>
@@ -110,7 +110,9 @@ let updateAutoChecked = false;
 async function maybeAutoCheckUpdates() {
   if (updateAutoChecked) return;
   updateAutoChecked = true;
-  try { await checkSourceUpdates(false, true); } catch (e) {}
+  // 首屏只在后台拉取更新信息、更新音源卡片上的“可更新”徽标，不自动弹窗打断主任务；
+  // 需要查看更新时可在音源管理点“检查更新”，或在音源详情里点“检查更新”。
+  try { await checkSourceUpdates(false, false); } catch (e) {}
 }
 
 async function openUpdateForSource(name) {  let item = sourceUpdates[name];
@@ -288,7 +290,11 @@ $('srcBulkClearBtn').onclick = () => {
 $('srcBulkDisableBtn').onclick = async () => {
   if (!pickedSources.size) { toast('先勾选要停用的音源', true); return; }
   const names = Array.from(pickedSources);
+  const btn = $('srcBulkDisableBtn');
+  const originalText = btn.textContent;
   if (!await confirmDialog(`停用选中的 ${names.length} 个音源？`, { title: '批量停用', message: '文件会移到 .disabled/，可随时恢复。', okText: '停用' })) return;
+  btn.disabled = true;
+  btn.textContent = '处理中…';
   try {
     const result = await api('/api/sources/disable', {
       method: 'POST',
@@ -301,12 +307,17 @@ $('srcBulkDisableBtn').onclick = async () => {
     sourcePickAnchor = null;
     await loadState();
   } catch (e) { toast(e.message, true); }
+  finally { btn.disabled = false; btn.textContent = originalText; }
 };
 
 $('srcBulkDeleteBtn').onclick = async () => {
   if (!pickedSources.size) { toast('先勾选要删除的音源', true); return; }
   const names = Array.from(pickedSources);
+  const btn = $('srcBulkDeleteBtn');
+  const originalText = btn.textContent;
   if (!await confirmDialog(`删除选中的 ${names.length} 个音源？`, { title: '批量删除', message: '文件会被直接删除，无法恢复。', danger: true, okText: '删除' })) return;
+  btn.disabled = true;
+  btn.textContent = '处理中…';
   try {
     const result = await api('/api/sources/delete-batch', {
       method: 'POST',
@@ -319,13 +330,14 @@ $('srcBulkDeleteBtn').onclick = async () => {
     sourcePickAnchor = null;
     await loadState();
   } catch (e) { toast(e.message, true); }
+  finally { btn.disabled = false; btn.textContent = originalText; }
 };
 
 $('runtimeResetAllBtn').onclick = async () => {
-  if (!await confirmDialog('清空所有“音源×平台×音质”的列尾记录和失败计数？', { title: '重置路由记录', okText: '清空' })) return;
+  if (!await confirmDialog('清空所有“音源×平台×音质”的失败记录和失败计数？', { title: '重置路由记录', okText: '清空' })) return;
   try {
     await api('/api/cells/reset', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-    toast('已清空所有列尾记录');
+    toast('已清空所有失败记录');
     await loadState();
   } catch (e) { toast(e.message, true); }
 };
@@ -630,15 +642,12 @@ function renderRoutingColumns() {
   }
   const shortSource = label => {
     const seq = /^(.*) (#\d+)$/.exec(label);
-    const base = seq ? seq[1] : label;
-    let short = base
-      .replace(/[（(][^）)]*[）)]/g, '')
-      .replace(/\[[^\]]*\]/g, '')
-      .replace(/(聚合音源|音源|赞助版|公益版|永久|客户端)/g, '')
-      .trim();
-    if (!short) short = base;
-    if (short.length > 8) short = `${short.slice(0, 7)}…`;
-    return seq ? `${short}${seq[2]}` : short;
+    const base = (seq ? seq[1] : label).trim();
+    const seqSuffix = seq ? seq[2] : '';
+    let out = base;
+    // 不剥离括号/方括号内的平台与版本注释；超长时保留首尾关键段，消序号 #n 强制留在末尾。
+    if (out.length > 10) out = `${out.slice(0, 6)}…${out.slice(-3)}`;
+    return seqSuffix ? `${out}${seqSuffix}` : out;
   };
   // 固定保留 5 个客户端音质列：即使某个档位暂时没有音源声明，也显示空列，
   // 避免用户以为“客户端菜单里的 Hi-Res/超清母带消失了”。
@@ -659,10 +668,10 @@ function renderRoutingColumns() {
       const failed = failedAt.has(cell.key);
       const count = failureCount.get(cell.key) || 0;
       const lastOk = Number(successAt.get(cell.key)) || 0;
-      const tail = failed ? `已排到列尾${count ? `（连续失败 ${count} 次）` : ''}` : (lastOk ? '最近成功，排在本列前排' : '本列前排');
+      const tail = failed ? `已排到末尾${count ? `（连续失败 ${count} 次）` : ''}` : (lastOk ? '最近成功，排在本列前排' : '本列前排');
       const sourceNote = cell.label === cell.source ? '' : `（${cell.source}）`;
       const title = `${cell.label}${sourceNote} · ${platformNameOf(cell.platform)} · ${qualityLabel(column.quality)} · 第 ${r + 1} 顺位；${tail}`;
-      return `<td><span class="rt-chip${failed ? ' tail' : ''}" title="${esc(title)}">${esc(shortSource(cell.label))}<b>${esc(platformShortNameOf(cell.platform))}</b></span></td>`;
+      return `<td><span class="rt-chip${failed ? ' tail' : ''}" data-rt-source="${esc(cell.source)}" title="${esc(title)}">${esc(shortSource(cell.label))}<b>${esc(platformShortNameOf(cell.platform))}</b></span></td>`;
     }).join('');
     rows.push(`<tr><th class="rt-rownum">${r + 1}</th>${tds}</tr>`);
   }
@@ -705,22 +714,22 @@ function renderSwitch() {
 
   setHtmlIfChanged($('runtimeStats'), [
     { label: '参与路由', value: list.length, cls: '' },
-    { label: '列尾单元格', value: tailCells.size, cls: tailCells.size ? 'is-attention' : '' },
+    { label: '失败记录', value: tailCells.size, cls: tailCells.size ? 'is-attention' : '' },
     { label: '涉及音源', value: affected, cls: affected ? 'is-attention' : '' },
-    { label: '直链缓存', value: fmtDuration((state.runtimeConfig || {}).urlCacheTtlMs || 300000), cls: '' },
+    { label: '链接缓存', value: fmtDuration((state.runtimeConfig || {}).urlCacheTtlMs || 300000), cls: '' },
   ].map(item => `<div class="stat ${item.cls}"><span>${item.label}</span><b>${item.value}</b></div>`).join(''));
 
   const filters = [
     { key: 'all', label: '全部音源', count: list.length },
-    { key: 'banned', label: '有列尾', count: list.filter(s => (cellsBySource.get(s.name) || []).length).length },
-    { key: 'healthy', label: '无列尾', count: list.filter(s => !(cellsBySource.get(s.name) || []).length).length },
+    { key: 'banned', label: '有失败记录', count: list.filter(s => (cellsBySource.get(s.name) || []).length).length },
+    { key: 'healthy', label: '无失败记录', count: list.filter(s => !(cellsBySource.get(s.name) || []).length).length },
   ];
   setHtmlIfChanged($('runtimeSummary'), filters.map(item =>
     `<button type="button" class="runtime-pill filter${runtimeFilter === item.key ? ' active' : ''}" data-rfilter="${item.key}" aria-pressed="${runtimeFilter === item.key ? 'true' : 'false'}">${item.label} <b>${item.count}</b></button>`
   ).join(''));
 
   if (!list.length) {
-    setHtmlKeepingScroll(wrap, '<div class="runtime-empty">还没有音源，请先在“音源管理”导入音源脚本。</div>');
+    setHtmlKeepingScroll(wrap, emptyStateHtml('还没有音源', '先在「音源管理」导入音源脚本，再回到这里查看取链与失败记录。'));
     return;
   }
 
@@ -731,7 +740,7 @@ function renderSwitch() {
     return true;
   });
   if (!visible.length) {
-    setHtmlKeepingScroll(wrap, '<div class="runtime-empty">当前筛选没有匹配的音源，点“全部音源”恢复。</div>');
+    setHtmlKeepingScroll(wrap, emptyStateHtml('当前筛选没有匹配的音源', '点「全部音源」即可恢复显示。'));
   }
   else {
     const rows = visible.map(s => {
@@ -762,14 +771,14 @@ function renderSwitch() {
 
       const platformBadges = groupedPairs.map(([platform, items]) => {
         const hint = items.map(item => qualityLabel(item.quality)
-          + (item.failures ? ` 连续失败 ${item.failures}/${limit}，已排到列尾` : ' 已排到列尾')).join('；');
+          + (item.failures ? ` 连续失败 ${item.failures}/${limit}，已排到末尾` : ' 已排到末尾')).join('；');
         return `<span class="rt-platform-badge warn" title="${esc(platformNameOf(platform) + '：' + hint)}">${esc(platformShortNameOf(platform))}<b>${items.length}</b></span>`;
       }).join('');
 
       const health = sourceCells.length
         ? `<div class="rt-ban-summary">
             <div class="rt-ban-line">
-              <span class="rt-ban-number"><b>${sourceCells.length}</b> 个列尾单元格</span>
+              <span class="rt-ban-number"><b>${sourceCells.length}</b> 个失败记录</span>
               <span class="rt-note">${sourceCells.length} 条失败记录</span>
               <button type="button" class="rt-detail-toggle" data-rtoggle="${esc(s.name)}" aria-expanded="${expanded}">${expanded ? '收起' : '详情'}<i>${expanded ? '▴' : '▾'}</i></button>
             </div>
@@ -783,22 +792,22 @@ function renderSwitch() {
           <div class="ban-chips">${items.map(item => `
             <button type="button" class="ban-pair warn" data-rprobe-pair data-source="${esc(s.name)}" data-platform="${esc(platform)}" data-quality="${esc(item.quality)}" title="${esc(`点击探测：${platformNameOf(platform)} / ${qualityLabel(item.quality)}`)}">
               <span class="bp-quality">${esc(qualityLabel(item.quality))}</span>
-              <small>${item.failures ? `连续 ${item.failures}/${limit}，已排到列尾` : '已排到列尾'}</small>
+              <small>${item.failures ? `连续 ${item.failures}/${limit}，已排到末尾` : '已排到末尾'}</small>
             </button>`).join('')}</div>
           <button type="button" class="btn ghost small rt-platform-reset" data-rreset-platform data-source="${esc(s.name)}" data-platform="${esc(platform)}">清空平台记录</button>
         </div>`).join('');
       const detail = sourceCells.length ? `
         <div class="rt-detail" ${expanded ? '' : 'hidden'}>
           <div class="rt-platforms">${detailRows}</div>
-          <p class="rt-detail-hint">点击音质标签探测该单元格是否可用；探测只验证当前状态，不改变列尾顺序。要让整列恢复原序，点“清空记录”。</p>
+          <p class="rt-detail-hint">点击音质标签探测该单元格是否可用；探测只验证当前状态，不改变失败记录的先后顺序。要让整列恢复原序，点“清空记录”。</p>
         </div>` : '';
 
       const actions = sourceCells.length
-        ? `<button type="button" class="btn ghost small" data-rprobe-source="${esc(s.name)}" title="逐个探测该音源当前排在列尾的单元格">探测列尾单元格</button>
-           <button type="button" class="btn ghost small" data-ract="reset" data-name="${esc(s.name)}" title="清空该音源所有列尾记录">清空记录</button>`
+        ? `<button type="button" class="btn ghost small" data-rprobe-source="${esc(s.name)}" title="逐个探测该音源当前排在末尾的失败记录">探测失败记录</button>
+           <button type="button" class="btn ghost small" data-ract="reset" data-name="${esc(s.name)}" title="清空该音源所有失败记录">清空记录</button>`
         : '';
       return `
-        <div class="runtime-item${sourceCells.length ? ' has-ban' : ''}${expanded ? ' expanded' : ''}">
+        <div class="runtime-item${sourceCells.length ? ' has-ban' : ''}${expanded ? ' expanded' : ''}" data-rt-source="${esc(s.name)}">
           <div class="runtime-name rt-source">
             <span class="nm" title="${esc(s.name)}">${esc(s.displayName || s.name)}</span>
             ${runtimeBadge(r)}
@@ -813,18 +822,18 @@ function renderSwitch() {
             <span>${rate == null ? '无样本' : `${r.successes || 0} 成功 / ${r.failures || 0} 失败`}</span>
           </div>
           <div class="rt-cell rt-latency" data-label="耗时"><b>${r.avgLatencyMs ? fmtDuration(r.avgLatencyMs) : '—'}</b></div>
-          <div class="rt-cell rt-last" data-label="最近活动"><b>${last ? `${logDay(last)} ${logClock(last).slice(0, 5)}` : '—'}</b></div>
-          <div class="rt-cell rt-health" data-label="列尾概览">${health}</div>
+          <div class="rt-cell rt-last" data-label="最近活动"><b>${last ? fmtTime(last) : '—'}</b></div>
+          <div class="rt-cell rt-health" data-label="失败概览">${health}</div>
           <div class="rt-actions">${actions}</div>
           ${detail}
         </div>`;
     }).join('');
     setHtmlKeepingScroll(wrap, `<div class="runtime-head">
-      <span>音源</span><span>评分</span><span>成功率</span><span>耗时</span><span>最近活动</span><span>列尾概览</span><span>操作</span>
+      <span>音源</span><span>评分</span><span>成功率</span><span>耗时</span><span>最近活动</span><span>失败概览</span><span>操作</span>
     </div>` + rows);
   }
 
   const probe = state.qualityProbe || {};
-  setHtmlIfChanged($('switchHint'), `取链严格按音质列推进：客户端请求哪一档，就只在该档这一列里尝试；同列可并发取链，先拿到先交付，成功的格子排到前面，失败的格子只排到本列最后，下次请求仍会参与、不做任何跨请求封禁。整列都取不到，才进入下一档。后台探测${probe.enabled === false ? '已关闭' : `每 ${fmtDuration(probe.intervalMs || 300000)} 跑 ${probe.batch || 3} 个单元格`}。直链缓存 <b>${fmtDuration((state.runtimeConfig || {}).urlCacheTtlMs || 300000)}</b>。`);
+  setHtmlIfChanged($('switchHint'), `请求哪一档就只在该档列内尝试；成功格子排前面，失败格子只排到本列最后，下次请求仍参与。后台探测${probe.enabled === false ? '已关闭' : `每 ${fmtDuration(probe.intervalMs || 300000)} 跑 ${probe.batch || 3} 个单元格`}，链接缓存 <b>${fmtDuration((state.runtimeConfig || {}).urlCacheTtlMs || 300000)}</b>。`);
 }
 

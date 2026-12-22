@@ -10,8 +10,8 @@
 <meta name="theme-color" content="#f1f0eb" />
 <title>UnblockNeteaseMusic 管理后台</title>
 <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml" />
-<link rel="stylesheet" href="/assets/admin.css?v=20261218d">
-<link rel="stylesheet" href="/assets/design-system.css?v=20261218a">
+<link rel="stylesheet" href="/assets/admin.css?v=20261222a">
+<link rel="stylesheet" href="/assets/design-system.css?v=20261222a">
 <script>
   // Apply the stored theme before the first paint so a dark-mode reload never
   // flashes a white canvas. The value is re-applied after load by the switcher.
@@ -72,7 +72,7 @@
     <header class="view-head manage-head">
       <div>
         <h1>音源管理</h1>
-        <p>导入后自动解析能力并体检；连续两轮全部失败会自动移到停用区，健康度自动影响后续调度。</p>
+        <p>导入后自动解析能力并体检；连续失败会移入停用区，健康度影响调度。</p>
       </div>
       <div class="row">
         <button class="btn ghost" id="openOnlineBtn">在线音源</button>
@@ -80,11 +80,28 @@
       </div>
     </header>
 
+    <div class="health-overview" id="healthOverview" role="status" aria-live="polite"></div>
     <div class="manage-stats" id="sourceSummary" aria-live="polite">
-      <div class="stat"><span>可用音源</span><b id="statAvailable">—</b></div>
-      <div class="stat"><span>已测试</span><b id="statTested">—</b></div>
-      <div class="stat"><span>列尾单元格</span><b id="statCooling">—</b></div>
-      <div class="stat"><span>已停用</span><b id="statDisabled">—</b></div>
+      <div class="stat">
+        <span>可用音源</span>
+        <b id="statAvailable">—</b>
+        <small class="stat-note" id="statAvailableNote"></small>
+      </div>
+      <div class="stat">
+        <span>已测试</span>
+        <b id="statTested">—</b>
+        <small class="stat-note" id="statTestedNote"></small>
+      </div>
+      <div class="stat">
+        <span>失败记录</span>
+        <b id="statCooling">—</b>
+        <small class="stat-note" id="statCoolingNote">失败过、已排到各音质列末尾的候选，下次请求先试同列其他单元格</small>
+      </div>
+      <div class="stat">
+        <span>已停用</span>
+        <b id="statDisabled">—</b>
+        <small class="stat-note" id="statDisabledNote"></small>
+      </div>
     </div>
 
     <div class="card source-library">
@@ -194,6 +211,7 @@
       <div class="test-result-head">
         <h2>测试结果</h2>
         <div class="test-result-tools">
+          <span class="test-scroll-hint">左右滑动查看更多音质列</span>
           <span class="test-result-count" id="testResultCount" aria-live="polite"></span>
         </div>
       </div>
@@ -204,7 +222,9 @@
             <tr><th class="tm-source">音源</th><th class="tm-platform">平台</th><th>音质（开始测试后按音质展开）</th></tr>
           </thead>
           <tbody id="resultBody">
-            <tr><td colspan="3" class="empty">暂无结果，点击“开始测试”。</td></tr>
+            <tr class="skeleton-row"><td><span class="skeleton-bar" style="width:55%"></span></td><td><span class="skeleton-bar" style="width:38%"></span></td><td><span class="skeleton-bar" style="width:30%"></span></td></tr>
+            <tr class="skeleton-row"><td><span class="skeleton-bar" style="width:48%"></span></td><td><span class="skeleton-bar" style="width:42%"></span></td><td><span class="skeleton-bar" style="width:26%"></span></td></tr>
+            <tr class="skeleton-row"><td><span class="skeleton-bar" style="width:60%"></span></td><td><span class="skeleton-bar" style="width:35%"></span></td><td><span class="skeleton-bar" style="width:32%"></span></td></tr>
           </tbody>
         </table>
       </div>
@@ -216,16 +236,17 @@
   <section class="view" id="view-switch" role="tabpanel" aria-labelledby="tab-switch">
     <header class="view-head">
       <h1>取链顺序</h1>
-      <p>严格按音质列推进：请求哪一档，就只在该档这一列取链；列内按“音源 → 平台”，失败过的单元格排到列尾；整列都取不到，才降一档进入下一列。列与客户端音质菜单一一对应（标准 128K、极高 320K、无损 SQ、Hi-Res、超清母带），已退役的沉浸环绕声 / 臻音全景声不再出现在这里。</p>
+      <p>请求哪一档，就只在该档这一列取链；列内按“音源 → 平台”尝试，失败过的记录排到本列末尾，整列取不到才降一档。</p>
     </header>
     <div class="card">
       <div class="runtime-toolbar">
         <div>
           <h2>音质列与单元格</h2>
-          <p class="sub">每一列固定一个客户端音质，按顺位从上到下取链（先音源、再平台）。不支持的档位格子会在规划阶段直接过滤，不会占取链名额；当前列所有支持的候选都尝试完且没有命中后，才降级到下一档。失败过的单元格排到本列末尾并标成橙色，下次请求先试前面的单元格。“超清母带”列只挂音源声明 master / jymaster 的单元格；“Hi-Res”列只挂声明 hires 的单元格，并按 24bit/48kHz 实测核验。空列会保留并标注“暂无音源声明”，与客户端菜单始终一致。</p>
+          <p class="sub">每一列固定一个客户端音质，按顺位从上到下取链；失败过的单元格排到本列末尾并标橙，下次请求先试前面的单元格。窄屏可左右滑动查看更多音质列。</p>
         </div>
         <div class="row" style="gap:8px;align-items:center">
-          <button class="btn ghost small" id="runtimeResetAllBtn">清空列尾记录</button>
+          <span class="test-scroll-hint">左右滑动查看更多音质列</span>
+          <button class="btn ghost small" id="runtimeResetAllBtn">清空失败记录</button>
           <button class="btn ghost small" id="refreshRuntime">刷新状态</button>
         </div>
       </div>
@@ -235,7 +256,7 @@
       <div class="runtime-toolbar">
         <div>
           <h2>音源明细</h2>
-          <p class="sub">按音源查看成功率与列尾单元格；展开后可单独探测或清空某个单元格的记录。</p>
+          <p class="sub">按音源查看成功率与失败记录；展开后可单独探测或清空某个记录。</p>
         </div>
         <div class="row" style="gap:8px;align-items:center">
           <button class="btn ghost small" id="runtimeExpandAllBtn">展开全部</button>
@@ -260,11 +281,15 @@
           <h2>请求概览与筛选</h2>
           <p class="sub">按音源、平台、音质和错误类型定位请求。列表自动刷新，点击任意一行查看失败归因、尝试链和完整参数。</p>
         </div>
-        <div class="row">
-          <button class="btn ghost small" id="refreshLogs">刷新</button>
-          <button class="btn ghost small" id="toggleLogPause">暂停刷新</button>
-          <button class="btn ghost small" id="exportLogCsv">导出 CSV</button>
-          <button class="btn ghost small" id="exportLogJson">导出 JSON</button>
+        <div class="row log-toolbar-actions">
+          <span class="log-action-group">
+            <button class="btn ghost small" id="refreshLogs">刷新</button>
+            <button class="btn ghost small" id="toggleLogPause">暂停刷新</button>
+          </span>
+          <span class="log-action-group secondary">
+            <button class="btn ghost small secondary" id="exportLogCsv">导出 CSV</button>
+            <button class="btn ghost small secondary" id="exportLogJson">导出 JSON</button>
+          </span>
           <span class="toolbar-sep" aria-hidden="true"></span>
           <button class="btn danger small" id="clearLogs">清空日志</button>
         </div>
@@ -289,6 +314,7 @@
           </details>
         </div>
       </details>
+      <div class="log-filters" id="logFilters"></div>
       <div class="log-search">
         <input type="search" id="logSearch" placeholder="搜索歌名 / 歌手 / 音源 / 错误 / RID" aria-label="搜索日志" />
         <select id="logSourceFilter" aria-label="按音源筛选"><option value="">全部音源</option></select>
@@ -298,11 +324,10 @@
         <button type="button" class="btn ghost small" id="applyLogFilters">搜索</button>
         <button type="button" class="btn ghost small" id="resetLogFilters">重置</button>
       </div>
-      <div class="log-filters" id="logFilters"></div>
       <div class="table-wrap" tabindex="0" role="region" aria-label="请求日志，可滚动">
         <table class="res log-table">
           <colgroup>
-            <col style="width:11%" /><col style="width:21%" /><col style="width:23%" /><col style="width:19%" /><col style="width:11%" /><col style="width:15%" />
+            <col style="width:10%" /><col style="width:24%" /><col style="width:23%" /><col style="width:18%" /><col style="width:12%" /><col style="width:13%" />
           </colgroup>
           <thead>
             <tr>
@@ -343,7 +368,7 @@
       </div>
       <div id="importUrlPane" hidden>
         <div class="field">
-          <label for="urlInput">音源直链（每行一个）</label>
+          <label for="urlInput">音源脚本链接（每行一个）</label>
           <textarea id="urlInput" placeholder="https://example.com/source.js"></textarea>
         </div>
         <button class="btn primary" id="importUrlBtn">从链接导入</button>
@@ -389,7 +414,12 @@
       <button class="x" type="button" data-close="onlineModalMask" aria-label="关闭">×</button>
     </div>
     <div class="modal-body">
-      <div class="gh-section">
+      <nav class="online-nav" aria-label="在线音源分区导航">
+        <button type="button" class="online-nav-btn" data-online-nav="ghaSection1">1. 自动检索</button>
+        <button type="button" class="online-nav-btn" data-online-nav="ghaSection2">2. 已记录仓库</button>
+        <button type="button" class="online-nav-btn" data-online-nav="ghaSection3">3. 精选源站</button>
+      </nav>
+      <div class="gh-section" id="ghaSection1">
         <div class="runtime-toolbar">
           <div>
             <h3>1. 自动检索</h3>
@@ -424,7 +454,7 @@
         </div>
         <div class="gha-imported" id="ghaImported"></div>
       </div>
-      <div class="gh-section">
+      <div class="gh-section" id="ghaSection2">
         <div class="runtime-toolbar">
           <div>
             <h3>2. 已记录仓库</h3>
@@ -439,7 +469,7 @@
         <div class="status-line" id="ghaRepoStatus" role="status" aria-live="polite"></div>
         <div id="ghaRepos"></div>
       </div>
-      <div class="gh-section">
+      <div class="gh-section" id="ghaSection3">
         <div class="runtime-toolbar">
           <div>
             <h3>3. 精选源站</h3>
@@ -518,8 +548,8 @@
     </div>
     <div class="modal-body" id="mBody"></div>
     <div class="modal-foot">
-      <button class="btn ghost small" id="mCopy">复制直链</button>
-      <a class="btn ghost small" id="mOpen" target="_blank" rel="noopener">打开直链 ↗</a>
+      <button class="btn ghost small" id="mCopy">复制链接</button>
+      <a class="btn ghost small" id="mOpen" target="_blank" rel="noopener">打开链接 ↗</a>
     </div>
   </div>
 </div>
@@ -585,11 +615,11 @@
   </div>
 </div>
 
-<script src="/assets/js/00-core.js?v=20261218a" defer></script>
-<script src="/assets/js/10-github.js?v=20261218a" defer></script>
-<script src="/assets/js/20-updates.js?v=20261218a" defer></script>
-<script src="/assets/js/30-logs.js?v=20261218a" defer></script>
-<script src="/assets/js/40-test.js?v=20261218a" defer></script>
+<script src="/assets/js/00-core.js?v=20261222a" defer></script>
+<script src="/assets/js/10-github.js?v=20261222a" defer></script>
+<script src="/assets/js/20-updates.js?v=20261222a" defer></script>
+<script src="/assets/js/30-logs.js?v=20261222a" defer></script>
+<script src="/assets/js/40-test.js?v=20261222a" defer></script>
 </body>
 </html>
 

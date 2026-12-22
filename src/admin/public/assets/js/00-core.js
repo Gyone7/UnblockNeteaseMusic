@@ -29,6 +29,12 @@ const returnTargetOf = layer => {
   const target = fallbackTarget && fallbackTarget.isConnected ? fallbackTarget : layerReturnFocus.get(layer);
   return target && target.isConnected ? target : null;
 };
+// 元素仍在文档内且不在任何 inert 子树里，否则 focus() 会静默失败。
+const returnTargetAccessible = el => Boolean(el && el.isConnected && !el.closest('[inert]'));
+const firstFocusableIn = root => {
+  if (!root || typeof root.querySelectorAll !== 'function') return null;
+  return focusableIn(root)[0] || null;
+};
 const layerObserver = new MutationObserver(records => {
   const closedTargets = [];
   for (const record of records) {
@@ -47,10 +53,16 @@ const layerObserver = new MutationObserver(records => {
   syncLayerIsolation();
   const top = activeLayer();
   const returnTarget = closedTargets.find(item => item && (!top || top.contains(item)));
-  if (returnTarget) returnTarget.focus();
+  if (returnTarget && returnTargetAccessible(returnTarget)) returnTarget.focus();
   else if (top && !top.contains(document.activeElement)) {
     const first = focusableIn(top)[0];
     if (first) first.focus();
+  }
+  else if (!top) {
+    // 触发元素已被刷新重建或仍在 inert 子树时，回退到主内容区第一个可聚焦元素，
+    // 避免键盘用户关闭弹层后焦点落到 body 丢失位置。
+    const first = firstFocusableIn($('mainContent'));
+    if (first && document.activeElement !== first) first.focus();
   }
 });
 layerElements.forEach(layer => {
@@ -120,10 +132,38 @@ initTheme();
 
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmtSize = n => { if (!n) return '—'; const u = ['B','KB','MB','GB']; let i = 0, v = n; while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; } return v.toFixed(v >= 100 || i === 0 ? 0 : 1) + ' ' + u[i]; };
-const fmtTime = ms => { if (!ms) return '—'; const d = new Date(ms); return d.toLocaleString('zh-CN', { hour12: false }); };
+
+// D-15 统一空态 / 错误态：主文案 + 次文案；错误态带「重试」。
+const retryHandlers = new WeakMap();
+function emptyStateHtml(title, desc, actionHtml) {
+  return `<div class="state-empty"><div class="state-empty-title">${esc(title)}</div>${desc ? `<div class="state-empty-desc">${esc(desc)}</div>` : ''}${actionHtml || ''}</div>`;
+}
+function errorStateHtml(message) {
+  return `<div class="state-error"><div class="state-error-title">暂时没能加载内容</div><div class="state-error-desc">${esc(message || '网络或服务暂时不可用，请稍后重试。')}</div><button type="button" class="btn ghost small" data-retry>重试</button></div>`;
+}
+function mountErrorState(container, message, retryFn) {
+  if (!container) return;
+  container.innerHTML = errorStateHtml(message);
+  const btn = container.querySelector('[data-retry]');
+  if (btn && typeof retryFn === 'function') retryHandlers.set(btn, retryFn);
+}
+document.addEventListener('click', event => {
+  const btn = event.target.closest('[data-retry]');
+  if (!btn) return;
+  const fn = retryHandlers.get(btn);
+  if (typeof fn === 'function') fn();
+});
 const pad2 = n => String(n).padStart(2, '0');
 const logClock = ms => { if (!ms) return '—'; const d = new Date(ms); return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`; };
 const logDay = ms => { if (!ms) return ''; const d = new Date(ms); return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`; };
+// 统一时间规则：当天只显示 HH:mm:ss，跨天显示 MM-DD HH:mm；列表与日志同一口径。
+const fmtTime = ms => {
+  if (!ms) return '—';
+  const d = new Date(ms);
+  const now = new Date();
+  const sameDay = d.toDateString() === now.toDateString();
+  return sameDay ? logClock(ms) : `${logDay(ms)} ${logClock(ms).slice(0, 5)}`;
+};
 const shortPath = p => {
   if (!p) return '—';
   return String(p).split('?')[0].replace(/^\/api\//, '').replace(/^song\/enhance\//, '');
@@ -749,6 +789,9 @@ async function loadState() {
       else closeSourceDrawer();
     }
   }
+  catch (e) {
+    if (seq === stateLoadSeq && sourceList) mountErrorState(sourceList, e.message, () => loadState());
+  }
   finally {
     if (seq === stateLoadSeq && sourceList) sourceList.setAttribute('aria-busy', 'false');
   }
@@ -830,6 +873,16 @@ function healthCoverage(s, h) {
   return { declared, total, skipped, partial, text: declared ? `${total}/${declared}` : null };
 }
 
+function sourceIsAttention(item) {
+  if (item.runtime && item.runtime.available === false) return true;
+  const h = item.health;
+  return Boolean(h && h.total > 0 && h.passed === 0 && h.degraded === 0);
+}
+function sourceIsFailedHealth(item) {
+  const h = item.health;
+  return Boolean(h && h.total > 0 && h.passed === 0 && h.degraded === 0);
+}
+
 function renderSourceSummary() {
   const banPayload = state.qualityBans || {};
   const failedCells = new Set(
@@ -838,19 +891,48 @@ function renderSourceSummary() {
   for (const item of (banPayload.pairs || [])) {
     if (item.consecutiveFailures > 0) failedCells.add(`${item.quality}|${item.source}|${item.platform}`);
   }
-  const affectedSources = new Set(Array.from(failedCells).map(key => key.split('|')[1]));
-  const tested = state.sources.filter(item => item.health && item.health.total > 0).length;
-  const available = state.sources.filter(item => !item.runtime || item.runtime.available !== false).length;
-  $('statAvailable').textContent = `${available}/${state.sources.length}`;
+  const sources = state.sources || [];
+  const total = sources.length;
+  const tested = sources.filter(item => item.health && item.health.total > 0).length;
+  const available = sources.filter(item => !item.runtime || item.runtime.available !== false).length;
+  const attention = sources.filter(sourceIsAttention);
+  const failedHealth = sources.filter(sourceIsFailedHealth);
+  const attentionAllFailed = attention.length > 0 && attention.every(item => sourceIsFailedHealth(item));
+  const disabled = (state.disabled || []).length;
+  const lastHealthAt = sources.reduce((max, item) => Math.max(max, Number(item.health && item.health.at) || 0), 0);
+
+  const setNote = (id, text) => { const el = $(id); if (el) el.textContent = text || ''; };
+  $('statAvailable').textContent = `${available}/${total}`;
   $('statTested').textContent = String(tested);
   $('statCooling').textContent = String(failedCells.size);
-  $('statDisabled').textContent = String((state.disabled || []).length);
-  $('statAvailable').parentElement.classList.toggle('is-attention', available < state.sources.length);
-  $('statTested').parentElement.classList.toggle('is-attention', tested < state.sources.length);
+  $('statDisabled').textContent = String(disabled);
+
+  setNote('statAvailableNote', attention.length ? `待关注 ${attention.length}` : '');
+  setNote('statTestedNote', total > tested ? `未测试 ${total - tested}` : '');
+  // 停用区可能保留了不在当前列表里的历史文件，此时 disabled > total，
+  // “停用 m / 总数”会变成不可能的比例（如 33 / 31），改用条数表达。
+  const disabledNote = disabled > total ? `停用 ${disabled} 条` : (total ? `停用 ${disabled} / ${total}` : '');
+  setNote('statDisabledNote', disabledNote);
+
+  $('statAvailable').parentElement.classList.toggle('is-attention', attention.length > 0);
+  $('statAvailable').parentElement.classList.toggle('is-danger', attentionAllFailed);
+  $('statTested').parentElement.classList.toggle('is-attention', tested < total);
   $('statCooling').parentElement.classList.toggle('is-attention', failedCells.size > 0);
   $('statCooling').title = failedCells.size
     ? `${failedCells.size} 个单元格失败过，已排到各自音质列的最后；下次请求先试同列其他单元格（不是封禁）`
     : '没有单元格失败记录，所有列都按“音源 → 平台”原序取链';
+
+  const overview = $('healthOverview');
+  if (overview) {
+    const parts = [
+      `可用 ${available}/${total}`,
+      attention.length ? `待关注 ${attention.length}` : '',
+      disabled > total ? `停用记录 ${disabled} 条` : `已停用 ${disabled}`,
+      lastHealthAt ? `最近体检 ${fmtTime(lastHealthAt)}` : '',
+    ].filter(Boolean);
+    overview.classList.toggle('has-attention', attention.length > 0);
+    overview.innerHTML = `<span class="overview-dot" aria-hidden="true"></span>${esc(parts.join(' · '))}`;
+  }
 }
 
 function sourceCapabilitySummary(s) {
@@ -861,7 +943,7 @@ function sourceCapabilitySummary(s) {
       return '<strong>解析中…</strong><small>导入后自动读取平台与音质</small>';
     }
     if (job && job.phase === 'testing') {
-      return '<strong>解析完成 · 体检中…</strong><small>正在自动验证直链</small>';
+      return '<strong>解析完成 · 体检中…</strong><small>正在自动验证链接可用性</small>';
     }
     if (job && job.phase === 'warning') {
       return '<strong>体检未通过</strong><small>等待第二轮复测</small>';
@@ -880,7 +962,11 @@ function sourceCapabilitySummary(s) {
   const labels = [...qualities]
     .sort((a, b) => qualityRank(a) - qualityRank(b))
     .map(quality => qualityMeta().label[quality] || quality);
-  return `<strong>${playable.length} 个平台</strong><small>${esc(labels.slice(-4).join(' · ') || '未声明音质')}</small>`;
+  const chips = playable.map(code => {
+    const short = typeof platformShortNameOf === 'function' ? platformShortNameOf(code) : code;
+    return `<span class="plat-chip">${esc(short)}</span>`;
+  }).join('');
+  return `<strong>${playable.length} 个平台</strong><span class="plat-chips">${chips}</span><small>${esc(labels.slice(-4).join(' · ') || '未声明音质')}</small>`;
 }
 
 function sourceTestSummary(s) {
@@ -1029,7 +1115,7 @@ function renderSources() {
   if (!state.sources.length) {
     pickedSources.clear();
     if (wrap.dataset.sourceSig !== 'empty') {
-      wrap.innerHTML = '<div class="empty" role="listitem">还没有音源。导入后会先校验脚本，再参与智能路由。<br><button class="btn primary small" data-act="open-import" style="margin-top:12px">导入第一个音源</button></div>';
+      wrap.innerHTML = emptyStateHtml('还没有音源', '导入后会先校验脚本，再参与智能路由。', '<button class="btn primary small" data-act="open-import" style="margin-top:12px">导入第一个音源</button>');
       wrap.dataset.sourceSig = 'empty';
       bindSourceRows(wrap);
     }
@@ -1037,7 +1123,7 @@ function renderSources() {
   else if (!list.length) {
     pickedSources.clear();
     if (wrap.dataset.sourceSig !== 'none') {
-      wrap.innerHTML = '<div class="empty" role="listitem">没有符合当前筛选条件的音源。</div>';
+      wrap.innerHTML = emptyStateHtml('没有符合当前筛选条件的音源', '调整筛选条件，或在「全部音源」视图下查看。');
       wrap.dataset.sourceSig = 'none';
     }
   }
@@ -1149,6 +1235,9 @@ async function startSourceTest(name, inspectFirst) {
 function openSourceDetail(name) {
   const source = state.sources.find(item => item.name === name);
   if (!source) return;
+  // 叠层互斥：打开音源抽屉前先收起其他弹窗（更新/导入/在线/去重/详情），
+  // 避免抽屉被更高 z-index 的弹窗压在下层、Esc 逐层关闭后留下“失效”的抽屉。
+  document.querySelectorAll('.modal-mask').forEach(mask => { mask.hidden = true; });
   drawerSourceName = name;
   $('sourceDrawerTitle').textContent = source.displayName || source.name;
   $('sourceDrawerFile').textContent = source.name;
@@ -1176,19 +1265,28 @@ function openSourceDetail(name) {
     sourceCells.set(key, cell);
   }
   const healthInfo = health && health.total ? healthCoverage(source, health) : null;
-  const failureText = health && Array.isArray(health.failures) && health.failures.length
-    ? health.failures.map(item => `${platformNameOf(item.platform)} / ${qualityLabel(item.quality)}：${item.error}`).join('；')
-    : '';
+  const failureLines = health && Array.isArray(health.failures) && health.failures.length
+    ? health.failures.map(item => ({
+        platform: platformNameOf(item.platform),
+        quality: qualityLabel(item.quality),
+        error: item.error || '',
+      }))
+    : [];
   const healthText = health && health.total
     ? `${(Number(health.passed) || 0) + (Number(health.degraded) || 0) === 0 ? '未通过' : (Number(health.passed) === 0 ? '降级可用' : ((health.mode === 'quick' || (healthInfo && healthInfo.partial)) ? '抽测' : '通过'))} ${health.passed}/${health.total}${health.degraded ? ` · 降级 ${health.degraded}` : ''}${healthInfo && healthInfo.partial ? ` · 覆盖 ${healthInfo.text} 个平台` : ''}`
     : '尚未测试';
   const status = [
-    ['取链规则', '严格按音质列推进：同列内按“音源 → 平台”取，整列不响应才降一档'],
     ['最近体检', healthText],
-    ...(failureText ? [['最近失败', esc(failureText)]] : []),
     ['运行评分', runtime && Number.isFinite(runtime.score) ? esc(runtime.score) : '—'],
-    ['列尾单元格', sourceCells.size ? Array.from(sourceCells.values()).map(item => `${platformNameOf(item.platform)} / ${qualityLabel(item.quality)}${item.failures ? `（连续 ${item.failures} 次）` : ''}`).join('、') : '无，全部单元格都在本列前排'],
+    ['失败记录', sourceCells.size ? Array.from(sourceCells.values()).map(item => `${platformNameOf(item.platform)} / ${qualityLabel(item.quality)}${item.failures ? `（连续 ${item.failures} 次）` : ''}`).join('、') : '无，全部单元格都在本列前排'],
   ];
+  const failureHtml = failureLines.length
+    ? `<div class="drawer-failures">${failureLines.map(line => `
+        <div class="drawer-failure">
+          <span class="df-where">${esc(line.platform)} · ${esc(line.quality)}</span>
+          <span class="df-error">${esc(line.error)}</span>
+        </div>`).join('')}</div>`
+    : '';
   const description = source.description ? `<p>${esc(source.description)}</p>` : '<p>脚本未提供描述。</p>';
   const autoJob = autoJobOf(name);
   const next = source.capabilities
@@ -1212,7 +1310,7 @@ function openSourceDetail(name) {
   drawerSignature = drawerSig;
   $('sourceDrawerBody').innerHTML = `
     <section class="drawer-section"><h4>音源信息</h4>${description}<div class="drawer-grid" style="margin-top:12px">${facts.map(([key, value]) => `<span class="k">${key}</span><span class="v">${value}</span>`).join('')}</div></section>
-    <section class="drawer-section"><h4>当前状态</h4><div class="drawer-grid">${status.map(([key, value]) => `<span class="k">${key}</span><span class="v">${value}</span>`).join('')}</div></section>
+    <section class="drawer-section"><h4>当前状态</h4><div class="drawer-grid">${status.map(([key, value]) => `<span class="k">${key}</span><span class="v">${value}</span>`).join('')}</div>${failureHtml}</section>
     <section class="drawer-section"><h4>平台与音质</h4>${sourceCapabilitiesHtml(source)}</section>
     <section class="drawer-section"><h4>建议操作</h4>${next}</section>`;
   const actions = [];
@@ -1228,6 +1326,12 @@ function openSourceDetail(name) {
   $('sourceDrawerActions').querySelectorAll('button[data-detail-act]').forEach(button => {
     button.onclick = () => runSourceAction(button.getAttribute('data-detail-act'), name);
   });
+  // 关闭抽屉后按音源名重新定位触发按钮：列表可能在抽屉打开期间被后台刷新重建，
+  // 旧按钮引用已经断开，直接 focus 会失败；回调在关闭时才解析当前 DOM。
+  rememberLayerReturnFallback($('sourceDrawerMask'), () => {
+    const trigger = document.querySelector(`#sourceList .source-name-btn[data-name="${CSS.escape(name)}"]`);
+    return trigger && trigger.isConnected ? trigger : null;
+  });
   $('sourceDrawerMask').hidden = false;
 }
 
@@ -1238,6 +1342,7 @@ function closeSourceDrawer() {
 }
 
 function openImportModal() {
+  closeSourceDrawer();
   renderImportResults([]);
   $('importModalMask').hidden = false;
 }
@@ -1247,6 +1352,7 @@ function closeImportModal() {
 }
 
 function openOnlineModal() {
+  closeSourceDrawer();
   $('onlineModalMask').hidden = false;
   ghaLoad();
   if (typeof curatedLoad === 'function') curatedLoad();

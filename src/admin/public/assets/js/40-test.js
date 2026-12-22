@@ -166,6 +166,8 @@ async function loadTestResults() {
     if (seq !== testLoadSeq || groups.size || es) return;
     if (!data || !Array.isArray(data.results) || !data.results.length) {
       testResultsLoaded = true;
+      const body = $('resultBody');
+      if (body && seq === testLoadSeq) body.innerHTML = '<tr><td colspan="3" class="empty"><div class="state-empty"><div class="state-empty-title">暂无测试结果</div><div class="state-empty-desc">点击「开始测试」逐个平台核验音源的实际音频。</div></div></td></tr>';
       return;
     }
     restoreTestResults(data);
@@ -173,6 +175,8 @@ async function loadTestResults() {
   }
   catch (error) {
     testResultsLoaded = true;
+    const body = $('resultBody');
+    if (body && seq === testLoadSeq) mountErrorState(body, error.message, () => { testResultsLoaded = false; loadTestResults(); });
   }
   finally {
     testResultsRestoring = false;
@@ -232,7 +236,7 @@ function clearResults() {
   latestTestResults.clear();
   const table = $('resultTable');
   if (table) table.querySelector('thead').innerHTML = '<tr><th class="tm-source">音源</th><th class="tm-platform">平台</th><th>音质（开始测试后按音质展开）</th></tr>';
-  $('resultBody').innerHTML = '<tr><td colspan="3" class="empty">暂无结果，点击“开始测试”。</td></tr>';
+  $('resultBody').innerHTML = '<tr><td colspan="3" class="empty"><div class="state-empty"><div class="state-empty-title">暂无测试结果</div><div class="state-empty-desc">点击「开始测试」逐个平台核验音源的实际音频。</div></div></td></tr>';
   $('progressBar').style.width = '0%';
   $('statusLine').textContent = '就绪。';
   updateTestCounts();
@@ -336,10 +340,10 @@ $('mCopy').onclick = async () => {
   if (!modalResult || !modalResult.url) return;
   try {
     await copyText(modalResult.url);
-    toast('直链已复制');
+    toast('链接已复制');
   }
   catch (e) {
-    toast('复制失败，请点“打开直链”', true);
+    toast('复制失败：浏览器未授权剪贴板，可手动复制链接，或点「打开链接」查看。', true);
   }
 };
 
@@ -354,6 +358,7 @@ function matrixQualityList(quality) {
 
 function testStatusOf(r) {
   if (!r) return null;
+  if (r.skipped && r.failureKind === 'unsupported') return { cls: 'unsupported', text: '不支持', sub: '' };
   if (r.skipped) return { cls: 'skip', text: '跳过', sub: testFailureLabel(r) || '' };
   if (r.degraded) return { cls: 'warn', text: '降级', sub: r.actualQuality ? matrixQualityLabel(r.actualQuality) : (r.kbps ? r.kbps + 'k' : '') };
   if (r.ok) return { cls: 'ok', text: '通过', sub: r.kbps ? r.kbps + 'k' : '' };
@@ -362,8 +367,12 @@ function testStatusOf(r) {
 
 function renderTestCell(cell, r) {
   const st = testStatusOf(r);
-  cell.td.className = 'tm-cell' + (st ? ' ' + st.cls : '');
-  if (!st) { cell.td.innerHTML = ''; cell.td.removeAttribute('title'); return; }
+  cell.td.className = 'tm-cell' + (st ? ' ' + st.cls : ' tm-empty');
+  if (!st) {
+    cell.td.innerHTML = '<span class="tm-empty-dot" aria-hidden="true">·</span>';
+    cell.td.removeAttribute('title');
+    return;
+  }
   cell.td.innerHTML = `<span class="tm-pill ${st.cls}">${esc(st.text)}</span>${st.sub ? `<small>${esc(st.sub)}</small>` : ''}`;
   cell.td.title = [
     matrixQualityLabel(r.quality),
@@ -460,7 +469,7 @@ function prepareGrid(sources, platforms, quality) {
     });
   });
   if (!groupCount) {
-    tbody.innerHTML = `<tr><td colspan="${testColumns.length + 2}" class="empty">没有可测试的音源或平台。</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="${testColumns.length + 2}" class="empty"><div class="state-empty"><div class="state-empty-title">没有可测试的音源或平台</div><div class="state-empty-desc">先在「音源管理」导入音源，或检查平台与音质筛选条件。</div></div></td></tr>`;
   }
   updateTestCounts();
 }
@@ -626,7 +635,7 @@ const cmdkList = $('cmdkList');
 const CMDK_ITEMS = [
   { label: '音源列表', hint: '导入 / 在线音源 / 停用', run: () => switchTab('manage') },
   { label: '测试矩阵', hint: '按音源、平台、音质测试', run: () => switchTab('test') },
-  { label: '取链顺序', hint: '音质列与列尾单元格', run: () => switchTab('switch') },
+  { label: '取链顺序', hint: '音质列与失败记录', run: () => switchTab('switch') },
   { label: '客户端日志', hint: '请求、耗时、失败分析', run: () => switchTab('logs') },
   { label: '检查音源更新', hint: '拉取脚本更新提示', run: () => { switchTab('manage'); $('checkAllUpdates').click(); } },
   { label: '停用不可用音源', hint: '按最近测试结果清理', run: () => { switchTab('manage'); $('ghPruneBtn').click(); } },
@@ -709,6 +718,37 @@ $('runtimeSummary').addEventListener('click', event => {
   renderSwitch();
 });
 
+// D-09 取链顺序宽表 ↔ 音源明细卡悬停联动：同音源双向高亮，点击芯片定位并展开明细。
+function rtHighlightSource(name, on) {
+  if (!name) return;
+  const selector = `[data-rt-source="${CSS.escape(name)}"]`;
+  document.querySelectorAll(selector).forEach(el => el.classList.toggle('is-linked', on));
+}
+function rtLinkFromEvent(event, closestSelector) {
+  const node = event.target.closest(closestSelector);
+  return node ? node.getAttribute('data-rt-source') : null;
+}
+$('switchList').addEventListener('pointerover', event => { rtHighlightSource(rtLinkFromEvent(event, '.runtime-item[data-rt-source]'), true); });
+$('switchList').addEventListener('pointerout', event => { rtHighlightSource(rtLinkFromEvent(event, '.runtime-item[data-rt-source]'), false); });
+$('routingColumns').addEventListener('pointerover', event => { rtHighlightSource(rtLinkFromEvent(event, '.rt-chip[data-rt-source]'), true); });
+$('routingColumns').addEventListener('pointerout', event => { rtHighlightSource(rtLinkFromEvent(event, '.rt-chip[data-rt-source]'), false); });
+$('routingColumns').addEventListener('click', event => {
+  const chip = event.target.closest('.rt-chip[data-rt-source]');
+  if (!chip) return;
+  const name = chip.getAttribute('data-rt-source');
+  if (!name) return;
+  if (!expandedRuntimeSources.has(name)) {
+    expandedRuntimeSources.add(name);
+    renderSwitch();
+  }
+  const target = document.querySelector(`#switchList .runtime-item[data-rt-source="${CSS.escape(name)}"]`);
+  if (target) {
+    target.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    target.classList.add('is-flash');
+    setTimeout(() => target.classList.remove('is-flash'), 1200);
+  }
+});
+
 $('switchList').addEventListener('click', async event => {
   const toggleBtn = event.target.closest('button[data-rtoggle]');
   if (toggleBtn) {
@@ -723,7 +763,7 @@ $('switchList').addEventListener('click', async event => {
   const resetBtn = event.target.closest('button[data-ract="reset"]');
   if (resetBtn) {
     const name = resetBtn.getAttribute('data-name');
-    if (!name || !await confirmDialog('清空「' + name + '」所有平台、所有音质的列尾记录与失败计数？', { title: '重置路由记录', okText: '清空' })) return;
+    if (!name || !await confirmDialog('清空「' + name + '」所有平台、所有音质的失败记录与失败计数？', { title: '重置路由记录', okText: '清空' })) return;
     resetBtn.disabled = true;
     try {
       await api('/api/cells/reset', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ source: name }) });
@@ -737,7 +777,7 @@ $('switchList').addEventListener('click', async event => {
   if (platformReset) {
     const source = platformReset.getAttribute('data-source');
     const platform = platformReset.getAttribute('data-platform');
-    if (!source || !platform || !await confirmDialog(`只清空「${source}」在 ${platformNameOf(platform)} 平台的列尾记录？`, { title: '重置平台记录', okText: '清空' })) return;
+    if (!source || !platform || !await confirmDialog(`只清空「${source}」在 ${platformNameOf(platform)} 平台的失败记录？`, { title: '重置平台记录', okText: '清空' })) return;
     platformReset.disabled = true;
     try {
       await api('/api/cells/reset', {
@@ -780,7 +820,7 @@ $('switchList').addEventListener('click', async event => {
       });
       if (data.result && data.result.ok) recovered += 1;
     }
-    toast(recovered ? `探测完成，${recovered} 个单元格当前可用（列尾顺序未变）` : '探测完成，暂未恢复，仍在列尾');
+    toast(recovered ? `探测完成，${recovered} 个单元格当前可用（失败顺序未变）` : '探测完成，暂未恢复，仍排在末尾');
     await loadState();
   } catch (e) { toast(e.message, true); }
   finally { trigger.disabled = false; }

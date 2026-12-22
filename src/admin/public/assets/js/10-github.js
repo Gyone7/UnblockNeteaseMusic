@@ -114,8 +114,17 @@ function ghaSyncButtons() {
   const refreshBtn = $('ghaRefreshBtn');
   const removeBtn = $('ghaRemoveBtn');
   const selectAllBtn = $('ghaSelectAllBtn');
-  if (refreshBtn) refreshBtn.disabled = !count || (ghaData && ghaData.progress && ghaData.progress.running);
-  if (removeBtn) removeBtn.disabled = !count;
+  const busy = Boolean(ghaData && ghaData.progress && ghaData.progress.running);
+  if (refreshBtn) {
+    refreshBtn.disabled = !count || busy;
+    refreshBtn.title = count ? `重新拉取选中的 ${count} 个仓库` : '先勾选要重新拉取的仓库记录';
+    refreshBtn.textContent = count ? `批量重新拉取（${count}）` : '批量重新拉取';
+  }
+  if (removeBtn) {
+    removeBtn.disabled = !count;
+    removeBtn.title = count ? `删除选中的 ${count} 条仓库记录` : '先勾选要删除的仓库记录';
+    removeBtn.textContent = count ? `删除选中（${count}）` : '删除选中';
+  }
   if (selectAllBtn) {
     const allSelected = rows.length > 0 && rows.every(item => ghaSelected.has(item.fullName));
     selectAllBtn.textContent = allSelected ? '取消全选' : '全选';
@@ -128,7 +137,7 @@ function ghaRenderRepos() {
   if (!wrap) return;
   const rows = (ghaData && ghaData.repos) || [];
   if (!rows.length) {
-    wrap.innerHTML = '<div class="empty">还没有记录任何仓库。点上面的“立即检索”，系统会把找到的仓库自动记录下来。</div>';
+    wrap.innerHTML = emptyStateHtml('还没有记录任何仓库', '点上面的「立即检索」，系统会把找到的仓库自动记录下来。');
     ghaStatus('共 0 个仓库。');
     ghaSyncButtons();
     return;
@@ -336,7 +345,7 @@ function renderDisabled() {
   if (!box) return;
   if (!list.length) {
     if (box.dataset.disabledSig !== 'empty') {
-      box.innerHTML = '';
+      box.innerHTML = emptyStateHtml('没有已停用的音源', '被停用的音源会移到 sources/.disabled/ 目录，不会被删除；需要时可以在服务器上移回。');
       box.dataset.disabledSig = 'empty';
     }
     return;
@@ -358,6 +367,9 @@ function renderDisabled() {
     btn.onclick = async () => {
       const name = btn.getAttribute('data-remove-disabled');
       if (!await confirmDialog('永久删除停用音源「' + name + '」？', { title: '永久删除', message: '删除后无法恢复。', danger: true, okText: '永久删除' })) return;
+      const originalText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = '处理中…';
       try {
         await api('/api/sources/delete', {
           method: 'POST',
@@ -367,10 +379,14 @@ function renderDisabled() {
         toast('已删除：' + name);
         await loadState();
       } catch (e) { toast(e.message, true); }
+      finally { btn.disabled = false; btn.textContent = originalText; }
     };
   });
   box.querySelectorAll('button[data-enable]').forEach(btn => {
     btn.onclick = async () => {
+      const originalText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = '处理中…';
       try {
         await api('/api/sources/enable', {
           method: 'POST',
@@ -380,6 +396,7 @@ function renderDisabled() {
         toast('已恢复：' + btn.getAttribute('data-enable'));
         await loadState();
       } catch (e) { toast(e.message, true); }
+      finally { btn.disabled = false; btn.textContent = originalText; }
     };
   });
 }
@@ -521,7 +538,7 @@ function curatedRenderSites() {
   if (!wrap) return;
   const sites = (curatedData && curatedData.sites) || [];
   if (!sites.length) {
-    wrap.innerHTML = '<div class="empty">还没有配置精选源站。</div>';
+    wrap.innerHTML = emptyStateHtml('还没有配置精选源站', '在下方添加整理并检测过音源的站点，同步通过后才会导入可用音源。');
     return;
   }
   wrap.innerHTML = `<div class="curated-sites">${sites.map(site => {
@@ -678,3 +695,54 @@ $('curatedSaveBtn').onclick = curatedSave;
 $('curatedSyncAllBtn').onclick = () => curatedSync('');
 $('curatedStopBtn').onclick = curatedStop;
 $('curatedSiteAddBtn').onclick = curatedAddSite;
+
+// D-18 在线音源弹窗分区导航：点击锚点滚动定位，滚动时高亮当前所在节。
+(function initOnlineNav() {
+  const navButtons = Array.from(document.querySelectorAll('[data-online-nav]'));
+  if (!navButtons.length) return;
+  const body = document.querySelector('#onlineModalMask .modal-body');
+  const sections = navButtons.map(btn => document.getElementById(btn.getAttribute('data-online-nav'))).filter(Boolean);
+  const setActive = id => navButtons.forEach(btn => btn.classList.toggle('active', btn.getAttribute('data-online-nav') === id));
+  let pinnedId = null
+  let pinTimer = null
+  const updateActiveByScroll = () => {
+    if (!body || !sections.length || !body.clientHeight) return
+    const bodyRect = body.getBoundingClientRect()
+    // 滚到底部时最后一节往往比视口矮、顶不到判定线，直接高亮最后一节。
+    if (body.scrollTop + body.clientHeight >= body.scrollHeight - 4) {
+      setActive(sections[sections.length - 1].id)
+      return
+    }
+    // 判定线取容器顶部下方一段（约三成视口、上限 120px），初始状态第一节 82px 的偏移也能命中。
+    const line = bodyRect.top + Math.min(120, Math.max(48, body.clientHeight * 0.3))
+    let current = sections[0]
+    for (const section of sections) {
+      if (section.getBoundingClientRect().top <= line) current = section
+    }
+    setActive(current.id)
+  }
+  navButtons.forEach(btn => {
+    btn.onclick = () => {
+      const section = document.getElementById(btn.getAttribute('data-online-nav'))
+      if (section) {
+        // 平滑滚动期间先钉住点击的目标节，避免滚动过程中被 scroll-spy 改回上一节。
+        pinnedId = section.id
+        setActive(section.id)
+        clearTimeout(pinTimer)
+        pinTimer = setTimeout(() => { pinnedId = null }, 700)
+        section.scrollIntoView({ block: 'start', behavior: 'smooth' })
+      }
+    }
+  })
+  if (body) {
+    body.addEventListener('scroll', () => {
+      if (pinnedId) { setActive(pinnedId); return }
+      updateActiveByScroll()
+    }, { passive: true })
+    const mask = document.getElementById('onlineModalMask')
+    if (mask && typeof MutationObserver === 'function') {
+      new MutationObserver(() => { if (!mask.hidden) updateActiveByScroll() }).observe(mask, { attributes: true, attributeFilter: ['hidden'] })
+    }
+    updateActiveByScroll()
+  }
+})();
