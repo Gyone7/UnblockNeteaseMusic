@@ -38,10 +38,9 @@ LX 运行时
    ├─ 码率区间校验
    ▼
 运行时路由
-   ├─ 音源级熔断
-   ├─ 平台级冷却
-   ├─ 音源 × 平台 × 音质格子冷却与频率控制
-   ├─ URL 短时缓存
+   ├─ 音源级熔断（默认关闭，LX_CIRCUIT_ENABLED=true 时生效）
+   ├─ 音源 × 平台 × 音质格子失败记录（只影响列内排序，不跳过）
+   ├─ URL 短时缓存（20 分钟，持久化）
    ▼
 返回客户端；失败则按阶梯换平台、换音源、降音质
 ```
@@ -64,7 +63,7 @@ LX 运行时
 - 同一平台优先按“歌名 - 歌手”搜索。
 - 未命中时依次尝试“歌名 + 首位歌手”“歌名”“去掉括号说明的歌名 + 歌手”“去括号歌名”等变体。
 - 匹配打分同时看歌名、歌手、专辑和时长；多歌手缺一个合唱者不会直接判失败。
-- 搜索返回多个版本时保留前 2 个候选；第一个候选失败后继续试下一个。
+- 搜索返回多个版本时保留前 N 个候选（`LX_ROUTE_CANDIDATES`，默认 1，最大 3）；第一个候选失败后继续试下一个。
 - 没有可靠匹配时标记“未找到匹配歌曲”，不拿搜索列表第一条无关歌曲硬顶。
 
 ### 3.3 直链探测
@@ -125,10 +124,10 @@ LX 运行时
 
 ### 3.7 URL 短时缓存
 
-- 音源成功返回的直链会缓存 5 分钟（`LX_URL_CACHE_TTL_MS`）。
-- 重复播放同一首歌、同一音质时先探测缓存 URL，命中后不再调用外部音源。
-- 缓存命中前会重新探测，避免 CDN 签名过期。
-- 缓存是进程内缓存，容器重启后清空。
+- 音源成功返回的直链默认缓存 20 分钟（`LX_URL_CACHE_TTL_MS`），新鲜期 60 秒（`LX_URL_CACHE_FRESH_MS`），最多缓存 200 条（`LX_URL_CACHE_MAX`）。
+- 重复播放同一首歌、同一音质时优先复用缓存；新鲜期内直接返回、不再探测，超过新鲜期先探测一次再返回，避免 CDN 签名过期。
+- 同一首歌在播放中切换音质时，可从缓存里复用实测规格满足目标档位的直链，不必重扫整列音源。
+- 缓存持久化到 `sources/.url-cache.json`（`NODE_ENV=production` 或 `LX_URL_CACHE_PERSIST=true` 时生效），容器重启后仍可复用；音源文件变更、缓存过期或探测失败时自动失效并回源。
 - 缓存命中不会重复消耗付费音源的每日次数。
 
 ## 4. 音源管理
@@ -191,7 +190,7 @@ LX 运行时
 
 当前模式不再依赖“只启用一个音源”：
 
-- 未停用的音源都参与候选生成（默认最多 32 个，`LX_ALL_SOURCES_LIMIT`）。
+- 未停用的音源都参与候选生成（默认最多 16 个，`LX_ALL_SOURCES_LIMIT`）。
 - 已停用、冷却中的音源会降权或跳过。
 - 管理台仍保留“设为当前”作为兼容和偏好标记，但不再限制其他音源参与。
 
@@ -247,62 +246,63 @@ LX 运行时
 
 ### 6.1 路由顺序
 
-实际取链顺序大致为：
+实际取链顺序（与 `src/provider/lx/index.js` 一致）：
 
-1. 目标音质档位。
-2. 同档位内优先声明该档位的音源。
-3. 同能力层内按音源策略排序（置顶 / 权重 / 自动）。
-4. 运行时健康分。
-5. 同一音源内优先声明该档位的平台。
-6. 平台健康与冷却状态。
-7. 候选失败后换候选、换音源、换平台、降音质。
+1. 目标音质档位：严格按列推进，上一档整列失败/耗尽后才进入下一档。
+2. 同档位内先排明确声明该档位的音源（能力层），同能力层内依次比较：
+   - 本列最近失败过的单元格排到列尾（失败时间越近越靠后，不跳过、不封禁）；
+   - 同一首歌最近成功交付过的“音源 × 平台”优先；
+   - 最近成功过的单元格优先；
+   - 其余保持默认顺位（音源顺序 × 平台配置顺序）。
+3. 同一音源内按配置的平台顺序（`LX_SOURCE_PLATFORMS`，默认 `kg,kw,tx,mg,wy`）。
+4. 候选失败后换候选、换音源、换平台、降音质。
 
 ### 6.2 并发与预算
 
-默认“均衡”策略：
+默认“均衡”预设（取值以 `src/config.js` / `src/routing-config.js` 为准；管理台“取链路由”页可改并存到 `sources/.routing-config.json`）：
 
 | 参数 | 默认值 | 作用 |
 | --- | --- | --- |
-| `slots` | 6 | 同时进行的候选窗口 |
-| `candidateBudgetMs` | 4000 | 单候选预算 |
+| `slots` | 6 | 全局同时进行的取链尝试上限 |
+| `hedge` | 4 | 同一音质列内最多并发候选数 |
+| `hedgeDelayMs` | 600 | 交互请求首个候选发出后，延迟多久补发下一个候选 |
+| `candidateBudgetMs` | 4000 | 单候选预算（母带/Hi-Res 等高档位封顶 2000，空间音频 3500） |
 | `rungBudgetMs` | 0 | 单个音质档预算，0 表示不额外限制 |
+| `rungFailures` | 2 | 本列真实失败多少次后跳过本列剩余候选 |
 | `sourceInflight` | 2 | 单音源并发上限 |
-| `readyTimeoutMs` | 3000 | 候选准备超时 |
-| `candidates` | 2 | 同平台同音质候选数 |
-| `qualityTries` | 2 | 每个音质档最多尝试轮次 |
-| `sourceTries` | 8 | 单音源单曲最多尝试 |
-| `timeoutMs` | 20000 | 单曲总预算 |
-| `rungFailures` | 8 | 单档失败多少次后跳过剩余候选 |
-| `atmosTries` | 3 | 空间音频档尝试上限 |
-| `maxAttempts` | 32 | 单曲总尝试上限 |
-| `cellInflight` | 2 | 单格子并发上限 |
+| `cellInflight` | 2 | 单单元格并发上限 |
+| `readyTimeoutMs` | 3000 | 音源初始化（等待 inited）超时 |
+| `candidates` | 1 | 同平台最多保留几个候选版本（最大 3） |
+| `qualityTries` | 2 | 单音源单平台单档位尝试次数上限 |
+| `sourceTries` | 3 | 单音源单曲最多尝试次数 |
+| `timeoutMs` | 15000 | 后台/预取/测试的单曲总预算 |
+| `interactiveTimeoutMs` | 10000 | 交互式播放/切档的单曲总预算 |
+| `requestTimeoutMs` | 8000 | 单次音源搜索/取链请求超时 |
+| `atmosTries` | 2 | 空间音频档尝试上限 |
+| `maxAttempts` | 128 | 单曲总尝试上限 |
+| `platformInflight` | 2 | 单平台并发上限（QQ 音乐 `tx` 固定为 1） |
 
-### 6.3 音源级熔断
+### 6.3 音源级熔断（默认关闭）
 
-- 同一音源连续失败 3 次后进入冷却。
-- 基础冷却 5 分钟，按失败次数指数退避，最长 30 分钟。
-- 冷却期间不再向该音源发请求。
-- 冷却结束后只放 1 次半开探测：成功闭合，失败继续冷却。
+- **默认关闭**：`LX_CIRCUIT_ENABLED` 默认为 `false`。关闭时所有音源只记录运行健康分和最近成败（用于计算来源排序权重），不会进入熔断状态，旧的 open/half-open 状态会被清零。
+- 需要硬保护时显式设置 `LX_CIRCUIT_ENABLED=true`：同一音源连续失败 `LX_CIRCUIT_FAILURES`（默认 3）次后进入冷却，基础 `LX_CIRCUIT_COOLDOWN_MS`（默认 5 分钟），按失败次数指数退避，最长 `LX_CIRCUIT_MAX_COOLDOWN_MS`（默认 30 分钟）。
+- 开启后，处于冷却中的音源在来源排序里排到最后（不会从候选列表里删除）；冷却结束进入半开，成功即闭合，失败继续冷却。
 - 健康状态保存在 `sources/.runtime-health.json`。
 
-### 6.4 平台级冷却
+### 6.4 平台级状态
 
-- 同一平台连续失败 6 次后进入冷却 90 秒。
-- 冷却期间排到最后并尽量跳过。
-- 所有平台都在冷却时仍按评分顺序尝试，避免整体停摆。
-- 状态保存在 `sources/.platform-health.json`。
+- 平台没有独立的健康分或冷却机制，始终按 `LX_SOURCE_PLATFORMS` 的配置顺序尝试。
+- 唯一的平台级保护是并发闸门：单平台默认最多 2 路并发，QQ 音乐 `tx` 固定 1 路（并发过高时该平台容易整体卡到候选超时）。
 
-### 6.5 格子级软路由
+### 6.5 格子级失败记录与诊断标记
 
 “音源 × 平台 × 音质”作为最小调度格子：
 
-- 连续失败 3 次后进入普通冷却 60 秒。
-- 遇到 429/403 等限流信号时进入限流冷却 5 分钟，最长 15 分钟。
-- 每 60 秒最多 8 次请求，超过后降权/冷却。
-- 冷却只影响排序和派发，不做永久硬排除。
-- 已验证格子优先，但预算快用完或全部失败时仍允许试探冷却源。
-- 状态保存在 `sources/.cell-health.json`。
-- 管理台可一键重置全部冷却，或按音源/平台/音质重置。
+- 连续失败只在**排序**上生效：失败过的格子排到本列列尾，失败时间越近越靠后；下一次请求仍会尝试它，任意一次成功即清零失败计数并恢复顺位。
+- 连续失败达到 `LX_QUALITY_BAN_FAILURES`（默认 3）次后会被打上“诊断标记”，供管理台“取链路由”页展示和后台探测使用；该标记**不会**让路由跳过该格子。
+- 诊断标记默认 10 分钟过期（`LX_QUALITY_BAN_TTL_MS`，默认 600000），成功后立即清除；后台探测默认每 5 分钟检查 3 个格子（`LX_QUALITY_PROBE_INTERVAL_MS` / `LX_QUALITY_PROBE_BATCH`）。
+- 没有限流冷却（429/403 专属冷却）和格子频率窗口（`LX_CELL_RATE_*` 等旧参数已不存在）。
+- 状态保存在 `sources/.quality-health.json`；管理台可清空某格/整列的列尾记录。
 
 ### 6.6 失败回退
 
@@ -310,7 +310,7 @@ LX 运行时
 - 最低音质是硬下限；音源映射出来的实际档位低于 floor 时直接跳过，不会用 `flac24bit/320k` 冒充设置的 Hi-Res 下限。
 - 格子健康按实际请求的音质记录；例如 `hires` 映射到 `master` 时，冷却的是 `master` 格子，避免同一失败被反复重试。
 - 单候选失败不影响其他候选继续运行。
-- 已命中的成功结果会立即返回；仍在途的慢候选会被逻辑取消，不再写缓存或健康分，已完成的失败结果会落入平台/音源熔断。
+- 已命中的成功结果会立即返回；仍在途的慢候选会被逻辑取消，不再写缓存或健康分，已完成的失败结果按格子记入失败记录（开启熔断时同时计入音源熔断）。
 - 全部音源失败时回退客户端原始响应；如果原曲只有试听，则按启动保护策略阻断。
 - 原曲可播但音质降级时标记“原曲降级”，不误记为换源失败。
 
@@ -324,10 +324,10 @@ LX 运行时
 
 | 预设 | 定位 | 主要特征 |
 | --- | --- | --- |
-| 均衡 `balanced` | 默认，保持原行为 | 6 窗口、4 秒候选预算、20 秒总预算 |
-| 速度优先 `speed` | 音源多且健康时优先响应速度 | 8 窗口、2.5 秒候选预算、12 秒总预算、更少候选 |
+| 均衡 `balanced` | 默认，保持原行为 | 6 窗口、4 路同列并发、4 秒候选预算、15 秒总预算（交互 10 秒） |
+| 速度优先 `speed` | 音源多且健康时优先响应速度 | 4 窗口、2.5 秒候选预算、12 秒总预算、更少候选 |
 | 音质优先 `quality` | 优先母带 / Hi-Res | 更长预算、更多候选和音质尝试 |
-| 稳定优先 `stability` | 尽量少撞风控 | 低并发、长冷却、更长超时 |
+| 稳定优先 `stability` | 尽量少撞风控 | 低并发（hedge=1）、长冷却、更长超时 |
 | 自定义 `custom` | 手动调整 | 使用当前表单值 |
 
 预设只覆盖预算和冷却参数；平台开关、音质下限、音源权重和黑名单不会被预设重置。
@@ -338,8 +338,8 @@ LX 运行时
 - 平台开关：`kg` / `kw` / `tx` / `mg` / `wy`，至少保留一个。
 - 最低音质：`128k` / `192k` / `320k` / `flac` / `flac24bit` / `hires` / `jymaster`。
 - 音质偏好：跟随客户端 / FLAC / Hi-Res / 母带。
-- 预算参数：窗口、候选预算、单曲预算、候选数、音质尝试数、单源尝试数等。
-- 冷却参数：音源连续失败、平台连续失败、格子失败、限流冷却、频率窗口等。
+- 预算参数：窗口、同列并发、候选预算、单曲预算、候选数、音质尝试数、单源尝试数等。
+- 冷却参数：音源连续失败阈值、基础冷却时长、最长冷却时长。
 
 最低音质是硬下限；音质偏好只在 `lossless/flac` 请求中向前插一档，`hires`、`vivid`、`sky` 不会被母带顶掉，找不到仍按阶梯降级。当前线上音质偏好为“跟随客户端”，即 `lossless` 命中 `flac`；若客户端实际发送的是 `lossless`、但希望优先取母带，可把音质偏好设为“母带”，这会让所有 `lossless` 请求先试 `jymaster`。
 
@@ -351,7 +351,7 @@ LX 运行时
 - 配置导出 / 导入。
 - 恢复默认。
 
-导入/导出只包含路由策略，不会覆盖音源文件、平台健康、格子冷却或 URL 缓存。
+导入/导出只包含路由策略，不会覆盖音源文件、健康/失败记录或 URL 缓存。
 
 ### 7.4 明确未实现
 
@@ -368,10 +368,9 @@ LX 运行时
 
 页面：
 
-- **音源管理**：导入、在线音源、已导入音源、已停用音源、去重、批量删除、测试入口。
-- **音源测试**：单源/多平台/多音质测试，SSE 实时结果。
-- **运行时路由**：音源健康、平台健康、格子状态、路由策略、冷却重置。
-- **客户端日志**：请求列表、筛选、统计、详情、导出。
+- **音源**：导入、在线音源、已导入音源、已停用音源、去重、批量删除、测试矩阵。
+- **取链顺序**：按客户端音质分列展示候选顺位、列尾失败记录、音源明细与探测。
+- **日志**：请求列表、筛选、统计、详情、导出。
 
 辅助能力：
 
@@ -463,56 +462,60 @@ LX 运行时
 
 ### 11.1 路由与并发
 
-| 环境变量 | 默认 | 说明 |
-| --- | --- | --- |
-| `LX_ALL_SOURCES_LIMIT` | 32 | 全量音源参与路由的候选上限 |
-| `LX_RUNTIME_CACHE_MAX` | 32 | 运行时音源实例缓存上限 |
-| `LX_SWITCH_SLOTS` | 6 | 候选窗口 |
-| `LX_SWITCH_CANDIDATE_BUDGET_MS` | 4000 | 单候选预算 |
-| `LX_SWITCH_RUNG_BUDGET_MS` | 0 | 单档预算，0 为不限 |
-| `LX_SWITCH_RUNG_FAILURES` | 8 | 单档失败多少次后跳过剩余候选 |
-| `LX_SWITCH_SOURCE_INFLIGHT` | 2 | 单源并发 |
-| `LX_SWITCH_READY_TIMEOUT_MS` | 3000 | 候选准备超时 |
-| `LX_SWITCH_CANDIDATES` | 2 | 同平台同音质候选数 |
-| `LX_SWITCH_QUALITY_TRIES` | 2 | 音质尝试轮次 |
-| `LX_SWITCH_SOURCE_TRIES` | 8 | 单源尝试上限 |
-| `LX_SWITCH_TIMEOUT_MS` | 20000 | 单曲总预算 |
-| `LX_SWITCH_MAX_ATTEMPTS` | 32 | 总尝试上限 |
-| `LX_SWITCH_HEDGE` | 3 | 同档并发候选数 |
-| `LX_SWITCH_ATMOS_TRIES` | 3 | 空间音频尝试上限 |
-
-### 11.2 熔断与冷却
+默认值以 `src/config.js` / `src/routing-config.js` 的 `BASE_BUDGETS` 为准；管理台“取链路由”页保存的值会覆盖这里的默认值。`LX_ROUTE_*` 为主名，`LX_SWITCH_*` 为兼容别名，优先级 `LX_ROUTE_*` > `LX_SWITCH_*` > 持久化策略 > 默认值。
 
 | 环境变量 | 默认 | 说明 |
 | --- | --- | --- |
-| `LX_CIRCUIT_FAILURES` | 3 | 音源连续失败阈值 |
-| `LX_CIRCUIT_COOLDOWN_MS` | 300000 | 音源基础冷却 |
-| `LX_CIRCUIT_MAX_COOLDOWN_MS` | 1800000 | 音源最长冷却 |
-| `LX_PLATFORM_FAILURES` | 6 | 平台连续失败阈值 |
-| `LX_PLATFORM_COOLDOWN_MS` | 90000 | 平台冷却 |
-| `LX_CELL_FAILURES` | 3 | 格子连续失败阈值 |
-| `LX_CELL_ROUTING` | `true` | 是否启用格子级软路由 |
-| `LX_CELL_COOLDOWN_MS` | 60000 | 格子普通冷却 |
-| `LX_CELL_BLOCKED_COOLDOWN_MS` | 300000 | 格子限流冷却 |
-| `LX_CELL_BLOCKED_MAX_COOLDOWN_MS` | 900000 | 格子限流最长冷却 |
-| `LX_CELL_RATE_MAX` | 8 | 格子频率上限 |
-| `LX_CELL_RATE_WINDOW_MS` | 60000 | 频率窗口 |
-| `LX_CELL_INFLIGHT` | 2 | 格子并发 |
+| `LX_ALL_SOURCES_LIMIT` | 16 | 参与路由的音源上限 |
+| `LX_RUNTIME_CACHE_MAX` | 24 | 运行时音源实例缓存上限 |
+| `LX_ROUTE_SLOTS` / `LX_SWITCH_SLOTS` | 6 | 全局同时进行的取链尝试上限 |
+| `LX_ROUTE_HEDGE` / `LX_SWITCH_HEDGE` | 4 | 同一音质列内并发候选数 |
+| `LX_ROUTE_HEDGE_DELAY_MS` | 600 | 交互请求延迟并发等待（毫秒） |
+| `LX_ROUTE_CANDIDATE_BUDGET_MS` | 4000 | 单候选预算 |
+| `LX_ROUTE_RUNG_BUDGET_MS` | 0 | 单档预算，0 为不限 |
+| `LX_ROUTE_RUNG_FAILURES` | 2 | 单档失败多少次后跳过剩余候选 |
+| `LX_ROUTE_SOURCE_INFLIGHT` | 2 | 单音源并发上限 |
+| `LX_CELL_INFLIGHT` / `LX_ROUTE_CELL_INFLIGHT` | 2 | 单单元格并发上限 |
+| `LX_ROUTE_READY_TIMEOUT_MS` | 3000 | 音源初始化等待超时 |
+| `LX_ROUTE_CANDIDATES` / `LX_SWITCH_CANDIDATES` | 1 | 同平台候选版本数（最大 3） |
+| `LX_ROUTE_QUALITY_TRIES` | 2 | 单音源单平台单档位尝试次数 |
+| `LX_ROUTE_SOURCE_TRIES` | 3 | 单音源单曲尝试上限 |
+| `LX_ROUTE_TIMEOUT_MS` | 15000 | 后台/预取/测试的单曲总预算 |
+| `LX_SWITCH_INTERACTIVE_TIMEOUT_MS` | 10000 | 交互式播放/切档总预算 |
+| `LX_SWITCH_REQUEST_TIMEOUT_MS` | 8000 | 单次音源搜索/取链请求超时 |
+| `LX_ROUTE_MAX_ATTEMPTS` | 128 | 单曲总尝试上限 |
+| `LX_ROUTE_ATMOS_TRIES` | 2 | 空间音频档尝试上限 |
+| `LX_ROUTE_SEARCH_WARM` | `false` | 是否提前并行预热平台搜索 |
 
-### 11.3 音源、音质与启动
+### 11.2 熔断与失败诊断
 
 | 环境变量 | 默认 | 说明 |
 | --- | --- | --- |
-| `LX_SOURCE_PLATFORMS` | 空 | 允许的平台，空表示跟随音源声明 |
-| `LX_SOURCE_QUALITY` | 空 | 音质偏好 |
+| `LX_CIRCUIT_ENABLED` | `false` | 音源级熔断总开关，默认关闭 |
+| `LX_CIRCUIT_FAILURES` | 3 | 开启熔断后连续失败进入冷却的阈值 |
+| `LX_CIRCUIT_COOLDOWN_MS` | 300000 | 熔断基础冷却 |
+| `LX_CIRCUIT_MAX_COOLDOWN_MS` | 1800000 | 熔断最长冷却 |
+| `LX_QUALITY_BAN_FAILURES` | 3 | 连续失败多少次后打“诊断标记”（不跳过取链） |
+| `LX_QUALITY_BAN_TTL_MS` | 600000 | 诊断标记过期时间（到期清零该格失败计数） |
+| `LX_QUALITY_PROBE_INTERVAL_MS` | 300000 | 后台探测间隔，`0` 关闭 |
+| `LX_QUALITY_PROBE_BATCH` | 3 | 每轮最多探测的格子数 |
+
+### 11.3 音源、音质与缓存
+
+| 环境变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `LX_SOURCE_PLATFORMS` | `kg,kw,tx,mg,wy` | 平台尝试顺序 |
+| `LX_SOURCE_QUALITY` | 空 | 客户端未指定音质时的兜底档位（未设置时按 `320k`，`ENABLE_FLAC=true` 时按 `flac`） |
 | `LX_SOURCE_FOLLOW_LEVEL` | `true` | 五档按客户端原始档位取链 |
 | `LX_UPGRADE_LOSSLESS_TO_MASTER` | `false` | 不把无损 SQ 临时升级成母带 |
-| `ENABLE_LOCAL_VIP` | `svip` | 本地会员伪装 |
-| `LX_LOCAL_VIP_UID` | 空 | 仅对这些 UID 生效，空表示全部 |
+| `ENABLE_LOCAL_VIP` | 未设置 | 本地会员伪装；`docker-compose.yml` 默认为 `svip` |
+| `LOCAL_VIP_UID` | 空 | 仅对这些 UID 生效，空表示全部 |
 | `STARTUP_GUARD` | `true` | 启动保护与试听拦截 |
 | `LX_RUNTIME_INIT_TIMEOUT_MS` | 20000 | 启动保护最长等待 |
-| `LX_URL_CACHE_TTL_MS` | 300000 | 直链缓存 |
+| `LX_URL_CACHE_TTL_MS` | 1200000 | 直链缓存时长（20 分钟） |
+| `LX_URL_CACHE_FRESH_MS` | 60000 | 缓存新鲜期，期内不重复探测 |
 | `LX_URL_CACHE_MAX` | 200 | 缓存条数上限 |
+| `LX_URL_CACHE_PERSIST` | 未设置 | 设为 `true` 时强制持久化直链缓存（生产环境默认持久化） |
 
 ### 11.4 GitHub
 
@@ -535,9 +538,9 @@ sources/
   .backups/               音源更新前的旧脚本
   .health.json            音源测试健康分
   .capabilities.json      音源平台/音质能力缓存
-  .runtime-health.json    音源级熔断状态
-  .platform-health.json   平台级冷却状态
-  .cell-health.json       源×平台×音质格子状态
+  .runtime-health.json    音源运行健康分（开启 LX_CIRCUIT_ENABLED 时才记录熔断状态）
+  .quality-health.json    源×平台×音质格子失败记录与诊断标记
+  .url-cache.json         成功直链缓存（20 分钟）
   .routing-config.json    路由策略
   .github-discover.json   GitHub 检索缓存
   .request-logs/          客户端请求日志 JSONL
@@ -601,8 +604,8 @@ docker compose up -d
 | --- | --- |
 | 客户端提示“音源正在初始化” | 等待音源 `inited`；查看 `/health` 和容器日志 |
 | 一直返回 30 秒试听 | `STARTUP_GUARD` 是否为 true；清理客户端缓存后重启 |
-| 某平台一直失败 | 查看平台健康与格子冷却；检查音源声明的平台 |
-| 某音源不参与路由 | 是否在 `.disabled/`；是否处于熔断冷却；是否被黑名单 |
+| 某平台一直失败 | 在“取链顺序”页看该平台各格子的列尾/失败记录；检查音源声明的平台 |
+| 某音源不参与路由 | 是否在 `.disabled/`；是否被 `LX_ALL_SOURCES_LIMIT` 截掉；开启熔断时是否处于冷却；是否被黑名单 |
 | 高音质仍只有 FLAC | 查看日志尝试链；确认音源是否声明 `hires` / `jymaster` |
 | 客户端选母带但日志 `quality=flac` | 点详情看 `param.level`；若为 `lossless`，把路由策略音质偏好设为“母带”，或设 `LX_UPGRADE_LOSSLESS_TO_MASTER=true` |
 | GitHub 检索结果少 | 配置 `LX_GITHUB_TOKEN`；查看 GitHub 限额和网络 |

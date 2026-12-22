@@ -14,12 +14,11 @@ services:
       LX_SOURCES_DIR: /usr/src/app/sources
       LX_SOURCE_PLATFORMS: "kg,kw,tx,mg,wy"
       # 客户端请求的 level 是唯一音质来源；无损不会再被静默升级成母带。
-      # LX_ROUTE_* 可覆盖路由预算，默认总尝试 12 次、单档失败 2 次、单档串行。
-      # 只按“音源×平台×音质”封禁：同一音源在同一个平台上的同一音质连续 3 次失败才跳过，
-      # 不连带该音源的其他平台或同平台其他音质，也不再有音源整体熔断、平台冷却、格子冷却或半开探测。
+      # LX_ROUTE_* 可覆盖路由预算：默认总尝试 128 次、单档失败 2 次、同音质列内并发 4 路（首候选 600ms 未返回才补发下一个）。
+      # 格子失败只排到本音质列列尾，不跳过取链；连续失败达到下面阈值只打“诊断标记”供管理台展示和后台探测。
+      # 音源级整体熔断默认关闭（需要时设 LX_CIRCUIT_ENABLED=true），没有平台冷却、限流冷却或频率窗口。
       LX_QUALITY_BAN_FAILURES: "3"
-      # 封禁寿命：到期后按半开放回路由（连续失败清零），避免瞬时超时把
-      # Hi-Res/母带格子永久封死，客户端切档时整档没有音源可试。
+      # 诊断标记过期时间：到期清零该格失败计数（列尾记录仍按最近失败时间排序）。
       LX_QUALITY_BAN_TTL_MS: "600000"
       # 全局音源取链并发闸门：默认 6，代码上限 16。实测 16 路并发 16 首母带
       # 全部成功且未触发源站封禁/限流，这里固定为实测最高值 16。
@@ -49,11 +48,12 @@ services:
       # docker logs 时间戳与本地时间对齐（管理台页面本来就用浏览器时区）。
       TZ: "Asia/Shanghai"
       # 其余阈值/缓存/超时全部集中在 src/config.js，按需用环境变量覆盖：
-      #   LX_URL_CACHE_TTL_MS=300000        直链缓存 TTL（毫秒）
+      #   LX_URL_CACHE_TTL_MS=1200000      直链缓存 TTL（毫秒，默认 20 分钟）
+      #   LX_URL_CACHE_FRESH_MS=60000       缓存新鲜期（期内不重复探测）
       #   LX_URL_CACHE_MAX=200              直链缓存条数
       #   LX_RUNTIME_CACHE_MAX=24           音源实例缓存条数（全部音源常驻）
       #   LX_ALL_SOURCES_LIMIT=16           参与路由的音源上限（默认全部 .js 都参与，无“启用”开关）
-      #   LX_ROUTE_HEDGE=1                 同一音质档并行尝试数
+      #   LX_ROUTE_HEDGE=4                  同一音质列并行尝试数
       #   LX_GITHUB_AUTO_IMPORT=true        检索到仓库后自动分析+自动导入可用脚本
       #   LX_GITHUB_AUTO_IMPORT_LIMIT=8     每轮自动导入上限
       #   LX_GITHUB_AUTO_IMPORT_MIN_SCORE=45 自动导入的最低能力分（45≈至少有无损档）
@@ -61,8 +61,9 @@ services:
       #   LX_GITHUB_MIRRORS=                 脚本/仓库包下载镜像前缀，逗号分隔
       #   LX_GITHUB_RATE_LIMIT=60            本地 GitHub 请求预算（次/窗口）
       #   LX_GITHUB_RATE_WINDOW_MS=60000     本地预算窗口（毫秒）
-      #   LX_ROUTE_TIMEOUT_MS=20000        单次播放总预算
-      #   LX_ROUTE_REQUEST_TIMEOUT_MS=8000 单次音源取链超时
+      #   LX_ROUTE_TIMEOUT_MS=15000        后台/预取/测试的单曲总预算
+      #   LX_SWITCH_INTERACTIVE_TIMEOUT_MS=10000 交互式播放/切档总预算
+      #   LX_SWITCH_REQUEST_TIMEOUT_MS=8000 单次音源取链超时
       #   LX_ADMIN_MAX_IMPORT_BYTES=8388608 导入音源大小上限
       #   LX_ADMIN_BODY_MAX_BYTES=9437184   管理台请求体上限
       #   LX_RUNTIME_INIT_TIMEOUT_MS=20000  音源脚本初始化超时
