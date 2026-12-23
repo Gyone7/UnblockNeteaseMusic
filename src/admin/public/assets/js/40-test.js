@@ -210,11 +210,11 @@ function restoreTestResults(data) {
     const aborted = Boolean(done.aborted);
     const completed = Number(done.completed) || (Number(done.total) || 0) + skipped;
     const planned = Number(done.planned) || completed;
-    const summary = `可用 ${usable} / 已测 ${Number(done.total) || 0}（通过 ${passed} · 降级 ${degraded} · 失败 ${failed}）`;
+    const summary = `可用 ${usable} / 已测 ${Number(done.total) || 0}${skipped ? ` + 跳过 ${skipped}` : ''}（通过 ${passed} · 降级 ${degraded} · 失败 ${failed}）`;
     const reasonText = aborted && done.reason ? `（${done.reason}）` : '';
     $('statusLine').textContent = aborted
       ? `已恢复上次中止的测试${reasonText}：完成 ${completed} / 计划约 ${planned} · 失败 ${failed}${skipped ? ` · 跳过 ${skipped}` : ''} · 耗时 ${(Number(done.ms || 0) / 1000).toFixed(1)}s`
-      : `已恢复上次测试：${summary}${skipped ? ` · 跳过 ${skipped}` : ''} · 耗时 ${(Number(done.ms || 0) / 1000).toFixed(1)}s`;
+      : `已恢复上次测试：${summary} · 耗时 ${(Number(done.ms || 0) / 1000).toFixed(1)}s`;
     $('progressBar').style.width = aborted ? Math.min(100, Math.round(completed / Math.max(1, planned) * 100)) + '%' : '100%';
   }
   else {
@@ -631,11 +631,11 @@ function startTest() {
       .filter(([kind]) => kind && kind !== 'degraded')
       .sort((a, b) => b[1] - a[1]).slice(0, 3)
       .map(([kind, count]) => `${testFailureLabels[kind] || kind} ${count}`).join(' · ');
-    const summary = `可用 ${usable} / 已测 ${testedTotal}（通过 ${passed} · 降级 ${degraded} · 失败 ${failed}）`;
+    const summary = `可用 ${usable} / 已测 ${testedTotal}${skipped ? ` + 跳过 ${skipped}` : ''}（通过 ${passed} · 降级 ${degraded} · 失败 ${failed}）`;
     $('progressBar').style.width = (aborted ? Math.min(100, Math.round(completed / Math.max(1, planned) * 100)) : 100) + '%';
     const message = aborted
       ? `已中止${reasonText}：完成 ${completed} / 计划约 ${planned}${skipped ? ` · 跳过 ${skipped}` : ''} · 失败 ${failed} · 剩余约 ${Number(s.remaining) || Math.max(0, planned - completed)} · 耗时 ${(s.ms / 1000).toFixed(1)}s${kindTop ? ` · 分类 ${kindTop}` : ''}`
-      : `完成：${summary}${skipped ? ` · 跳过 ${skipped}` : ''} · 耗时 ${(s.ms / 1000).toFixed(1)}s${kindTop ? ` · 分类 ${kindTop}` : ''}`;
+      : `完成：${summary} · 耗时 ${(s.ms / 1000).toFixed(1)}s${kindTop ? ` · 分类 ${kindTop}` : ''}`;
     if (finish(message)) loadState().catch(() => {});
   });
   stream.addEventListener('error', e => {

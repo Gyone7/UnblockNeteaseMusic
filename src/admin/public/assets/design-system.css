@@ -74,7 +74,7 @@
   --tm-warn: #f0a020;
   --tm-bad: #e5484d;
   --tm-skip: #b9bfc9;
-  --tm-uns: #cfd3da;
+  --tm-uns: #8b95a5;
   --tm-wait: #e6e8ec;
   --bg-glow-1: transparent;
   --bg-glow-2: transparent;
@@ -155,7 +155,7 @@
   --tm-warn: #fbbf24;
   --tm-bad: #f87171;
   --tm-skip: #5b6673;
-  --tm-uns: #4a5563;
+  --tm-uns: #7c8899;
   --tm-wait: #2b323a;
   --bg-glow-1: transparent;
   --bg-glow-2: transparent;
@@ -1314,7 +1314,7 @@ table.res tbody tr.log-row.is-new { box-shadow: inset 2px 0 0 var(--accent); }
 .tm-empty-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--tm-wait); vertical-align: middle; }
 .tm-cell small { display: block; margin-top: 3px; font-size: 10px; line-height: 1.2; color: var(--text-faint); font-variant-numeric: tabular-nums; }
 /* 平台级跳过（该音源未声明此平台）：整行合并成一格说明，不再留空白行 */
-.test-matrix td.tm-row-note { text-align: left; padding-left: 18px; }
+.test-matrix td.tm-row-note { position: sticky; left: 0; z-index: 2; text-align: left; padding-left: 18px; background: var(--panel); }
 .tm-row-note .tm-dot { margin-right: 7px; }
 .tm-row-note .tm-row-note-text { font-size: 12px; color: var(--text-faint); vertical-align: middle; }
 
@@ -1356,4 +1356,10 @@ table.res tbody tr.log-row.is-new { box-shadow: inset 2px 0 0 var(--accent); }
   .log-action-group .btn { flex: 1 1 auto; }
   .log-toolbar-actions .btn.danger { width: 100%; }
   .health-overview { flex-wrap: wrap; }
+}
+/* 窄屏：取消音源列与提示格的粘性定位，避免横向滑动时文字互相叠压 */
+@media (max-width: 640px) {
+  #resultTable.test-matrix .tm-source,
+  #resultTable.test-matrix thead .tm-source { position: static; }
+  #resultTable.test-matrix td.tm-row-note { position: static; background: transparent; }
 }
