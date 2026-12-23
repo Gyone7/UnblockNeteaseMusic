@@ -266,7 +266,7 @@ HTTPS 拦截需要客户端信任自签 CA：
 
 ## 配置
 
-常用环境变量（下表默认值以代码 `src/config.js` 为准；完整参数与实现说明见 [LX-SOURCE.md](./LX-SOURCE.md)）：
+常用环境变量（下表默认值以代码 `src/config.js` 为准；完整参数、平台搜索覆盖与已知限制见 [FEATURES.md](./FEATURES.md)）：
 
 | 变量 | 说明 | 默认值 |
 | --- | --- | --- |
@@ -380,7 +380,7 @@ CI 会在 Node.js 22 与 26 上执行语法检查、生成测试证书、单元�
 - 不要把 `certs/*.key`、`sources/`、`source/`、备份目录或包含 Key 的日志发布到公开仓库。
 - 代理能够看到客户端请求的明文内容，请只在可信设备上运行。
 
-发布前请阅读 [SECURITY.md](./SECURITY.md) 与 [PUBLISHING.md](./PUBLISHING.md)。
+发布前请阅读 [SECURITY.md](./SECURITY.md) 与 [发布检查清单](./docs/PUBLISHING.md)。
 
 ## 已知限制
 

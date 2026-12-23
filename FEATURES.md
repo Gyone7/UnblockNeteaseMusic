@@ -2,7 +2,7 @@
 
 > 本文描述当前部署版本（2026-11-28）的实际能力，适用于后续维护、部署和排障。
 >
-> 相关文档：[README](./README.md) · [LX 音源架构](./LX-SOURCE.md) · [请求日志模块](./LOG-MODULE.md) · [升级记录](./UPGRADES.md)
+> 相关文档：[README](./README.md) · [安全说明](./SECURITY.md) · [升级记录](./docs/UPGRADES.md) · [发布检查清单](./docs/PUBLISHING.md)
 
 ## 1. 项目定位
 
@@ -400,7 +400,7 @@ LX 运行时
 - CSV 导出做了公式注入防护。
 - 日志默认每页 50 条，单页上限 100 条。
 
-详细字段和接口见 [LOG-MODULE.md](./LOG-MODULE.md)。
+详细字段与接口见 `src/admin/log-query.js`、`src/admin/log-store.js` 与管理台「日志」页。
 
 ## 10. 健康检查、指标与常用 API
 
@@ -459,7 +459,7 @@ LX 运行时
 
 ## 11. 关键配置
 
-以下为当前默认值或常用值，完整列表见 [LX-SOURCE.md](./LX-SOURCE.md)。
+以下为当前默认值或常用值，完整列表见 `src/config.js` 与 `README.md` 的环境变量表。
 
 ### 11.1 路由与并发
 
@@ -629,3 +629,26 @@ docker compose up -d
 - 音源脚本在受限 `vm` 沙箱中运行，仅暴露必要宿主对象，不提供 `require`。
 - 不要把 `sources/`、`certs/`、`.env` 和付费 Key 提交到公开仓库。
 - 导入第三方音源前确认来源可信；脚本本身可能包含外部请求和密钥。
+
+## 16. 平台搜索覆盖
+
+音源脚本本身只负责「给定平台歌曲 ID → 返回直链」，**不包含搜索**。所以本项目补上了各平台的搜索（逻辑移植自 lx-music-desktop）：
+
+| 平台 | 搜索来源 | 传给音源的字段 |
+| --- | --- | --- |
+| `kg` 酷狗 | `songsearch.kugou.com/song_search_v2` | `hash`（按音质取对应 hash） |
+| `kw` 酷我 | `search.kuwo.cn/r.s` | `songmid` |
+| `tx` QQ音乐 | `u.y.qq.com/cgi-bin/musics.fcg`（zzcSign 签名） | `songmid` |
+| `mg` 咪咕 | `jadeite.migu.cn/music_search/v3`（签名） | `songId` |
+| `wy` 网易 | 无需搜索，直接用网易 `song id` | `id` |
+
+- `wy` 作为最后兜底；部分 VIP 歌曲音源会返回 500，此时会自动回退到前面的平台。
+- `qs`（汽水）未接入：lx 官方仓库没有对应搜索实现。
+
+## 17. 已知限制
+
+1. 每首「变灰」歌曲会触发一次平台搜索 + 一次音源取链，失败自动换下一个平台，因此首次播放可能有 1～2 秒延迟。
+2. 平台搜索依赖第三方公开接口，接口变动时需同步更新 `src/provider/lx/search/*`（可参考 lx-music-desktop 最新实现）。
+3. `wy` 通道对部分 VIP 歌可能 500，属音源侧限制。
+4. 音源脚本运行在受限沙箱（`vm`），仅暴露 `globalThis.lx`、`console`、定时器等必要对象，不提供 `require`。
+5. 目标主机的明文 80 端口在部分机房不稳定，代理会把上游统一升级为 https；若自建环境 443 也不通，需自行排查出口网络。
