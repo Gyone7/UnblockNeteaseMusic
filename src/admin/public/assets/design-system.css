@@ -1353,7 +1353,6 @@ table.res tbody tr.log-row.is-new { box-shadow: inset 2px 0 0 var(--accent); }
   #resultTable.test-matrix .tm-source,
   #resultTable.test-matrix thead .tm-source { position: sticky; left: 0; }
   #resultTable.test-matrix tbody .tm-source { z-index: 3; background: var(--panel); }
-  #resultTable.test-matrix tbody tr:nth-child(even) .tm-source { background: var(--panel-2); }
   #resultTable.test-matrix thead .tm-source { z-index: 5; background: var(--panel); }
   #resultTable.test-matrix td.tm-row-note { background: transparent; }
 }
