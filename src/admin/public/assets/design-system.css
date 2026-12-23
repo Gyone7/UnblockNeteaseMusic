@@ -1313,6 +1313,10 @@ table.res tbody tr.log-row.is-new { box-shadow: inset 2px 0 0 var(--accent); }
 .tm-cell.tm-empty:hover { background: transparent; }
 .tm-empty-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--tm-wait); vertical-align: middle; }
 .tm-cell small { display: block; margin-top: 3px; font-size: 10px; line-height: 1.2; color: var(--text-faint); font-variant-numeric: tabular-nums; }
+/* 平台级跳过（该音源未声明此平台）：整行合并成一格说明，不再留空白行 */
+.test-matrix td.tm-row-note { text-align: left; padding-left: 18px; }
+.tm-row-note .tm-dot { margin-right: 7px; }
+.tm-row-note .tm-row-note-text { font-size: 12px; color: var(--text-faint); vertical-align: middle; }
 
 /* ---- 按钮分级：次操作降一档 --------------------------------------------- */
 .btn.ghost.secondary {

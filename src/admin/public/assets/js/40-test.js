@@ -403,11 +403,13 @@ function openTestCell(td) {
   if (!tr) return;
   const key = (tr.dataset.source || '') + '\u0000' + (tr.dataset.platform || '');
   const g = groups.get(key);
-  const cell = g && g.cells.get(td.dataset.quality);
-  if (!cell || !cell.result) return;
+  if (!g) return;
+  const cell = td.dataset.quality ? g.cells.get(td.dataset.quality) : null;
+  const result = (cell && cell.result) || (td.classList.contains('tm-row-note') ? g.platformResult : null);
+  if (!result) return;
   document.querySelectorAll('.tm-cell.open').forEach(el => el.classList.remove('open'));
   td.classList.add('open');
-  openModal(cell.result);
+  openModal(result);
 }
 
 function platformNameOf(code) {
@@ -433,7 +435,7 @@ function ensureTestRow(source, platform, platformName) {
   tr.innerHTML = `<td class="tm-source" title="${esc(source || '')}">${esc(source || '')}</td>`
     + `<td class="tm-platform">${esc(platformName || platformNameOf(platform))}</td>`;
   tbody.appendChild(tr);
-  g = { source, platform, row: tr, cells: new Map(), results: [] };
+  g = { source, platform, row: tr, cells: new Map(), results: [], platformResult: null };
   testColumns.forEach(q => {
     const td = document.createElement('td');
     td.className = 'tm-cell';
@@ -466,7 +468,7 @@ function prepareGrid(sources, platforms, quality) {
       const cells = testColumns.map(q => `<td class="tm-cell" data-quality="${esc(q)}"></td>`).join('');
       tr.innerHTML = `${sourceCell}<td class="tm-platform">${esc(platformNameOf(code))}</td>${cells}`;
       tbody.appendChild(tr);
-      const g = { source, platform: code, row: tr, cells: new Map(), results: [] };
+      const g = { source, platform: code, row: tr, cells: new Map(), results: [], platformResult: null };
       testColumns.forEach(q => {
         g.cells.set(q, { td: tr.querySelector(`td[data-quality="${q}"]`), result: null });
       });
@@ -480,6 +482,27 @@ function prepareGrid(sources, platforms, quality) {
   updateTestCounts();
 }
 
+// 平台级结果（如「该音源未声明此平台」）没有音质档位，占不到任何一列；
+// 把整行合并成一格提示，避免出现一行空白、看起来像漏测。
+function renderPlatformRowNote(g, r) {
+  if (g.results.some(item => item && item.quality)) return;
+  const st = testStatusOf(r);
+  const dotClass = !st ? 'skip' : (st.cls === 'unsupported' ? 'uns' : st.cls);
+  const text = st && st.cls === 'unsupported'
+    ? '不支持 · 该音源未声明此平台'
+    : (st ? st.text : (testFailureLabel(r) || '未测试'));
+  const td = document.createElement('td');
+  td.className = 'tm-cell tm-row-note' + (st ? ' ' + st.cls : '');
+  td.colSpan = Math.max(1, testColumns.length);
+  td.innerHTML = `<span class="tm-dot ${dotClass}" role="img" aria-label="${esc(st ? st.text : text)}"></span><span class="tm-row-note-text">${esc(text)}</span>`;
+  td.title = [r.error, r.hint].filter(Boolean).join(' · ');
+  td.setAttribute('aria-label', text);
+  g.platformResult = r;
+  g.cells.forEach(cell => cell.td.remove());
+  g.cells.clear();
+  g.row.appendChild(td);
+}
+
 function addResult(r) {
   const key = (r.source || '') + '\u0000' + (r.platform || '');
   let g = groups.get(key);
@@ -491,6 +514,9 @@ function addResult(r) {
   if (cell) {
     cell.result = Object.assign({}, r, { quality: columnQuality });
     renderTestCell(cell, cell.result);
+  }
+  else if (!columnQuality && !g.platformResult) {
+    renderPlatformRowNote(g, r);
   }
   updateTestCounts();
 }
