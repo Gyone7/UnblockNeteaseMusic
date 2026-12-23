@@ -320,6 +320,11 @@ const trackOf = item => ({
 	singer: item && item.singer,
 	albumName: (item && item.albumName) || null,
 	interval: (item && item.interval) || null,
+	// 平台侧歌曲 id：歌词接口按平台取词时必须用它，不能再按歌名重搜。
+	songmid: (item && item.songmid) || null,
+	songId: (item && item.songId) || null,
+	hash: (item && item.hash) || null,
+	id: (item && item.id) || null,
 })
 
 module.exports = {

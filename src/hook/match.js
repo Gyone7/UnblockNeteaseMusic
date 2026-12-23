@@ -13,6 +13,7 @@ const logs = require('../admin/logs')
 const httpCache = require('../cache')
 const querystring = require('querystring')
 const quality = require('./quality')
+const lyricStore = require('../provider/lyrics')
 
 const pretendPlay = ctx => {
 	const {req, netease} = ctx
@@ -110,6 +111,18 @@ const tryMatch = ctx => {
 				immerseType: param.immerseType || null,
 			})
 			.then(song => {
+				// 记住这条歌最终由哪个平台/哪条条目供链，歌词请求按同一条目取词。
+				if (song && song.platform) lyricStore.remember(item.id, {
+					platform: song.platform,
+					track: song.track || null,
+					quality: song.quality || null,
+					song: {
+						name: item.name,
+						singer: Array.isArray(item.ar) ? item.ar.map(artist => artist && artist.name).filter(Boolean).join('、') : '',
+						albumName: item.al && item.al.name,
+						interval: item.dt ? Math.round(item.dt / 1000) : null,
+					},
+				})
 				item.type = song.codec === 'flac' || quality.isFlacUrl(song.url) ? 'flac' : 'mp3'
 				item.url = global.endpoint ? `${global.endpoint}/package/${crypto.base64.encode(song.url)}/${item.id}.${item.type}` : song.url
 				item.md5 = song.md5 || crypto.md5.digest(song.url)

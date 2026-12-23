@@ -92,6 +92,9 @@ const summarize = record => {
 		// 兜底回包方式（vip-cache / vip-batch-parts / state-cache / vip-synthesized）：
 		// 列表和详情都要能看到，弱网时一眼区分“真的失败”和“已用本地缓存顶上”。
 		fallback: record.fallback || null,
+		// 歌词由哪个平台补齐（kw/kg/tx/mg），便于确认歌词链路真的生效。
+		lyricSource: record.lyricSource || null,
+		lyricLines: record.lyricLines || null,
 		failureSide: store.failureKind(record) === 'upstream-fail'
 			? 'upstream'
 			: (store.failureKind(record) === 'source-fail' ? 'source' : null),
