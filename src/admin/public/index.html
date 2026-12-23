@@ -10,8 +10,8 @@
 <meta name="theme-color" content="#f1f0eb" />
 <title>UnblockNeteaseMusic 管理后台</title>
 <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml" />
-<link rel="stylesheet" href="/assets/admin.css?v=20261222a">
-<link rel="stylesheet" href="/assets/design-system.css?v=20261222a">
+<link rel="stylesheet" href="/assets/admin.css?v=20261223a">
+<link rel="stylesheet" href="/assets/design-system.css?v=20261223a">
 <script>
   // Apply the stored theme before the first paint so a dark-mode reload never
   // flashes a white canvas. The value is re-applied after load by the switcher.
@@ -216,6 +216,14 @@
         </div>
       </div>
       <div class="status-line" id="testMetaLine" role="status" aria-live="polite" aria-atomic="true">测试歌曲：等待搜索…</div>
+      <div class="tm-legend" id="tmLegend" aria-label="状态图例">
+        <span><i class="tm-dot ok" aria-hidden="true"></i>通过</span>
+        <span><i class="tm-dot warn" aria-hidden="true"></i>降级</span>
+        <span><i class="tm-dot bad" aria-hidden="true"></i>失败</span>
+        <span><i class="tm-dot skip" aria-hidden="true"></i>跳过</span>
+        <span><i class="tm-dot uns" aria-hidden="true"></i>不支持</span>
+        <span><i class="tm-dot wait" aria-hidden="true"></i>未测</span>
+      </div>
       <div class="table-wrap" tabindex="0" role="region" aria-label="测试结果矩阵，可滚动">
         <table class="res test-matrix" id="resultTable">
           <thead>
@@ -615,11 +623,11 @@
   </div>
 </div>
 
-<script src="/assets/js/00-core.js?v=20261222a" defer></script>
-<script src="/assets/js/10-github.js?v=20261222a" defer></script>
-<script src="/assets/js/20-updates.js?v=20261222a" defer></script>
-<script src="/assets/js/30-logs.js?v=20261222a" defer></script>
-<script src="/assets/js/40-test.js?v=20261222a" defer></script>
+<script src="/assets/js/00-core.js?v=20261223a" defer></script>
+<script src="/assets/js/10-github.js?v=20261223a" defer></script>
+<script src="/assets/js/20-updates.js?v=20261223a" defer></script>
+<script src="/assets/js/30-logs.js?v=20261223a" defer></script>
+<script src="/assets/js/40-test.js?v=20261223a" defer></script>
 </body>
 </html>
 

@@ -369,13 +369,18 @@ function renderTestCell(cell, r) {
   const st = testStatusOf(r);
   cell.td.className = 'tm-cell' + (st ? ' ' + st.cls : ' tm-empty');
   if (!st) {
-    cell.td.innerHTML = '<span class="tm-empty-dot" aria-hidden="true">·</span>';
+    cell.td.innerHTML = '<span class="tm-empty-dot" aria-hidden="true"></span>';
     cell.td.removeAttribute('title');
+    cell.td.removeAttribute('aria-label');
     return;
   }
-  cell.td.innerHTML = `<span class="tm-pill ${st.cls}">${esc(st.text)}</span>${st.sub ? `<small>${esc(st.sub)}</small>` : ''}`;
+  // 极简色点：颜色表示状态（绿通过 / 橙降级 / 红失败 / 灰跳过 / 虚线圈不支持），降级档位写在下方小字里。
+  const dotClass = st.cls === 'unsupported' ? 'uns' : st.cls;
+  cell.td.innerHTML = `<span class="tm-dot ${dotClass}" role="img" aria-label="${esc(st.text)}"></span>${st.sub ? `<small>${esc(st.sub)}</small>` : ''}`;
   cell.td.title = [
     matrixQualityLabel(r.quality),
+    st.text,
+    st.sub ? `实际 ${st.sub}` : '',
     r.actualQuality ? `实际 ${matrixQualityLabel(r.actualQuality)}` : '',
     testFailureLabel(r),
     r.format,
@@ -383,6 +388,7 @@ function renderTestCell(cell, r) {
     r.error,
     r.hint,
   ].filter(Boolean).join(' · ');
+  cell.td.setAttribute('aria-label', `${matrixQualityLabel(r.quality)}：${st.text}${st.sub ? ' ' + st.sub : ''}`);
 }
 
 function rebuildTestHead() {

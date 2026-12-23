@@ -1334,20 +1334,15 @@ table.res.test-matrix{width:100%;min-width:0;table-layout:auto}
 #resultTable.test-matrix thead{display:table-header-group !important}
 #resultTable.test-matrix tbody{display:table-row-group !important}
 #resultTable.test-matrix tr{display:table-row !important}
-.test-matrix th,.test-matrix td{border-bottom:1px solid var(--line-soft,#eceef2);border-right:1px solid var(--line-soft,#eceef2);white-space:nowrap}
-.test-matrix thead th{position:sticky;top:0;z-index:3;background:var(--table-head,#f7f8fa);text-align:center;font-size:11px;color:var(--text-dim,#555)}
-.test-matrix .tm-source{position:sticky;left:0;z-index:2;min-width:132px;max-width:180px;text-align:left;background:var(--panel,#fff);font-family:var(--font-mono);font-size:11.5px;overflow:hidden;text-overflow:ellipsis}
-.test-matrix thead .tm-source{z-index:5;background:var(--table-head,#f7f8fa);text-align:left}
-.test-matrix .tm-platform{min-width:62px;text-align:left;color:var(--text-dim,#555)}
+.test-matrix th,.test-matrix td{border-bottom:1px solid var(--line-soft);border-right:0;white-space:nowrap}
+.test-matrix thead th{position:sticky;top:0;z-index:3;background:var(--panel);text-align:center;font-size:11.5px;font-weight:600;color:var(--text-faint);padding-bottom:10px}
+.test-matrix .tm-source{position:sticky;left:0;z-index:2;min-width:132px;max-width:180px;text-align:left;background:var(--panel);font-family:var(--font-mono);font-size:11.5px}
+.test-matrix thead .tm-source{z-index:5;background:var(--panel);text-align:left}
+.test-matrix .tm-platform{min-width:62px;text-align:left;color:var(--text-dim)}
 .test-matrix .tm-q{min-width:68px}
-.test-matrix td.tm-cell{text-align:center;cursor:pointer;min-width:68px}
-.test-matrix td.tm-cell:hover{background:rgba(64,158,255,.08)}
-.tm-pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11.5px;line-height:1.5}
-.tm-pill.ok{background:rgba(52,199,89,.14);color:var(--ok,#1a7f37)}
-.tm-pill.warn{background:rgba(255,149,0,.16);color:var(--warn,#95601a)}
-.tm-pill.bad{background:rgba(255,59,48,.14);color:var(--bad,#b03838)}
-.tm-pill.skip{background:rgba(127,127,127,.14);color:var(--text-faint,#6b7280)}
-.tm-cell small{display:block;margin-top:1px;font-size:10px;opacity:.6}
+.test-matrix td.tm-cell{text-align:center;cursor:pointer;min-width:68px;padding-top:11px;padding-bottom:11px;transition:background var(--dur-fast)}
+.test-matrix tbody tr:hover td{background:var(--hover-soft)}
+.test-matrix td.tm-cell:hover{background:rgb(var(--accent-rgb) / .07)}
 /* 窄屏下测试矩阵保持真表格：横向滚动 + 固定音源列，不能退回卡片式竖排。
    旧版把 #resultTable 整体改成 block/grid，7 列会被拆成一条条窄块。 */
 @media (max-width:720px){

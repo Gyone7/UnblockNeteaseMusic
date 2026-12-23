@@ -70,6 +70,12 @@
   --ok-rgb: 21 115 71;
   --bad-rgb: 181 53 53;
   --warn-rgb: 139 87 15;
+  --tm-ok: #2bb673;
+  --tm-warn: #f0a020;
+  --tm-bad: #e5484d;
+  --tm-skip: #b9bfc9;
+  --tm-uns: #cfd3da;
+  --tm-wait: #e6e8ec;
   --bg-glow-1: transparent;
   --bg-glow-2: transparent;
   --table-head: #f3f2ed;
@@ -145,6 +151,12 @@
   --ok-rgb: 115 214 154;
   --bad-rgb: 255 133 128;
   --warn-rgb: 239 182 92;
+  --tm-ok: #4ade80;
+  --tm-warn: #fbbf24;
+  --tm-bad: #f87171;
+  --tm-skip: #5b6673;
+  --tm-uns: #4a5563;
+  --tm-wait: #2b323a;
   --bg-glow-1: transparent;
   --bg-glow-2: transparent;
   --table-head: #1c2024;
@@ -615,7 +627,7 @@ select { padding-right: 28px; }
 
 /* ---- Tags & pills: one square family ------------------------------------- */
 
-.badge, .pill, .runtime-pill, .tm-pill, .qchip, .tag,
+.badge, .pill, .runtime-pill, .qchip, .tag,
 .rt-chip, .black-chip, .ban-pair, .ban-platform, .rt-platform-badge, .cap-q {
   border-radius: 4px;
 }
@@ -668,7 +680,6 @@ select { padding-right: 28px; }
 }
 .runtime-pill { font-size: 11px; padding: 4px 8px; background: var(--surface-2); border-color: var(--line-soft); }
 .qchip { font-family: var(--font-mono); font-size: 11px; padding: 4px 7px; }
-.tm-pill { padding: 3px 6px; border-radius: 4px; font-size: 10.5px; }
 
 /* ---- Source library ------------------------------------------------------- */
 
@@ -1287,20 +1298,21 @@ table.res tbody tr.log-row.is-new { box-shadow: inset 2px 0 0 var(--accent); }
 .log-error-text { color: var(--bad); }
 .log-source { font-family: var(--font-mono); }
 
-/* ---- 测试矩阵：未测 / 跳过 / 不支持三态 ---------------------------------- */
-.tm-cell.tm-empty {
-  background: repeating-linear-gradient(135deg, transparent, transparent 6px, var(--hover-soft) 6px, var(--hover-soft) 7px);
-  cursor: default;
-}
-.tm-empty-dot { color: var(--text-faint); font-size: 13px; }
-.tm-pill.skip { background: var(--neutral-bg); color: var(--text-dim); border: 1px solid var(--line-soft); }
-.tm-pill.unsupported {
-  background: transparent;
-  color: var(--text-faint);
-  text-decoration: line-through;
-  border: 1px dashed var(--line-soft);
-}
-.tm-cell small { font-size: 10px; color: var(--text-faint); }
+/* ---- 测试矩阵：极简色点（通过 / 降级 / 失败 / 跳过 / 不支持 / 未测） -------- */
+.tm-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; margin: 2px 0 10px; font-size: 11.5px; color: var(--text-faint); }
+.tm-legend span { display: inline-flex; align-items: center; gap: 6px; }
+.tm-legend .tm-dot { width: 8px; height: 8px; box-shadow: none; }
+.tm-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; vertical-align: middle; flex: none; }
+.tm-dot.ok { background: var(--tm-ok); box-shadow: 0 0 0 3px rgb(var(--ok-rgb) / .16); }
+.tm-dot.warn { background: var(--tm-warn); box-shadow: 0 0 0 3px rgb(var(--warn-rgb) / .2); }
+.tm-dot.bad { background: var(--tm-bad); box-shadow: 0 0 0 3px rgb(var(--bad-rgb) / .16); }
+.tm-dot.skip { background: var(--tm-skip); }
+.tm-dot.uns { background: transparent; border: 1.5px dashed var(--tm-uns); }
+.tm-dot.wait { background: var(--tm-wait); }
+.tm-cell.tm-empty { background: transparent; cursor: default; }
+.tm-cell.tm-empty:hover { background: transparent; }
+.tm-empty-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--tm-wait); vertical-align: middle; }
+.tm-cell small { display: block; margin-top: 3px; font-size: 10px; line-height: 1.2; color: var(--text-faint); font-variant-numeric: tabular-nums; }
 
 /* ---- 按钮分级：次操作降一档 --------------------------------------------- */
 .btn.ghost.secondary {
@@ -1331,7 +1343,6 @@ table.res tbody tr.log-row.is-new { box-shadow: inset 2px 0 0 var(--accent); }
 
 /* ---- 深色辅助可读性 ------------------------------------------------------ */
 .test-state { font-size: 11px; }
-.tm-pill { font-size: 11px; }
 .badge { font-size: 11px; }
 
 /* ---- 移动端：工具条堆叠，危险操作独立成行 --------------------------------- */
