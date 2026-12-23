@@ -1218,17 +1218,9 @@ async function startSourceTest(name, inspectFirst) {
   switchTab('test');
   select.value = name;
   $('testPlatform').value = 'all';
-  const source = state.sources.find(item => item.name === name);
-  const declaredByPlatform = Object.values(source?.capabilities?.platforms || {}).map(item => item.qualitys || []);
-  const declared = [...new Set(declaredByPlatform.flat())];
-  const preference = ['flac', '320k', 'flac24bit', '128k'];
-  const representative = declared.slice().sort((a, b) => {
-    const coverage = q => declaredByPlatform.filter(items => items.includes(q)).length;
-    return coverage(b) - coverage(a) || preference.indexOf(a) - preference.indexOf(b);
-  })[0];
-  const selectable = Array.from($('testQuality').options).some(option => option.value === representative);
-  $('testQuality').value = selectable ? representative : 'all';
-  toast('正在测试音源：' + name + (selectable ? '（代表音质）' : '（全部音质）'));
+  // 从音源列表进入测试固定跑全部音质，不再挑代表音质，避免漏测平台声明的其它档位。
+  $('testQuality').value = 'all';
+  toast('正在测试音源：' + name + '（全部音质）');
   startTest();
 }
 
