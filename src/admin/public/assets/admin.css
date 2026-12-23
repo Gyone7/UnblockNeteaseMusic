@@ -1109,10 +1109,13 @@ table.res.test-matrix{width:100%;min-width:0;table-layout:auto;border-collapse:s
 .test-matrix tbody tr:last-child td{border-bottom:0}
 .test-matrix thead th{position:sticky;top:0;z-index:3;background:var(--panel);text-align:center;font-size:11.5px;font-weight:500;color:var(--text-faint);padding-top:10px;padding-bottom:10px}
 .test-matrix thead th small{display:block;margin-top:1px;font-weight:400;font-size:10px;opacity:.55}
-.test-matrix tbody td{background:var(--panel);transition:background var(--dur-fast)}
+.test-matrix tbody td{background:var(--panel)}
 .test-matrix tbody tr:nth-child(even) td{background:var(--panel-2)}
-.test-matrix tbody tr:hover td{background-image:linear-gradient(var(--hover-soft),var(--hover-soft))}
-.test-matrix td.tm-cell:hover{background-image:linear-gradient(rgb(var(--accent-rgb) / .07),rgb(var(--accent-rgb) / .07))}
+/* 悬停不再加任何底色/投影：单元格点击才打开详情，行高亮会干扰读矩阵。
+   design-system.css 里还有一条 table.res tbody tr:hover td 的通用悬停底色，
+   这里用更高优先级的 ID 选择器把它压掉。 */
+#resultTable.test-matrix tbody tr:hover td{background-color:var(--panel)}
+#resultTable.test-matrix tbody tr:nth-child(even):hover td{background-color:var(--panel-2)}
 /* 固定音源列：只有横向滚动离开起点时才出现窄投影，滚到最左自动收起（Element 固定列行为） */
 .test-matrix .tm-source{position:sticky;left:0;z-index:2;min-width:132px;max-width:190px;text-align:left;vertical-align:top;
   font-family:var(--font-mono);font-size:11.5px;transition:box-shadow var(--dur) var(--ease-out)}
