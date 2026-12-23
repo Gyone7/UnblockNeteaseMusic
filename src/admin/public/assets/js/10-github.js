@@ -339,6 +339,12 @@ function renderDisabled() {
     jump.classList.toggle('ghost', !showDisabled);
   }
   if (card) card.hidden = !showDisabled || !list.length;
+  const clearBtn = $('ghDisabledClearBtn');
+  if (clearBtn && !clearBtn.dataset.busy) {
+    clearBtn.disabled = !list.length;
+    clearBtn.textContent = list.length ? `全部删除（${list.length}）` : '全部删除';
+    clearBtn.title = list.length ? `永久删除全部 ${list.length} 个已停用音源` : '没有已停用的音源';
+  }
   const title = card && card.querySelector('h2');
   if (title) title.textContent = `已停用音源${list.length ? `（${list.length}）` : ''}`;
   const box = $('disabledList');
@@ -400,6 +406,43 @@ function renderDisabled() {
     };
   });
 }
+
+// 已停用音源整段清理：一次确认后由服务端删除 .disabled/ 下的全部脚本。
+// 只清 .disabled/ 根目录里的 .js（去重/历史归档在子目录，不受影响）。
+$('ghDisabledClearBtn').onclick = async () => {
+  const btn = $('ghDisabledClearBtn');
+  const list = (state && state.disabled) || [];
+  if (!list.length) { toast('没有已停用的音源', true); return; }
+  if (!await confirmDialog(`永久删除全部 ${list.length} 个已停用音源？文件会从 sources/.disabled/ 直接删除，无法恢复；要保留的先点「恢复」。`, {
+    title: '删除全部停用音源',
+    danger: true,
+    okText: '全部删除',
+  })) return;
+  btn.dataset.busy = '1';
+  btn.disabled = true;
+  btn.textContent = '删除中…';
+  try {
+    const data = await api('/api/sources/delete-disabled', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    const removed = (data.removed || []).length;
+    const failed = data.failed || [];
+    if (failed.length) {
+      toast(`已删除 ${removed} 个，${failed.length} 个失败：${failed.map(item => item.name).join('、')}`, true);
+    }
+    else if (removed) toast(`已删除 ${removed} 个停用音源`);
+    else toast(data.error || '没有可删除的停用音源', true);
+    await loadState();
+  } catch (e) { toast(e.message, true); }
+  finally {
+    delete btn.dataset.busy;
+    btn.disabled = false;
+    btn.textContent = '全部删除';
+    renderDisabled();
+  }
+};
 
 $('ghPruneBtn').onclick = async () => {
   if (!await confirmDialog('把所有最近测试“全失败”的音源移到 .disabled/？可随时恢复。', { title: '批量隔离', okText: '隔离' })) return;

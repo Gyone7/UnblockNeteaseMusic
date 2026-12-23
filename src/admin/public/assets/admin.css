@@ -744,28 +744,8 @@ table.res .empty { padding: 48px 12px; font-size: 13px; }
     table.res.log-table .log-path { white-space: normal; word-break: break-all; }
   }
 
-  /* ---- 测试结果：窄屏改为卡片 ---- */
-  @media (max-width: 900px) {
-    #view-test .table-wrap {
-      max-height: none; overflow: visible; border: 0; border-radius: 0; background: transparent;
-    }
-    #resultTable { display: block; width: 100%; min-width: 0; table-layout: auto; }
-    #resultTable colgroup, #resultTable thead { display: none; }
-    #resultTable tbody { display: block; width: 100%; }
-    #resultTable tbody tr {
-      display: grid; grid-template-columns: minmax(0, 1fr) auto;
-      gap: 5px 10px; padding: 12px 14px; margin-bottom: 8px;
-      border: 1px solid var(--line-soft); border-radius: 12px; background: var(--panel-2);
-    }
-    #resultTable tbody tr:last-child { margin-bottom: 0; }
-    #resultTable tbody td {
-      display: block; padding: 0; border: 0; background: transparent !important;
-      white-space: normal; overflow: visible; text-overflow: clip;
-    }
-
-#resultTable tr:has(td.empty) { display: block; padding: 0; border: 0; background: transparent; }
-    #resultTable tr:has(td.empty) td.empty { padding: 30px 8px; text-align: center; }
-  }
+  /* ---- 测试结果：任何宽度都保持真表格（横向滚动 + 固定音源列），
+     旧版把 #resultTable 转成 block/grid 卡片，会把 7 列拆成一条条窄块，已废弃 ---- */
 
   @media (max-width: 560px) {
     .modal-mask { padding: 10px; }
@@ -1031,6 +1011,20 @@ table.res .empty { padding: 48px 12px; font-size: 13px; }
   .drawer-grid .k { color: var(--text-faint); }
   .drawer-grid .v { color: var(--text); overflow-wrap: anywhere; }
   .drawer-grid a { color: var(--accent); text-decoration: none; }
+  /* ---- 抽屉：最近测试（音源 × 平台 × 音质） ---- */
+  .drawer-section p.drawer-test-note { color: var(--text-faint); }
+  .drawer-section p.drawer-test-summary { color: var(--text-dim); font-variant-numeric: tabular-nums; }
+  .drawer-test-groups { margin-top: 10px; display: flex; flex-direction: column; gap: 7px; }
+  .drawer-test-group { display: flex; align-items: baseline; gap: 10px; font-size: 12px; }
+  .drawer-test-platform { flex: none; min-width: 58px; color: var(--text-faint); }
+  .drawer-test-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; }
+  .drawer-test-chip { display: inline-flex; align-items: center; min-width: 0; }
+  .drawer-test-chip .tm-tag {
+    display: inline-flex; align-items: center; gap: 5px; height: 21px; padding: 0 7px;
+    border-radius: var(--radius-xs); border: 1px solid transparent;
+    font-size: 11.5px; line-height: 1; font-weight: 500; white-space: nowrap;
+  }
+  .drawer-test-chip .tm-tag em { font-style: normal; font-weight: 400; font-size: 10.5px; opacity: .72; font-variant-numeric: tabular-nums; }
   .drawer-foot { display: flex; gap: 8px; flex-wrap: wrap; padding: 14px 20px; border-top: 1px solid var(--line-soft); background: var(--panel-2); }
   @media (max-width: 900px) {
     .source-list-head { display: none; }
@@ -1103,33 +1097,61 @@ table.res .empty { padding: 48px 12px; font-size: 13px; }
 .rt-chip{display:inline-flex;align-items:center;gap:4px;padding:1px 6px;border-radius:6px;font-size:11.5px;background:rgba(64,158,255,.1);border:1px solid rgba(64,158,255,.25);color:inherit;max-width:100%;overflow:hidden;text-overflow:ellipsis}
 .rt-chip b{font-weight:500;font-size:10.5px;opacity:.6}
 .rt-chip.tail{background:rgba(230,162,60,.14);border-color:rgba(230,162,60,.45)}
-table.res.test-matrix{width:100%;min-width:0;table-layout:auto}
+/* 测试矩阵按 Element 表格规范：白底灰字表头、1px 边框 + 竖线、斑马纹、hover 整行浅色。
+   状态用 el-tag 形态（浅底 + 同色细边 + 深色文字），失败原因直接可读，不靠色点猜。 */
+table.res.test-matrix{width:100%;min-width:0;table-layout:auto;border-collapse:separate;border-spacing:0;
+  border:1px solid var(--line-soft);border-radius:var(--radius-md);font-size:12.5px;background:var(--panel)}
 #resultTable.test-matrix thead{display:table-header-group !important}
 #resultTable.test-matrix tbody{display:table-row-group !important}
 #resultTable.test-matrix tr{display:table-row !important}
-.test-matrix th,.test-matrix td{border-bottom:1px solid var(--line-soft);border-right:0;white-space:nowrap}
-.test-matrix thead th{position:sticky;top:0;z-index:3;background:var(--panel);text-align:center;font-size:11.5px;font-weight:600;color:var(--text-faint);padding-bottom:10px}
-.test-matrix .tm-source{position:sticky;left:0;z-index:2;min-width:132px;max-width:180px;text-align:left;background:var(--panel);font-family:var(--font-mono);font-size:11.5px}
-.test-matrix thead .tm-source{z-index:5;background:var(--panel);text-align:left}
-.test-matrix .tm-platform{min-width:62px;text-align:left;color:var(--text-dim)}
-.test-matrix .tm-q{min-width:68px}
-.test-matrix td.tm-cell{text-align:center;cursor:pointer;min-width:68px;padding-top:11px;padding-bottom:11px;transition:background var(--dur-fast)}
-.test-matrix tbody tr:hover td{background:var(--hover-soft)}
-.test-matrix td.tm-cell:hover{background:rgb(var(--accent-rgb) / .07)}
+.test-matrix th,.test-matrix td{border-bottom:1px solid var(--line-soft);border-right:1px solid var(--line-soft);white-space:nowrap;padding:9px 12px}
+.test-matrix th:last-child,.test-matrix td:last-child{border-right:0}
+.test-matrix tbody tr:last-child td{border-bottom:0}
+.test-matrix thead th{position:sticky;top:0;z-index:3;background:var(--panel);text-align:center;font-size:11.5px;font-weight:500;color:var(--text-faint);padding-top:10px;padding-bottom:10px}
+.test-matrix thead th small{display:block;margin-top:1px;font-weight:400;font-size:10px;opacity:.55}
+.test-matrix tbody td{background:var(--panel);transition:background var(--dur-fast)}
+.test-matrix tbody tr:nth-child(even) td{background:var(--panel-2)}
+.test-matrix tbody tr:hover td{background-image:linear-gradient(var(--hover-soft),var(--hover-soft))}
+.test-matrix td.tm-cell:hover{background-image:linear-gradient(rgb(var(--accent-rgb) / .07),rgb(var(--accent-rgb) / .07))}
+/* 固定音源列：只有横向滚动离开起点时才出现窄投影，滚到最左自动收起（Element 固定列行为） */
+.test-matrix .tm-source{position:sticky;left:0;z-index:2;min-width:132px;max-width:190px;text-align:left;vertical-align:top;
+  font-family:var(--font-mono);font-size:11.5px;transition:box-shadow var(--dur) var(--ease-out)}
+.test-matrix thead .tm-source{z-index:5;text-align:left}
+.test-matrix.is-scrolled .tm-source{box-shadow:6px 0 6px -4px rgb(0 0 0 / .15)}
+.test-matrix.is-scrolled thead .tm-source{box-shadow:6px 0 6px -4px rgb(0 0 0 / .15)}
+.test-matrix .tm-platform{min-width:66px;text-align:left;color:var(--text-dim)}
+.test-matrix .tm-q{min-width:76px}
+.test-matrix td.tm-cell{text-align:center;cursor:pointer;min-width:76px}
+
+/* 状态标签 = el-tag：浅底 + 同色细边 + 深色文字 */
+.test-matrix .tm-tag,.tm-legend .tm-tag{display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 8px;
+  border-radius:var(--radius-xs);font-size:11.5px;line-height:1;border:1px solid transparent;white-space:nowrap;font-weight:500}
+.test-matrix .tm-tag em{font-style:normal;font-weight:400;font-size:10.5px;opacity:.72;font-variant-numeric:tabular-nums}
+.tm-tag.ok{color:var(--ok);background:rgb(var(--ok-rgb) / .10);border-color:rgb(var(--ok-rgb) / .22)}
+.tm-tag.warn{color:var(--warn);background:rgb(var(--warn-rgb) / .10);border-color:rgb(var(--warn-rgb) / .26)}
+.tm-tag.bad{color:var(--bad);background:rgb(var(--bad-rgb) / .10);border-color:rgb(var(--bad-rgb) / .22)}
+.tm-tag.info{color:var(--text-dim);background:var(--surface-2,rgba(127,127,127,.08));border-color:var(--line-soft)}
+.tm-tag.empty{color:var(--text-faint);background:transparent;border-color:transparent}
+.test-matrix td.tm-cell .tm-empty-mark{color:var(--text-faint);font-size:12px}
+.test-matrix td.tm-cell.tm-row-note{text-align:center}
+.test-matrix .tm-row-note-text{color:var(--text-faint);font-size:12px}
 /* 窄屏下测试矩阵保持真表格：横向滚动 + 固定音源列，不能退回卡片式竖排。
    旧版把 #resultTable 整体改成 block/grid，7 列会被拆成一条条窄块。 */
 @media (max-width:720px){
   #view-test .table-wrap{
     display:block;max-height:64vh;overflow:auto;
-    border:1px solid var(--line-soft,#eceef2);border-radius:12px;background:var(--panel,#fff);
+    border:0;background:transparent;
   }
   #resultTable.test-matrix{display:table;width:max-content;min-width:100%;table-layout:auto}
   #resultTable.test-matrix thead{display:table-header-group !important}
   #resultTable.test-matrix tbody{display:table-row-group !important}
   #resultTable.test-matrix tr{display:table-row !important}
   #resultTable.test-matrix th,#resultTable.test-matrix td{display:table-cell !important}
-  #resultTable.test-matrix .tm-source{position:sticky;left:0;z-index:3}
-  #resultTable.test-matrix thead .tm-source{z-index:5}
+  #resultTable.test-matrix .tm-source{position:sticky;left:0;z-index:3;min-width:96px;max-width:118px;width:118px;
+    white-space:normal;word-break:break-word;font-size:11px}
+  #resultTable.test-matrix thead .tm-source{z-index:5;white-space:nowrap}
+  #resultTable.test-matrix td.tm-cell{min-width:70px;padding:8px 6px}
+  #resultTable.test-matrix .tm-tag{font-size:11px;padding:0 6px;height:21px}
 }
 
 /* ---- 窄屏横向滚动可见性：细滚动条 + 右缘渐隐 + 滑动提示 ---- */

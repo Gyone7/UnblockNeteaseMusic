@@ -1298,11 +1298,16 @@ function openSourceDetail(name) {
     health: source.health, runtime: source.runtime, capabilities: source.capabilities,
     cells: Array.from(sourceCells.entries()), autoJob,
   });
-  if (drawerSourceName === name && drawerSignature === drawerSig && !$('sourceDrawerMask').hidden) return;
+  if (drawerSourceName === name && drawerSignature === drawerSig && !$('sourceDrawerMask').hidden) {
+    // 内容没变也刷新一次测试记录：抽屉可能停在上一轮测试之前的状态。
+    if (typeof mountSourceTestSection === 'function') mountSourceTestSection(name);
+    return;
+  }
   drawerSignature = drawerSig;
   $('sourceDrawerBody').innerHTML = `
     <section class="drawer-section"><h4>音源信息</h4>${description}<div class="drawer-grid" style="margin-top:12px">${facts.map(([key, value]) => `<span class="k">${key}</span><span class="v">${value}</span>`).join('')}</div></section>
     <section class="drawer-section"><h4>当前状态</h4><div class="drawer-grid">${status.map(([key, value]) => `<span class="k">${key}</span><span class="v">${value}</span>`).join('')}</div>${failureHtml}</section>
+    <section class="drawer-section" data-drawer-tests><h4>最近测试</h4><p class="drawer-test-note">正在读取测试结果…</p></section>
     <section class="drawer-section"><h4>平台与音质</h4>${sourceCapabilitiesHtml(source)}</section>
     <section class="drawer-section"><h4>建议操作</h4>${next}</section>`;
   const actions = [];
@@ -1325,6 +1330,7 @@ function openSourceDetail(name) {
     return trigger && trigger.isConnected ? trigger : null;
   });
   $('sourceDrawerMask').hidden = false;
+  if (typeof mountSourceTestSection === 'function') mountSourceTestSection(name);
 }
 
 function closeSourceDrawer() {

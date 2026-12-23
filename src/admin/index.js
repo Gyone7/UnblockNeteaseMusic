@@ -612,6 +612,16 @@ on('POST', '/api/sources/delete-batch', async ({ req, res }) => {
 	return json(res, 200, Object.assign({ ok: result.removed.length > 0 }, result, { state: statePayload() }))
 })
 
+// 清空已停用音源：前端 disabledCard 的「全部删除」按钮调用。按服务端
+// .disabled/ 目录的实际内容删除，不依赖前端列表，避免列表过期时漏删或报“找不到”。
+on('POST', '/api/sources/delete-disabled', async ({ req, res }) => {
+	await readJson(req)
+	const names = sources.listDisabled().map(item => item.name)
+	if (!names.length) return json(res, 200, { ok: false, error: '没有已停用的音源', removed: [], failed: [], state: statePayload() })
+	const result = sourceService.removeSources(names, { disabled: true })
+	return json(res, 200, Object.assign({ ok: result.removed.length > 0 }, result, { state: statePayload() }))
+})
+
 // 扫描重复音源：前端 srcDedupeBtn 先查后确认。
 // exact = 字节完全相同；named = 同一 @name 下的多个版本（-2、-3 堆积）。
 on('GET', '/api/sources/duplicates', ({ res }) => {

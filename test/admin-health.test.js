@@ -111,6 +111,65 @@ test('进程崩溃后遗留的 running=true 在加载时恢复为 false', () => 
 	}
 })
 
+test('全部删除已停用音源：只清 .disabled 根目录的脚本，归档子目录和在用音源保持不动', async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'unm-admin-disabled-clear-'))
+	const previous = {
+		LX_SOURCES_DIR: process.env.LX_SOURCES_DIR,
+		LX_ROUTING_CONFIG_FILE: process.env.LX_ROUTING_CONFIG_FILE,
+	}
+	process.env.LX_SOURCES_DIR = dir
+	process.env.LX_ROUTING_CONFIG_FILE = path.join(dir, '.routing-config.json')
+	const sourcesPath = require.resolve('../src/admin/sources')
+	const servicePath = require.resolve('../src/admin/source-service')
+	for (const file of [adminPath, sourcesPath, servicePath]) delete require.cache[file]
+	const admin = require(adminPath)
+	const disabledDir = path.join(dir, '.disabled')
+	const archiveDir = path.join(disabledDir, '.history-1')
+	fs.mkdirSync(archiveDir, { recursive: true })
+	fs.writeFileSync(path.join(dir, 'keep.js'), '// keep')
+	fs.writeFileSync(path.join(disabledDir, 'a.js'), '// a')
+	fs.writeFileSync(path.join(disabledDir, 'b.js'), '// b')
+	fs.writeFileSync(path.join(archiveDir, 'a.js'), '// archived a')
+	const call = () => new Promise(resolve => {
+		const req = Object.assign(new EventEmitter(), { method: 'POST', url: '/api/sources/delete-disabled', headers: { 'content-type': 'application/json' } })
+		const res = new EventEmitter()
+		res.output = ''
+		res.writeHead = code => { res.statusCode = code }
+		res.write = data => { res.output += data }
+		res.end = data => { if (data) res.output += data; res.writableEnded = true; resolve({ status: res.statusCode, body: res.output ? JSON.parse(res.output) : null }) }
+		res.writableEnded = false
+		admin.handle(req, res)
+		setImmediate(() => {
+			req.emit('data', Buffer.from('{}'))
+			req.emit('end')
+		})
+	})
+	try {
+		const first = await call()
+		assert.equal(first.status, 200)
+		assert.deepEqual(first.body.removed.sort(), ['a.js', 'b.js'])
+		assert.deepEqual(first.body.failed, [])
+		assert.equal(fs.existsSync(path.join(disabledDir, 'a.js')), false)
+		assert.equal(fs.existsSync(path.join(disabledDir, 'b.js')), false)
+		assert.equal(fs.existsSync(path.join(archiveDir, 'a.js')), true, '归档子目录不在清空范围内')
+		assert.equal(fs.existsSync(path.join(dir, 'keep.js')), true, '在用音源不能被删除')
+
+		const second = await call()
+		assert.equal(second.status, 200)
+		assert.equal(second.body.ok, false)
+		assert.deepEqual(second.body.removed, [])
+		assert.match(second.body.error, /没有已停用的音源/)
+	}
+	finally {
+		for (const file of [adminPath, sourcesPath, servicePath]) delete require.cache[file]
+		fs.rmSync(dir, { recursive: true, force: true })
+		for (const [key, value] of Object.entries(previous)) {
+			if (value === undefined) delete process.env[key]
+			else process.env[key] = value
+		}
+	}
+})
+
 test('health payload is cheap and no longer exposes a default source', () => {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'unm-health-'))
 	process.env.LX_SOURCES_DIR = dir

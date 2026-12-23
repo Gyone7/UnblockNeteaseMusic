@@ -172,6 +172,8 @@ const setupUi = () => {
 		updateTestToggles() {},
 		updateTestCounts() {},
 		clearResults() { sandbox.stopActiveTest() },
+			// 抽屉里的“最近测试”缓存失效钩子，与测试流控制无关，stub 掉即可。
+			invalidateSourceTestReport() {},
 		prepareGrid() {},
 		addResult() {},
 		esc: value => String(value),

@@ -600,6 +600,66 @@ test('在线音源时间校验拒绝越界和空值，全选按钮文字随状�
 	assert.equal(element('ghaSelectAllBtn').textContent, '全选')
 })
 
+test('已停用音源提供全部删除入口，详情抽屉挂载最近测试区块', () => {
+	assert.match(html, /id="ghDisabledClearBtn"[^>]*disabled/)
+	assert.match(html, /全部删除/)
+	assert.match(script, /\/api\/sources\/delete-disabled/)
+	assert.match(script, /data-drawer-tests/)
+	assert.match(script, /function mountSourceTestSection\(name\)/)
+	assert.match(script, /function renderSourceTestSection\(source, report\)/)
+	// 抽屉里先给占位，再由 mountSourceTestSection 异步填充，打开时不能是空白区块。
+	assert.match(script, /data-drawer-tests><h4>最近测试<\/h4>/)
+	assert.match(css, /\.drawer-test-chip \.tm-tag\s*\{/)
+})
+
+test('详情抽屉的最近测试按音源过滤并汇总本轮结果', () => {
+	const sandbox = {
+		state: { platforms: [{ code: 'tx' }, { code: 'wy' }] },
+		testStatusOf(r) {
+			if (!r) return null
+			if (r.skipped && r.failureKind === 'unsupported') return { cls: 'unsupported', text: '不支持', sub: '' }
+			if (r.skipped) return { cls: 'skip', text: '跳过', sub: '' }
+			if (r.degraded) return { cls: 'warn', text: '降级', sub: r.actualQuality || '' }
+			if (r.ok) return { cls: 'ok', text: '通过', sub: '' }
+			return { cls: 'bad', text: '失败', sub: '' }
+		},
+		clientColumnQuality: quality => quality,
+		matrixQualityLabel: quality => ({ flac: '无损', '320k': '320K', '128k': '128K' })[quality] || quality,
+		qualityRank: quality => ({ '128k': 0, '320k': 1, flac: 2 })[quality] ?? 9,
+		platformNameOf: code => ({ tx: 'QQ音乐', wy: '网易云音乐' })[code] || code,
+		fmtTime: ms => 'T' + ms,
+		esc: value => String(value),
+	}
+	vm.runInNewContext(extract('function sourceTestRowsOf(report, source) {', '\nasync function mountSourceTestSection(name) {'), sandbox)
+	const report = {
+		updatedAt: 1000,
+		results: [
+			{ source: '甲', sourceFile: 'a.js', platform: 'tx', quality: 'flac', ok: true, kbps: 900 },
+			{ source: '甲', sourceFile: 'a.js', platform: 'tx', quality: '320k', degraded: true, actualQuality: '128k', kbps: 128 },
+			{ source: '甲', sourceFile: 'a.js', platform: 'wy', quality: '320k', error: '取链失败' },
+			{ source: '乙', sourceFile: 'b.js', platform: 'tx', quality: 'flac', ok: true },
+		],
+		done: { sources: [{ sourceFile: 'a.js', total: 3, passed: 1, degraded: 1, failed: 1, skipped: 0 }] },
+	}
+	const htmlText = sandbox.renderSourceTestSection({ name: 'a.js', displayName: '甲' }, report)
+	assert.match(htmlText, /可用 2\/3/)
+	assert.match(htmlText, /通过 1/)
+	assert.match(htmlText, /降级 1/)
+	assert.match(htmlText, /失败 1/)
+	assert.match(htmlText, /T1000/)
+	assert.match(htmlText, /QQ音乐/)
+	assert.match(htmlText, /网易云音乐/)
+	assert.doesNotMatch(htmlText, /乙/, '其它音源的结果不能混进这个音源的详情')
+	assert.equal(sandbox.sourceTestRowsOf(report, { name: 'a.js' }).length, 3)
+	// 旧报告没有 sourceFile 时按展示名回退匹配
+	assert.equal(sandbox.sourceTestRowsOf({ results: [{ source: '甲', platform: 'tx', quality: 'flac' }] }, { name: 'a.js', displayName: '甲' }).length, 1)
+
+	const other = sandbox.renderSourceTestSection({ name: 'c.js', displayName: '丙' }, report)
+	assert.match(other, /没有包含这个音源/)
+	const empty = sandbox.renderSourceTestSection({ name: 'c.js', displayName: '丙' }, { results: [] })
+	assert.match(empty, /还没有测试记录/)
+})
+
 test('日志重置会同时恢复顶部请求类型筛选', () => {
 	const elements = new Map()
 	const element = id => {

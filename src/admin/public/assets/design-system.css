@@ -1294,9 +1294,9 @@ table.res tbody tr.log-row.is-new { box-shadow: inset 2px 0 0 var(--accent); }
 .tm-legend span { display: inline-flex; align-items: center; gap: 6px; }
 .tm-legend .tm-dot { width: 8px; height: 8px; box-shadow: none; }
 .tm-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; vertical-align: middle; flex: none; }
-.tm-dot.ok { background: var(--tm-ok); box-shadow: 0 0 0 3px rgb(var(--ok-rgb) / .16); }
-.tm-dot.warn { background: var(--tm-warn); box-shadow: 0 0 0 3px rgb(var(--warn-rgb) / .2); }
-.tm-dot.bad { background: var(--tm-bad); box-shadow: 0 0 0 3px rgb(var(--bad-rgb) / .16); }
+.tm-dot.ok { background: var(--tm-ok); }
+.tm-dot.warn { background: var(--tm-warn); }
+.tm-dot.bad { background: var(--tm-bad); }
 .tm-dot.skip { background: var(--tm-skip); }
 .tm-dot.uns { background: transparent; border: 1.5px dashed var(--tm-uns); }
 .tm-dot.wait { background: var(--tm-wait); }
@@ -1348,9 +1348,12 @@ table.res tbody tr.log-row.is-new { box-shadow: inset 2px 0 0 var(--accent); }
   .log-toolbar-actions .btn.danger { width: 100%; }
   .health-overview { flex-wrap: wrap; }
 }
-/* 窄屏：取消音源列与提示格的粘性定位，避免横向滑动时文字互相叠压 */
+/* 窄屏保留固定音源列：单元格自带不透明底色，滚动时不会与平台列文字叠压 */
 @media (max-width: 640px) {
   #resultTable.test-matrix .tm-source,
-  #resultTable.test-matrix thead .tm-source { position: static; }
-  #resultTable.test-matrix td.tm-row-note { position: static; background: transparent; }
+  #resultTable.test-matrix thead .tm-source { position: sticky; left: 0; }
+  #resultTable.test-matrix tbody .tm-source { z-index: 3; background: var(--panel); }
+  #resultTable.test-matrix tbody tr:nth-child(even) .tm-source { background: var(--panel-2); }
+  #resultTable.test-matrix thead .tm-source { z-index: 5; background: var(--panel); }
+  #resultTable.test-matrix td.tm-row-note { background: transparent; }
 }

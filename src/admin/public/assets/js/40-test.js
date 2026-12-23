@@ -227,6 +227,7 @@ function restoreTestResults(data) {
 
 function clearResults() {
   stopActiveTest();
+  invalidateSourceTestReport();
   groups.clear();
   testSearches.clear();
   renderTestMeta();
@@ -365,18 +366,27 @@ function testStatusOf(r) {
   return { cls: 'bad', text: testFailureLabel(r) || '失败', sub: r.kbps ? r.kbps + 'k' : '' };
 }
 
+// 状态 → el-tag 形态（ok/warn/bad/info），失败原因直接写在标签里，不再靠色点猜。
+function testTagClass(st) {
+  if (!st) return 'info';
+  if (st.cls === 'ok') return 'ok';
+  if (st.cls === 'warn') return 'warn';
+  if (st.cls === 'bad') return 'bad';
+  return 'info';
+}
+
 function renderTestCell(cell, r) {
   const st = testStatusOf(r);
   cell.td.className = 'tm-cell' + (st ? ' ' + st.cls : ' tm-empty');
   if (!st) {
-    cell.td.innerHTML = '<span class="tm-empty-dot" aria-hidden="true"></span>';
+    cell.td.innerHTML = '<span class="tm-empty-mark" aria-hidden="true">—</span>';
     cell.td.removeAttribute('title');
     cell.td.removeAttribute('aria-label');
     return;
   }
-  // 极简色点：颜色表示状态（绿通过 / 橙降级 / 红失败 / 灰跳过 / 虚线圈不支持），降级档位写在下方小字里。
-  const dotClass = st.cls === 'unsupported' ? 'uns' : st.cls;
-  cell.td.innerHTML = `<span class="tm-dot ${dotClass}" role="img" aria-label="${esc(st.text)}"></span>${st.sub ? `<small>${esc(st.sub)}</small>` : ''}`;
+  const tag = testTagClass(st);
+  const label = st.text || '未知';
+  cell.td.innerHTML = `<span class="tm-tag ${tag}" role="img" aria-label="${esc(label)}${st.sub ? ' ' + esc(st.sub) : ''}">${esc(label)}${st.sub ? `<em>${esc(st.sub)}</em>` : ''}</span>`;
   cell.td.title = [
     matrixQualityLabel(r.quality),
     st.text,
@@ -391,10 +401,16 @@ function renderTestCell(cell, r) {
   cell.td.setAttribute('aria-label', `${matrixQualityLabel(r.quality)}：${st.text}${st.sub ? ' ' + st.sub : ''}`);
 }
 
+// 音质列头下的副标题，只对已知档位给一句人话解释（Element 表头双行样式）。
+const QUALITY_HINTS = { master: '最高', jymaster: '母带', hires: '高清', flac24bit: '24bit', flac: '无损', '320k': '有损', '128k': '标准' };
+
 function rebuildTestHead() {
   const table = $('resultTable');
   if (!table) return;
-  const head = testColumns.map(q => `<th class="tm-q" title="${esc(q)}">${esc(matrixQualityLabel(q))}</th>`).join('');
+  const head = testColumns.map(q => {
+    const hint = QUALITY_HINTS[q] || '';
+    return `<th class="tm-q" title="${esc(q)}">${esc(matrixQualityLabel(q))}${hint ? `<small>${esc(hint)}</small>` : ''}</th>`;
+  }).join('');
   table.querySelector('thead').innerHTML = `<tr><th class="tm-source">音源</th><th class="tm-platform">平台</th>${head}</tr>`;
 }
 
@@ -410,6 +426,151 @@ function openTestCell(td) {
   document.querySelectorAll('.tm-cell.open').forEach(el => el.classList.remove('open'));
   td.classList.add('open');
   openModal(result);
+}
+
+// ---- 音源详情抽屉：最近一次测试结果 ----
+// /api/test/results 只有“最近一轮”报告，抽屉里按音源过滤后展示，避免把
+// 其它音源的结果混进来。短期缓存 10 秒，同一次打开不会重复拉整份报告。
+const SOURCE_TEST_CACHE_MS = 10000;
+let sourceTestReport = null;
+let sourceTestReportAt = 0;
+let sourceTestReportLoading = null;
+
+function invalidateSourceTestReport() {
+  sourceTestReport = null;
+  sourceTestReportAt = 0;
+}
+
+async function loadSourceTestReport(force) {
+  if (!force && sourceTestReport && Date.now() - sourceTestReportAt < SOURCE_TEST_CACHE_MS) return sourceTestReport;
+  if (sourceTestReportLoading) return sourceTestReportLoading;
+  sourceTestReportLoading = api('/api/test/results')
+    .then(data => {
+      sourceTestReport = data || null;
+      sourceTestReportAt = Date.now();
+      return sourceTestReport;
+    })
+    .finally(() => { sourceTestReportLoading = null; });
+  return sourceTestReportLoading;
+}
+
+function sourceTestRowsOf(report, source) {
+  const rows = report && Array.isArray(report.results) ? report.results : [];
+  const file = String((source && source.name) || '');
+  const display = String((source && (source.displayName || source.name)) || '');
+  return rows.filter(item => {
+    const itemFile = String((item && item.sourceFile) || '');
+    // 新记录带 sourceFile，按文件名精确匹配；旧记录没有这个字段，退回按展示名。
+    if (itemFile) return itemFile === file;
+    return Boolean(display) && String((item && item.source) || '') === display;
+  });
+}
+
+function sourceTestDoneOf(report, source) {
+  const list = report && report.done && Array.isArray(report.done.sources) ? report.done.sources : [];
+  const file = String((source && source.name) || '');
+  return list.find(item => String((item && item.sourceFile) || '') === file) || null;
+}
+
+function sourceTestChip(r) {
+  const st = testStatusOf(r);
+  // 与测试矩阵同一套标签形态：颜色表示状态，标签正文写音质，非通过状态在 em 里补原因。
+  const tag = !st ? 'info' : (st.cls === 'ok' ? 'ok' : st.cls === 'warn' ? 'warn' : st.cls === 'bad' ? 'bad' : 'info');
+  const quality = clientColumnQuality(r.quality) || r.quality;
+  const label = quality ? matrixQualityLabel(quality) : (st ? st.text : '未测');
+  const em = !quality
+    ? ''
+    : (tag === 'warn' ? (st.sub || '降级') : (tag === 'bad' || tag === 'info' ? (st.text || '') : ''));
+  const title = [
+    quality ? matrixQualityLabel(quality) : '平台级结果',
+    st ? st.text : '未测',
+    r.actualQuality && r.actualQuality !== quality ? `实际 ${matrixQualityLabel(r.actualQuality)}` : '',
+    r.format || '',
+    r.kbps ? r.kbps + ' kbps' : '',
+    r.error || '',
+    r.hint || '',
+  ].filter(Boolean).join(' · ');
+  return `<span class="drawer-test-chip" title="${esc(title)}"><span class="tm-tag ${tag}">${esc(label)}${em ? `<em>${esc(em)}</em>` : ''}</span></span>`;
+}
+
+function renderSourceTestSection(source, report) {
+  const rows = sourceTestRowsOf(report, source);
+  const at = report && Number(report.updatedAt) ? fmtTime(report.updatedAt) : '';
+  if (!rows.length) {
+    const hasReport = Boolean(report && ((Array.isArray(report.results) && report.results.length) || report.plan || report.done));
+    if (!hasReport) {
+      return '<h4>最近测试</h4><p class="drawer-test-note">还没有测试记录。点下方「测试音源」跑一轮，各平台与音质的结果会显示在这里。</p>';
+    }
+    return `<h4>最近测试</h4><p class="drawer-test-note">${report && report.running ? '正在测试中，' : ''}最近一轮测试${at ? `（${at}）` : ''}没有包含这个音源。</p>`;
+  }
+  const done = sourceTestDoneOf(report, source);
+  const countOf = cls => rows.filter(item => (testStatusOf(item) || {}).cls === cls).length;
+  const passed = done ? Number(done.passed) || 0 : countOf('ok');
+  const degraded = done ? Number(done.degraded) || 0 : countOf('warn');
+  const skipped = done ? Number(done.skipped) || 0 : countOf('skip') + countOf('unsupported');
+  const failed = done
+    ? (Number(done.failed) || Math.max(0, (Number(done.total) || 0) - passed - degraded))
+    : countOf('bad');
+  const usable = passed + degraded;
+  const total = done ? Number(done.total) || 0 : passed + degraded + failed;
+  const order = (state.platforms || []).map(item => item.code);
+  const grouped = new Map();
+  rows.forEach(item => {
+    const code = item.platform || '';
+    if (!grouped.has(code)) grouped.set(code, []);
+    grouped.get(code).push(item);
+  });
+  const codes = Array.from(grouped.keys()).sort((a, b) => {
+    const ia = order.indexOf(a);
+    const ib = order.indexOf(b);
+    return (ia < 0 ? 999 : ia) - (ib < 0 ? 999 : ib) || String(a).localeCompare(String(b));
+  });
+  const groups = codes.map(code => {
+    const list = grouped.get(code).slice().sort((a, b) =>
+      qualityRank(a.quality) - qualityRank(b.quality) || String(a.quality || '').localeCompare(String(b.quality || '')));
+    return `<div class="drawer-test-group">
+      <span class="drawer-test-platform">${esc(platformNameOf(code))}</span>
+      <span class="drawer-test-chips">${list.map(sourceTestChip).join('')}</span>
+    </div>`;
+  }).join('');
+  const summary = [
+    `${at || '最近一轮'}`,
+    total ? `可用 ${usable}/${total}` : '只有平台级结果',
+    `通过 ${passed}`,
+    degraded ? `降级 ${degraded}` : '',
+    failed ? `失败 ${failed}` : '',
+    skipped ? `跳过 ${skipped}` : '',
+    report && report.running ? '测试进行中' : '',
+  ].filter(Boolean).join(' · ');
+  return `<h4>最近测试</h4><p class="drawer-test-summary">${esc(summary)}</p><div class="drawer-test-groups">${groups}</div>`;
+}
+
+async function mountSourceTestSection(name) {
+  const host = $('sourceDrawerBody');
+  const section = host && host.querySelector('[data-drawer-tests]');
+  if (!section) return;
+  section.dataset.for = name;
+  const source = (state.sources || []).find(item => item.name === name);
+  if (!source) return;
+  const isCurrent = () => {
+    const live = $('sourceDrawerBody');
+    const target = live && live.querySelector('[data-drawer-tests]');
+    return Boolean(target && target.dataset.for === name && drawerSourceName === name);
+  };
+  const apply = html => {
+    const live = $('sourceDrawerBody');
+    const target = live && live.querySelector('[data-drawer-tests]');
+    if (!target || target.dataset.for !== name || drawerSourceName !== name) return;
+    if (target.innerHTML !== html) target.innerHTML = html;
+  };
+  try {
+    const report = await loadSourceTestReport();
+    if (!isCurrent()) return;
+    apply(renderSourceTestSection(source, report));
+  }
+  catch (error) {
+    apply(`<h4>最近测试</h4><p class="drawer-test-note">读取测试结果失败：${esc(error.message || '请求失败')}</p>`);
+  }
 }
 
 function platformNameOf(code) {
@@ -487,14 +648,13 @@ function prepareGrid(sources, platforms, quality) {
 function renderPlatformRowNote(g, r) {
   if (g.results.some(item => item && item.quality)) return;
   const st = testStatusOf(r);
-  const dotClass = !st ? 'skip' : (st.cls === 'unsupported' ? 'uns' : st.cls);
   const text = st && st.cls === 'unsupported'
     ? '不支持 · 该音源未声明此平台'
     : (st ? st.text : (testFailureLabel(r) || '未测试'));
   const td = document.createElement('td');
   td.className = 'tm-cell tm-row-note' + (st ? ' ' + st.cls : '');
   td.colSpan = Math.max(1, testColumns.length);
-  td.innerHTML = `<span class="tm-dot ${dotClass}" role="img" aria-label="${esc(st ? st.text : text)}"></span><span class="tm-row-note-text">${esc(text)}</span>`;
+  td.innerHTML = `<span class="tm-row-note-text">${esc(text)}</span>`;
   td.title = [r.error, r.hint].filter(Boolean).join(' · ');
   td.setAttribute('aria-label', text);
   g.platformResult = r;
@@ -616,6 +776,8 @@ function startTest() {
   });
   stream.addEventListener('done', e => {
     if (!isCurrent()) return;
+    // 本轮结束后抽屉里的“最近测试”必须重新拉取，不能继续用开测前的缓存。
+    invalidateSourceTestReport();
     const s = JSON.parse(e.data);
     const passed = Number(s.passed) || 0;
     const degraded = Number(s.degraded) || 0;
@@ -646,6 +808,20 @@ function startTest() {
   stream.onerror = () => finish('连接中断，请重试。');
 }
 $('startTest').onclick = startTest;
+
+// 固定音源列的投影只在横向滚离起点时出现，滚回最左就收起（Element 固定列的做法）。
+(function bindMatrixScrollShadow() {
+  const table = $('resultTable');
+  const wrap = table && table.closest('.table-wrap');
+  if (!wrap) return;
+  const sync = () => {
+    const scrolled = wrap.scrollLeft > 0;
+    table.classList.toggle('is-scrolled', scrolled);
+  };
+  wrap.addEventListener('scroll', sync, { passive: true });
+  window.addEventListener('resize', sync, { passive: true });
+  sync();
+})();
 
 // 取消测试：先通知服务端置中止位，再关闭本地 SSE。
 // 已完成的结果保留；后台 tester 会在当前这一项返回后收尾。
