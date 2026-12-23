@@ -230,7 +230,16 @@ const proxy = {
 			}
 			const {req, res} = ctx
 			const url = parse(req.url)
-			const options = request.configure(req.method, url, req.headers)
+			// 目标主机的明文 80 端口从机房侧极不稳定（实测同一接口 30ms~7s，偶发直接
+			// 超时），而 443 稳定在 35ms 左右。客户端仍有部分接口走 http，比如
+			// 自定义换肤上传图片前的 /api/nos/token/alloc：上游一超时代理只能回 502，
+			// 客户端就表现为「换肤失败 / 网络异常」。
+			// 只把上游请求升级成 https，req.url 保持客户端的原始形态，
+			// 避免影响后续 filter / 日志 / 缓存对原始 URL 的判断。
+			const upstream = url.protocol === 'http:' && hook.target.host.has(url.hostname)
+				? parse('https://' + url.host + url.path)
+				: url
+			const options = request.configure(req.method, upstream, req.headers)
 			let settled = false
 			let timer = null
 			const finish = (fn, value) => {
@@ -245,7 +254,7 @@ const proxy = {
 			}
 			req.once('aborted', abortUpstream)
 			if (res) res.once('close', () => { if (!res.writableFinished) abortUpstream() })
-			ctx.proxyReq = request.create(url)(options)
+			ctx.proxyReq = request.create(upstream)(options)
 			.on('response', proxyRes => {
 				ctx.proxyRes = proxyRes
 				if (res) res.once('close', () => { if (!res.writableFinished && ctx.proxyRes) ctx.proxyRes.destroy() })
