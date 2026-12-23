@@ -253,7 +253,6 @@ const enrich = async (platform, item, timeoutMs = 8000) => {
 
 module.exports = {
 	QUALITY_TIERS,
-	SIZE_ERROR_MB,
 	NON_AUDIO_MAX_SIZE_MB,
 	KW_ANTI_THEFT_MAX_SIZE_MB,
 	roundMB,
@@ -262,5 +261,5 @@ module.exports = {
 	auditBySize,
 	enrich,
 	// 单测用，不参与运行流程。
-	__testing: { kgQuality, wyQuality, KG_QUALITY_MAP, WY_QUALITY_MAP },
+	__testing: { kgQuality, wyQuality, KG_QUALITY_MAP, WY_QUALITY_MAP }
 }

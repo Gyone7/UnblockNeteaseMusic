@@ -94,4 +94,8 @@ const run = async (priority, action) => {
 	}
 }
 
-module.exports = { acquire, run, stats, release }
+module.exports = {
+	run,
+	stats,
+	release
+}

@@ -86,10 +86,6 @@ const readScriptInfo = filePath => {
 }
 
 module.exports = {
-	HEADER_LIMIT,
-	OFFICIAL_KEYS,
-	EXTENSION_KEYS,
 	parseHeader,
-	parseScriptInfo,
-	readScriptInfo,
+	readScriptInfo
 }

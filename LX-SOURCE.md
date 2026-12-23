@@ -152,7 +152,7 @@ src/provider/match.js  match(id)
 - 客户端的 `hires` / `dolby` / `jymaster` 读 `privilege.flag` 的第 12、14、16 位；`jyeffect`(17) / `sky`(18) / `vivid`(21) 已下线，对应能力位在伪装 SVIP 时一并清掉，菜单不再放出这些入口。试听位（第 10 位）同样清除，否则只改 `plLevel` 仍会被客户端降级。
 - `LX_SOURCE_FOLLOW_LEVEL=true` 时，客户端五个音质选项按原始档位精确取链：`lossless` 按 `flac`、`hires` 按 `hires`、`jymaster`（超清母带 Master）按 `master`、`exhigh` 按 `320k`、`standard` 按 `128k`，`dolby`/`atmos` 仍按 `atmos`。旧版本客户端或旧脚本里的 `jyeffect`（高清臻音）/ `spatial*` 旧名统一归一为 `hires`，复用 Hi-Res 阶梯；`sky` / `vivid` 仅保留音源侧兼容映射，菜单不再放出。跨档降级只沿显式阶梯执行：例如 Master 依次尝试 `master → hires → flac24bit → flac`，Hi-Res 依次尝试 `hires → flac24bit → flac → 320k`；普通解析度文件不能冒充空间音频。客户端若发送英文展示名（`surround` / `audio_vivid` / `sq` / `hi-res` / `master`），代理会先归一化到上述档位。
 - 客户端请求的 `level` 是唯一档位依据，`br` 只在 `level` 缺失时补充。无损不会再静默升级成母带；要取母带，客户端必须明确发送 `jymaster/master`。空间音频与普通解析度档位分开验证，不能用普通 Hi-Res 冒充空间音频。
-- 路由顺序为：目标档位阶段（`master` → `hires` → `flac24bit` → `flac` …）→ 同档位内先排声明该档位的音源 → 同一音源内按配置平台顺序。不同档位不并发，当前档全部失败/耗尽后才进入下一档；实现见 `src/provider/lx/routing.js`、`route-executor.js` 与 `index.js`。
+- 路由顺序为：目标档位阶段（`master` → `hires` → `flac24bit` → `flac` …）→ 同档位内先排声明该档位的音源 → 同一音源内按配置平台顺序。不同档位不并发，当前档全部失败/耗尽后才进入下一档；实现见 `src/provider/lx/routing.js` 与 `index.js`。
 - 这是本地显示层面的伪装，不会获得真实会员权益；实际音质取决于已导入音源是否真的返回对应档位。
 
 改完需要重启网易云客户端（会员状态在客户端启动时读取并缓存），再进入「设置 → 音质」选择无损 / Hi-Res。

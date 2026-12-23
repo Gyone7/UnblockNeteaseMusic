@@ -643,10 +643,8 @@ module.exports = {
 	parseHeader,
 	metaOf,
 	compareVersions,
-	inspectUpdateTarget,
-	sourceIdentityOf,
 	sameSourceIdentity,
 	checkOne,
 	checkAll,
-	applyUpdate,
+	applyUpdate
 }

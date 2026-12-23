@@ -1353,22 +1353,17 @@ const setAuto = patch => {
 }
 
 module.exports = {
-	QUERIES,
 	discover,
 	analyzeRepo,
 	importItems,
-	fetchScript,
 	testScript,
 	pull,
-	pullRepo,
 	runPull,
 	runRepoPull,
 	status,
 	decorateAnalysis,
 	startAutoPull,
-	stopAutoPull,
 	setAuto,
-	parseRepoRef,
 	repoList,
 	removeRepo,
 	removeUnanalyzed,
@@ -1376,11 +1371,8 @@ module.exports = {
 	startBatchAnalysis,
 	stopBatchAnalysis,
 	batchAnalysisSnapshot,
-	mergeRepoRegistry,
 	renameOrigin,
 	storedAnalysis,
-	harvestSnapshot,
-	autoHarvest,
 	readOrigins,
 	__testing: {
 		fetchDownload,
@@ -1394,5 +1386,5 @@ module.exports = {
 		downloadCandidates: githubClient.downloadCandidates,
 		rateStatus: githubClient.rateStatus,
 		resetRate: githubClient.resetRate,
-	},
+	}
 }

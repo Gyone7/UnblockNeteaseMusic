@@ -584,7 +584,5 @@ module.exports = {
 	summary,
 	facets,
 	query,
-	exportData,
-	summarize,
-	normalizeOptions,
+	exportData
 }

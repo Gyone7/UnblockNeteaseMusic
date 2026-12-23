@@ -430,6 +430,5 @@ module.exports = {
 	bumpCell,
 	cellFailureRank,
 	failureLimit: FAILURE_LIMIT,
-	banTtl: BAN_TTL,
-	flush: persistNow,
+	flush: persistNow
 }

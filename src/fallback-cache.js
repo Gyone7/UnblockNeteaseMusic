@@ -188,4 +188,9 @@ const createCache = (name, options = {}) => {
 	}
 }
 
-module.exports = {createCache, loginHash, paramHash, stableValue, persistenceEnabled}
+module.exports = {
+	createCache,
+	loginHash,
+	paramHash,
+	stableValue
+}

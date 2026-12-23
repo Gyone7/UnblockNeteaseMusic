@@ -113,4 +113,10 @@ const probeFlacDetails = (url, deadline) => new Promise(resolve => {
 		.catch(() => finish(null))
 })
 
-module.exports = { isMediaType, isEncryptedMediaUrl, probeOnce, probe, probeLog, parseFlacHeader, probeFlacDetails }
+module.exports = {
+	isEncryptedMediaUrl,
+	probeOnce,
+	probe,
+	probeLog,
+	probeFlacDetails
+}

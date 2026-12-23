@@ -611,7 +611,7 @@ input[type=checkbox], input[type=radio] {
 }
 select { padding-right: 28px; }
 .field { margin-bottom: 12px; min-width: 0; }
-.field > label, .field-label {
+.field > label {
   display: block;
   font-size: 12px;
   font-weight: 500;
@@ -627,8 +627,7 @@ select { padding-right: 28px; }
 
 /* ---- Tags & pills: one square family ------------------------------------- */
 
-.badge, .pill, .runtime-pill, .qchip, .tag,
-.rt-chip, .black-chip, .ban-pair, .ban-platform, .rt-platform-badge, .cap-q {
+.badge, .pill, .runtime-pill, .tag, .rt-chip, .ban-pair, .ban-platform, .rt-platform-badge, .cap-q {
   border-radius: 4px;
 }
 .badge {
@@ -679,7 +678,6 @@ select { padding-right: 28px; }
   color: var(--text-dim);
 }
 .runtime-pill { font-size: 11px; padding: 4px 8px; background: var(--surface-2); border-color: var(--line-soft); }
-.qchip { font-family: var(--font-mono); font-size: 11px; padding: 4px 7px; }
 
 /* ---- Source library ------------------------------------------------------- */
 
@@ -935,21 +933,14 @@ table.res tbody tr.log-row.is-new { box-shadow: inset 2px 0 0 var(--accent); }
 }
 .runtime-item.expanded { background: rgb(var(--accent-rgb) / .035); }
 .runtime-item.open { box-shadow: inset 2px 0 0 var(--bad); }
-.runtime-item.half { box-shadow: inset 2px 0 0 var(--warn); }
-.switch-item, .platform-item, .routing-box, .gh-item, .gha-imported-item {
+
+.gha-imported-item {
   border-radius: var(--radius-md);
   background: var(--surface-2);
   border-color: var(--line-soft);
 }
-.src, .sk-card { border-radius: var(--radius-lg); background: var(--surface-1); border-color: var(--line); }
+.src { border-radius: var(--radius-lg); background: var(--surface-1); border-color: var(--line); }
 .src:hover { border-color: var(--line-hover); box-shadow: none; transform: translateY(-2px); }
-.routing-policy input[type=number] {
-  background: var(--bg-2);
-  border-color: var(--line);
-  border-radius: var(--radius-xs);
-  font-size: 12.5px;
-}
-.platform-item.over, .switch-item.over { border-color: var(--accent); box-shadow: 0 0 0 2px rgb(var(--accent-rgb) / .12); }
 
 /* ---- Modals, drawer, dialogs, palette ------------------------------------ */
 
@@ -1136,7 +1127,7 @@ table.res tbody tr.log-row.is-new { box-shadow: inset 2px 0 0 var(--accent); }
 .state-error .btn { margin-top: 10px; }
 .skeleton-row td { padding: 9px 10px; }
 .skeleton-bar { display: inline-block; height: 12px; border-radius: var(--radius-xs); background: linear-gradient(90deg, transparent, var(--hover-soft), transparent); background-size: 200% 100%; animation: shimmer 1.5s var(--ease-out) infinite; }
-.mono, .source-file, .src-file, .runtime-name .nm, .detail-pre, .test-matrix .tm-source {
+.mono, .source-file, .runtime-name .nm, .detail-pre, .test-matrix .tm-source {
   font-family: var(--font-mono);
 }
 .gha-field input[type="number"] { width: 68px; }

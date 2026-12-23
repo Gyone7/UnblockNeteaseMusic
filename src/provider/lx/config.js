@@ -70,4 +70,8 @@ const config = trace => {
 	return { platforms, quality }
 }
 
-module.exports = { PLATFORM_NAMES, LEVEL_QUALITY, qualityOf, config }
+module.exports = {
+	PLATFORM_NAMES,
+	LEVEL_QUALITY,
+	config
+}

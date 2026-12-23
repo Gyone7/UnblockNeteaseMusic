@@ -322,4 +322,9 @@ const trackOf = item => ({
 	interval: (item && item.interval) || null,
 })
 
-module.exports = { sourceContext, ensureReady, musicInfoKey, attempt, trackOf, withTimeout }
+module.exports = {
+	sourceContext,
+	ensureReady,
+	attempt,
+	withTimeout
+}

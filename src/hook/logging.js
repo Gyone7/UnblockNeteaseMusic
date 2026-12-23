@@ -160,12 +160,9 @@ const finishRequestLog = ctx => {
 
 module.exports = {
 	RESPONSE_PREVIEW_LIMIT,
-	summarizeParam,
-	summarizeRequestParam,
 	previewPatch,
 	previewOrdinaryResponse,
-	trackIdsOf,
 	rawRequestLog,
 	startRequestLog,
-	finishRequestLog,
+	finishRequestLog
 }

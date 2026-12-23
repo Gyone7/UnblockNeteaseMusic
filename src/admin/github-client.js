@@ -327,8 +327,6 @@ const downloadText = url => fetchDownload(url, Math.max(20000, Number(config.git
 const downloadBuffer = url => fetchDownload(url, Math.max(30000, Number(config.github.timeoutMs) * 4), '仓库包')
 
 module.exports = {
-	apiUrl,
-	apiBases,
 	apiHeaders,
 	downloadCandidates,
 	fetchDownload,
@@ -337,5 +335,5 @@ module.exports = {
 	requestJson,
 	rateStatus,
 	resetRate,
-	__testing: {apiUrl, apiBases, apiHeaders, downloadCandidates, mirrorUrl, rateState, apiState, takeRate, setBaseCooldown, fetchOnce},
+	__testing: {apiUrl, apiBases, apiHeaders, downloadCandidates, mirrorUrl, rateState, apiState, takeRate, setBaseCooldown, fetchOnce}
 }

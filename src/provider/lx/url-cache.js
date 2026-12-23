@@ -271,4 +271,20 @@ const clear = () => {
 
 const stats = () => ({ hits, misses, entries: cache.size, freshMs: FRESH_MS, persisted: persistEnabled() })
 
-module.exports = { TTL, MAX, FRESH_MS, identityOf, keyOf, validate, get, best, set, markProbed, isFresh, remove, removeKey, clear, stats, flush: persistNow }
+module.exports = {
+	TTL,
+	MAX,
+	identityOf,
+	keyOf,
+	validate,
+	get,
+	best,
+	set,
+	markProbed,
+	isFresh,
+	remove,
+	removeKey,
+	clear,
+	stats,
+	flush: persistNow
+}

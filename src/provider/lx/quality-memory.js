@@ -259,8 +259,6 @@ module.exports = {
 	scoreOf,
 	rememberSong,
 	recallSong,
-	prepareSourceList,
-	rankCandidates,
 	stats,
-	flush: persistNow,
+	flush: persistNow
 }

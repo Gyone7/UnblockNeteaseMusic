@@ -136,12 +136,7 @@ const snapshot = runtime => {
 }
 
 module.exports = {
-	PLATFORM_KEYS,
-	OFFICIAL_QUALITIES,
-	normalizeActionList,
-	normalizePlatformEntry,
 	normalizePlatforms,
 	supportsMusicUrl,
-	normalizeAlerts,
-	snapshot,
+	snapshot
 }

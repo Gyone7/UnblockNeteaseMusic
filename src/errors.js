@@ -81,4 +81,9 @@ const toPublic = error => {
 	}
 }
 
-module.exports = { ERROR_CODES, HTTP_STATUS, AppError, isAppError, statusOf, normalize, toPublic }
+module.exports = {
+	AppError,
+	isAppError,
+	normalize,
+	toPublic
+}

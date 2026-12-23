@@ -117,7 +117,6 @@ module.exports = {
 	API_PATHS,
 	BATCH_PATHS,
 	USER_DETAIL_PATTERNS,
-	entryOf,
 	roleOf,
 	isTarget,
 	isVipPath,
@@ -125,5 +124,5 @@ module.exports = {
 	isUserDetail,
 	cacheKindOf,
 	pathsOfRole,
-	xeapiPath,
+	xeapiPath
 }

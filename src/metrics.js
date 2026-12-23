@@ -131,4 +131,8 @@ const render = () => {
 	return lines.join('\n') + '\n'
 }
 
-module.exports = { recordRequest, recordAdmin, render, escapeLabel }
+module.exports = {
+	recordRequest,
+	recordAdmin,
+	render
+}

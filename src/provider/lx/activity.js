@@ -40,4 +40,10 @@ const snapshot = () => ({
 	clientActive: recent(),
 })
 
-module.exports = { markClientRequest, markSongRequest, recent, idleFor, waitIdle, snapshot }
+module.exports = {
+	markClientRequest,
+	markSongRequest,
+	recent,
+	waitIdle,
+	snapshot
+}

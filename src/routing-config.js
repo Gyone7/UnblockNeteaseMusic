@@ -582,10 +582,6 @@ const exportPolicy = () => {
 load()
 
 module.exports = {
-	PLATFORM_CODES,
-	SOURCE_MODES,
-	QUALITY_FLOORS,
-	QUALITY_PREFERENCES,
 	PRESETS,
 	value,
 	get: value,
@@ -598,12 +594,9 @@ module.exports = {
 	exportPolicy,
 	normalizeQuality,
 	normalizePlatforms,
-	normalizeSources,
-	normalizeBlocked,
 	renameSource,
 	forgetSource,
-	forgetSources,
 	publicSnapshot,
 	snapshot: publicSnapshot,
-	file: CONFIG_FILE,
+	file: CONFIG_FILE
 }

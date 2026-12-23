@@ -73,4 +73,9 @@ const load = () => {
 	return {key, cert, keyPath, certPath}
 }
 
-module.exports = { load, resolve, candidates, validate, ROOT }
+module.exports = {
+	load,
+	resolve,
+	candidates,
+	validate
+}

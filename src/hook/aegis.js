@@ -94,9 +94,7 @@ const handle = (ctx, netease) => {
 }
 
 module.exports = {
-	KEY_EXCHANGE_PATHS,
 	isKeyExchange,
 	blocking,
-	suppressedPayload,
-	handle,
+	handle
 }

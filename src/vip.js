@@ -574,13 +574,9 @@ module.exports = {
 	mode,
 	uids,
 	audioLevel,
-	getOwnerUid,
-	rememberOwnerUid,
 	applyLocalVip,
 	synthesizeResponse: synthesizeVipResponse,
 	patchItem,
-	patchNpuDelivery,
-	patchAbtest,
 	// 供单元测试直接指定伪装等级，不依赖进程环境变量。
-	_internal: {patchEntitlement, patchAccount},
+	_internal: {patchEntitlement, patchAccount}
 }

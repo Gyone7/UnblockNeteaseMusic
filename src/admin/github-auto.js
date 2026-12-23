@@ -695,7 +695,6 @@ module.exports = {
 	stop,
 	saveSettings,
 	removeRepos,
-	repoRows,
 	startScheduler,
 	stopScheduler,
 	__testing: {
@@ -710,5 +709,5 @@ module.exports = {
 		resetProgress,
 		importCandidates,
 		testCandidate,
-	},
+	}
 }

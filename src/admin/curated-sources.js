@@ -1153,7 +1153,6 @@ const status = () => {
 
 module.exports = {
 	PRESETS,
-	DEFAULT_SETTINGS,
 	status,
 	sync,
 	stop,
@@ -1172,5 +1171,5 @@ module.exports = {
 		uniqueCandidates,
 		normalizeHttpUrl,
 		syncOneSite,
-	},
+	}
 }
