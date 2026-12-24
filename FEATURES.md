@@ -517,16 +517,6 @@ LX 运行时
 | `LX_URL_CACHE_FRESH_MS` | 60000 | 缓存新鲜期，期内不重复探测 |
 | `LX_URL_CACHE_MAX` | 200 | 缓存条数上限 |
 | `LX_URL_CACHE_PERSIST` | 未设置 | 设为 `true` 时强制持久化直链缓存（生产环境默认持久化） |
-| `LX_LYRIC_PLATFORM` | `true` | 按实际供音频的平台抓歌词并回写客户端；`false` 时歌词接口原样透传 |
-| `LX_LYRIC_TIMEOUT_MS` | 4000 | 单次平台歌词抓取超时，超时回退官方歌词 |
-| `LX_LYRIC_CACHE_TTL_MS` | 21600000 | 歌词缓存 6 小时 |
-| `LX_LYRIC_CACHE_MAX` | 500 | 歌词缓存条数上限 |
-
-### 11.3.1 歌词回写
-
-取链成功时记录“网易 trackId → 平台 + 平台条目 + 网易元数据（歌名/歌手/专辑/时长）”，客户端请求 `/api/song/lyric/v1` 时用同一条目调该平台官方歌词接口，替换 `lrc`/`yrc`/`tlyric`/`romalrc` 后按原 EAPI 编码回包。平台实现位于 `src/provider/lyrics/`（`kw` / `kg` / `tx` / `mg` / `wy`），选条规则在 `match.js`，换源兜底在 `fallback.js`，入口 `src/hook/lyric.js`。
-
-当前平台取不到歌词时按 LX Music 的做法换源：用严格规则（歌名/歌手/专辑 + 时长 ±5 秒 + 版本词一致）在其它平台搜同一条目再取词，全部失败才原样透传。酷狗走 KRC（含逐字/翻译，逐字时间按行首相对偏移换算成绝对时间），咪咕 MRC 优先（逐字），QQ 为整行 LRC，酷我含逐字与翻译。
 
 ### 11.4 GitHub
 

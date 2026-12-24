@@ -11,7 +11,6 @@
 
 const parse = require('url').parse
 const crypto = require('./crypto')
-const { swallow } = require('./util/swallow')
 const request = require('./request')
 const activity = require('./provider/lx/activity')
 const logs = require('./admin/logs')
@@ -24,7 +23,6 @@ const fallback = require('./hook/fallback')
 const aegis = require('./hook/aegis')
 const matcher = require('./hook/match')
 const quality = require('./hook/quality')
-const lyricHook = require('./hook/lyric')
 
 const REQUEST_BODY_LIMIT = 1024 * 1024
 const API_RESPONSE_LIMIT = 16 * 1024 * 1024
@@ -251,18 +249,6 @@ hook.request.after = ctx => {
 	if (proxyRes.statusCode !== 200 && hook.request.fallback(ctx)) return
 	if (log) logs.update(log.rid, {status: proxyRes.statusCode, responseAt: Date.now()})
 	if (req.headers.host === 'tyst.migu.cn' && proxyRes.headers['content-range'] && proxyRes.statusCode === 200) proxyRes.statusCode = 206
-	// 歌词：按这首歌实际供音频的平台回写歌词；失败/未命中时保持原样。
-	if (netease && proxyRes.statusCode === 200 && lyricHook.isLyricPath(netease.path)) {
-		return lyricHook.handle(ctx)
-			.catch(error => {
-				swallow('hook.js#lyric', error)
-				return false
-			})
-			.then(applied => {
-				if (!applied && ctx.log) logs.update(ctx.log.rid, { lyricSource: null })
-				logging.finishRequestLog(ctx)
-			})
-	}
 	if (netease && proxyRes.statusCode === 200 && !isTargetPath(netease.path) && ctx.log) {
 		return logging.previewOrdinaryResponse(ctx).then(() => logging.finishRequestLog(ctx))
 	}

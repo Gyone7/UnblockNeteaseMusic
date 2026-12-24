@@ -117,14 +117,6 @@ const config = {
 		get saveDelayMs() { return numberEnv('LX_TEST_SAVE_DELAY_MS', 200, {min: 0, max: 5000, integer: true}) },
 	},
 
-	// 歌词按“实际供音频的平台”抓取，再回写给客户端；关闭后歌词接口原样透传。
-	lyrics: {
-		get platform() { return boolEnv('LX_LYRIC_PLATFORM', true) },
-		get timeoutMs() { return numberEnv('LX_LYRIC_TIMEOUT_MS', 4000, {min: 500, max: 15000, integer: true}) },
-		get cacheTtlMs() { return numberEnv('LX_LYRIC_CACHE_TTL_MS', 6 * 60 * 60 * 1000, {min: 60000}) },
-		get cacheMax() { return numberEnv('LX_LYRIC_CACHE_MAX', 500, {min: 20, max: 5000, integer: true}) },
-	},
-
 	proxy: {
 		// CLI `-p 8080:8081` 优先；这里只是启动默认值
 		get port() { return stringEnv('LX_PROXY_PORT', '8080:8081') },
