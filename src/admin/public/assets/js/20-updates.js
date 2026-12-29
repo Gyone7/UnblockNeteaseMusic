@@ -553,21 +553,6 @@ function renderRoutingColumns() {
   const successAt = new Map();
   const failureCount = new Map();
   const keyOf = (quality, source, platform) => `${quality}|${source}|${platform || ''}`;
-  // 客户端档位 -> 实际取链档位。jymaster 列挂 master 的格子（请求会折叠成
-  // master 取链），否则这一列会长期空白，看起来像“没有音源支持”。
-  const stageOf = quality => (qualityMeta().stage || {})[quality] || quality;
-  // 已剔除单元格：测试判不支持/失败/降级，或真实请求失败。它们不再出现在取链列里。
-  const excludedMap = new Map();
-  const excludedByStage = new Map();
-  for (const item of (payload.excluded || [])) {
-    if (!item || !item.source || !item.platform || !item.quality) continue;
-    const stage = stageOf(item.quality);
-    const key = keyOf(stage, item.source, item.platform);
-    const bucket = excludedMap.get(key) || [];
-    bucket.push(item);
-    excludedMap.set(key, bucket);
-    excludedByStage.set(stage, (excludedByStage.get(stage) || 0) + 1);
-  }
   for (const item of (payload.cells || [])) {
     if (!item || !item.quality || !item.source) continue;
     failedAt.set(keyOf(item.quality, item.source, item.platform), item.failedAt || 1);
@@ -602,6 +587,9 @@ function renderRoutingColumns() {
     }
     else labelOf.set(source.name, base);
   }
+  // 客户端档位 -> 实际取链档位。jymaster 列挂 master 的格子（请求会折叠成
+  // master 取链），否则这一列会长期空白，看起来像“没有音源支持”。
+  const stageOf = quality => (qualityMeta().stage || {})[quality] || quality;
   const columns = qualities.map(quality => {
     const stage = stageOf(quality);
     const cells = [];
@@ -610,15 +598,12 @@ function renderRoutingColumns() {
       for (const code of Object.keys(platforms)) {
         const declared = (platforms[code] || {}).qualitys;
         if (!Array.isArray(declared) || !declared.includes(stage)) continue;
-        const key = keyOf(stage, source.name, code);
-        if (excludedMap.has(key)) continue;
-        cells.push({ source: source.name, label: labelOf.get(source.name) || source.name, platform: code, index, key });
+        cells.push({ source: source.name, label: labelOf.get(source.name) || source.name, platform: code, index, key: keyOf(stage, source.name, code) });
       }
     });
     for (const key of failedAt.keys()) {
       const parts = key.split('|');
       if (parts[0] !== stage) continue;
-      if (excludedMap.has(key)) continue;
       if (cells.some(cell => cell.key === key)) continue;
       cells.push({ source: parts[1], label: parts[1], platform: parts[2], index: 999, key });
     }
@@ -647,7 +632,6 @@ function renderRoutingColumns() {
     return { quality, cells };
   });
   if (!columns.length) {
-    renderExcludedCells(payload);
     setHtmlKeepingScroll(wrap, '<div class="empty">还没有音源能力数据，先在“音源管理”读取能力。</div>', '.routing-table-wrap');
     return;
   }
@@ -673,10 +657,8 @@ function renderRoutingColumns() {
     const code = (qualityLabelCount.get(heading) || 0) > 1 ? `<em>${esc(column.quality)}</em>` : '';
     const stage = stageOf(column.quality);
     const stageNote = stage !== column.quality ? ` · 取链 ${esc(stage)}` : '';
-    const dropped = excludedByStage.get(stage) || 0;
-    const droppedNote = dropped ? ` · 已剔除 ${dropped}` : '';
-    const emptyNote = column.cells.length ? '' : (dropped ? ' · 已全部剔除' : ' · 暂无音源声明');
-    return `<th><span class="rt-qhead">${esc(heading)}${code}<small>${column.cells.length} 个${droppedNote}${stageNote}${emptyNote}</small></span></th>`;
+    const emptyNote = column.cells.length ? '' : ' · 暂无音源声明';
+    return `<th><span class="rt-qhead">${esc(heading)}${code}<small>${column.cells.length} 个${stageNote}${emptyNote}</small></span></th>`;
   }).join('');
   const rows = [];
   for (let r = 0; r < rowCount; r++) {
@@ -693,46 +675,7 @@ function renderRoutingColumns() {
     }).join('');
     rows.push(`<tr><th class="rt-rownum">${r + 1}</th>${tds}</tr>`);
   }
-  renderExcludedCells(payload);
   setHtmlKeepingScroll(wrap, `<div class="routing-table-wrap"><table class="routing-table"><thead><tr><th class="rt-rownum">顺位</th>${head}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`, '.routing-table-wrap');
-}
-
-function renderExcludedCells(payload) {
-  const host = $('excludedCells');
-  if (!host) return;
-  const items = (payload && Array.isArray(payload.excluded) ? payload.excluded : []).slice()
-    .sort((a, b) => (Number(b.excludedAt) || 0) - (Number(a.excludedAt) || 0));
-  if (!items.length) {
-    setHtmlIfChanged(host, '');
-    return;
-  }
-  const reasonLabel = {
-    unsupported: '不支持', failed: '测试失败', degraded: '降级',
-    request: '请求失败', 'rate-limit': '限流', lie: '虚标',
-  };
-  const labelOf = new Map();
-  for (const source of state.sources) labelOf.set(source.name, source.displayName || source.name);
-  const now = Date.now();
-  const chips = items.map(item => {
-    const reason = reasonLabel[item.reason] || item.reason || '失败';
-    const remain = item.expiresAt ? Math.max(0, Number(item.expiresAt) - now) : 0;
-    const expireText = item.expiresAt ? `约 ${fmtDuration(remain)} 后自动恢复` : '需手动恢复';
-    const label = labelOf.get(item.source) || item.source;
-    const title = `${label} · ${platformNameOf(item.platform)} · ${qualityLabel(item.quality)}｜${reason}${item.by ? '（' + item.by + '）' : ''}｜${expireText}${item.lastError ? '｜' + item.lastError : ''}`;
-    return `<span class="excluded-chip" title="${esc(title)}">
-      <span class="excluded-name">${esc(label)} · ${esc(platformShortNameOf(item.platform))} · ${esc(qualityLabel(item.quality))}</span>
-      <em>${esc(reason)}</em>
-      <small>${esc(expireText)}</small>
-      <button type="button" class="btn ghost small" data-excluded-reset data-source="${esc(item.source)}" data-platform="${esc(item.platform)}" data-quality="${esc(item.quality)}" title="立即恢复该单元格参与取链">恢复</button>
-    </span>`;
-  }).join('');
-  setHtmlIfChanged(host, `<div class="excluded-panel">
-    <div class="excluded-head">
-      <h3>已剔除单元格 <b>${items.length}</b></h3>
-      <span class="sub">测试判定不支持 / 失败 / 降级，或客户端取链失败的单元格已从上方取链列移除；到期、探测成功、重新测试通过或点“恢复”后重新参与。</span>
-    </div>
-    <div class="excluded-list">${chips}</div>
-  </div>`);
 }
 
 function renderSwitch() {
@@ -769,10 +712,8 @@ function renderSwitch() {
   const expandBtn = $('runtimeExpandAllBtn');
   if (expandBtn) expandBtn.textContent = expandAll ? '收起全部' : '展开全部';
 
-  const excludedCount = Array.isArray(banPayload.excluded) ? banPayload.excluded.length : 0;
   setHtmlIfChanged($('runtimeStats'), [
     { label: '参与路由', value: list.length, cls: '' },
-    { label: '已剔除单元格', value: excludedCount, cls: excludedCount ? 'is-attention' : '' },
     { label: '失败记录', value: tailCells.size, cls: tailCells.size ? 'is-attention' : '' },
     { label: '涉及音源', value: affected, cls: affected ? 'is-attention' : '' },
     { label: '链接缓存', value: fmtDuration((state.runtimeConfig || {}).urlCacheTtlMs || 300000), cls: '' },
@@ -830,14 +771,14 @@ function renderSwitch() {
 
       const platformBadges = groupedPairs.map(([platform, items]) => {
         const hint = items.map(item => qualityLabel(item.quality)
-          + (item.failures ? ` 连续失败 ${item.failures}/${limit}，已剔除出取链` : ' 已剔除出取链')).join('；');
+          + (item.failures ? ` 连续失败 ${item.failures}/${limit}，已排到末尾` : ' 已排到末尾')).join('；');
         return `<span class="rt-platform-badge warn" title="${esc(platformNameOf(platform) + '：' + hint)}">${esc(platformShortNameOf(platform))}<b>${items.length}</b></span>`;
       }).join('');
 
       const health = sourceCells.length
         ? `<div class="rt-ban-summary">
             <div class="rt-ban-line">
-              <span class="rt-ban-number"><b>${sourceCells.length}</b> 个已剔除单元格</span>
+              <span class="rt-ban-number"><b>${sourceCells.length}</b> 个失败记录</span>
               <span class="rt-note">${sourceCells.length} 条失败记录</span>
               <button type="button" class="rt-detail-toggle" data-rtoggle="${esc(s.name)}" aria-expanded="${expanded}">${expanded ? '收起' : '详情'}<i>${expanded ? '▴' : '▾'}</i></button>
             </div>
@@ -851,19 +792,19 @@ function renderSwitch() {
           <div class="ban-chips">${items.map(item => `
             <button type="button" class="ban-pair warn" data-rprobe-pair data-source="${esc(s.name)}" data-platform="${esc(platform)}" data-quality="${esc(item.quality)}" title="${esc(`点击探测：${platformNameOf(platform)} / ${qualityLabel(item.quality)}`)}">
               <span class="bp-quality">${esc(qualityLabel(item.quality))}</span>
-              <small>${item.failures ? `连续 ${item.failures}/${limit}，已剔除` : '已剔除出取链'}</small>
+              <small>${item.failures ? `连续 ${item.failures}/${limit}，已排到末尾` : '已排到末尾'}</small>
             </button>`).join('')}</div>
-          <button type="button" class="btn ghost small rt-platform-reset" data-rreset-platform data-source="${esc(s.name)}" data-platform="${esc(platform)}">恢复该平台单元格</button>
+          <button type="button" class="btn ghost small rt-platform-reset" data-rreset-platform data-source="${esc(s.name)}" data-platform="${esc(platform)}">清空平台记录</button>
         </div>`).join('');
       const detail = sourceCells.length ? `
         <div class="rt-detail" ${expanded ? '' : 'hidden'}>
           <div class="rt-platforms">${detailRows}</div>
-          <p class="rt-detail-hint">点击音质标签探测该单元格是否可用，探测成功会立即恢复该单元格；点“恢复该平台单元格”可手动解除剔除。</p>
+          <p class="rt-detail-hint">点击音质标签探测该单元格是否可用；探测只验证当前状态，不改变失败记录的先后顺序。要让整列恢复原序，点“清空记录”。</p>
         </div>` : '';
 
       const actions = sourceCells.length
-        ? `<button type="button" class="btn ghost small" data-rprobe-source="${esc(s.name)}" title="逐个探测该音源当前被剔除的单元格">探测已剔除单元格</button>
-           <button type="button" class="btn ghost small" data-ract="reset" data-name="${esc(s.name)}" title="恢复该音源所有被剔除的单元格">恢复全部</button>`
+        ? `<button type="button" class="btn ghost small" data-rprobe-source="${esc(s.name)}" title="逐个探测该音源当前排在末尾的失败记录">探测失败记录</button>
+           <button type="button" class="btn ghost small" data-ract="reset" data-name="${esc(s.name)}" title="清空该音源所有失败记录">清空记录</button>`
         : '';
       return `
         <div class="runtime-item${sourceCells.length ? ' has-ban' : ''}${expanded ? ' expanded' : ''}" data-rt-source="${esc(s.name)}">
@@ -893,6 +834,6 @@ function renderSwitch() {
   }
 
   const probe = state.qualityProbe || {};
-  setHtmlIfChanged($('switchHint'), `请求哪一档就只在该档列内尝试；测试判定不支持 / 失败 / 降级的单元格，以及客户端取链失败的单元格会立即从取链矩阵剔除（不再参与取链），到期、探测成功或重新测试通过后恢复。后台探测${probe.enabled === false ? '已关闭' : `每 ${fmtDuration(probe.intervalMs || 300000)} 跑 ${probe.batch || 3} 个单元格`}，链接缓存 <b>${fmtDuration((state.runtimeConfig || {}).urlCacheTtlMs || 300000)}</b>。`);
+  setHtmlIfChanged($('switchHint'), `请求哪一档就只在该档列内尝试；成功格子排前面，失败格子只排到本列最后，下次请求仍参与。后台探测${probe.enabled === false ? '已关闭' : `每 ${fmtDuration(probe.intervalMs || 300000)} 跑 ${probe.batch || 3} 个单元格`}，链接缓存 <b>${fmtDuration((state.runtimeConfig || {}).urlCacheTtlMs || 300000)}</b>。`);
 }
 

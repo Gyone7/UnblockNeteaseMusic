@@ -339,9 +339,6 @@ const resolveCheck = async (info, trace) => {
 		sourceList,
 		platforms,
 		supportOf: supportTierOf,
-		// 已剔除的单元格（测试不支持/失败/降级，或真实请求失败写入账本的格）
-		// 不再参与取链，连候选名额都不占；到期/测试通过/探测成功后自动恢复。
-		isBlocked: (sourceName, platform, targetQuality) => qualityHealth.isExcluded(sourceName, platform, targetQuality),
 	})
 	if (appConfig.switch.debug) {
 		const summary = candidates.slice(0, 6).map(item => `${item.source.name}/${item.platform}/${item.quality}(t${item.capabilityTier})`).join(' > ')
@@ -355,7 +352,6 @@ const resolveCheck = async (info, trace) => {
 	const stageHasCandidate = stage => {
 		for (const source of sourceList) {
 			for (const platform of platforms) {
-				if (qualityHealth.isExcluded(source.name, platform, stage)) continue
 				const declared = declaredQualitysOf(source, platform)
 				if (declared === null) continue
 				if (!declared || !declared.length) continue
@@ -509,7 +505,7 @@ const resolveCheck = async (info, trace) => {
 		const attemptStartedAt = Date.now()
 		if (!context.firstAttemptAt) context.firstAttemptAt = attemptStartedAt
 		const recordFailure = (error, ms, probeResult, quality) => {
-			const detail = { error, ms, status: probeResult && probeResult.status, reason: 'request', by: 'request' }
+			const detail = { error, ms, status: probeResult && probeResult.status }
 			runtimeHealth.recordFailure(context.name, detail)
 			markQualityFailure(context.name, platform, quality || candidate.quality, detail)
 		}
@@ -592,8 +588,6 @@ const resolveCheck = async (info, trace) => {
 						error: `实际档位 ${deliveredQuality} 低于当前列 ${candidate.quality}`,
 						ms: attemptMs,
 						probe: result.probe || null,
-						reason: 'degraded',
-						by: 'request',
 					})
 				}
 				markQualitySuccess(context.name, platform, deliveredQuality)
@@ -866,7 +860,7 @@ const resolveCheck = async (info, trace) => {
 	const recordTimeout = (candidate, reservation, ms) => {
 		const error = '候选超时'
 		runtimeHealth.recordFailure(candidate.source.name, { ms, error })
-		markQualityFailure(candidate.source.name, candidate.platform, candidate.quality, { ms, error, reason: 'request', by: 'request' })
+		markQualityFailure(candidate.source.name, candidate.platform, candidate.quality, { ms, error })
 		qualityMemory.recordFailure(candidate.source.file, candidate.platform, candidate.quality, { ms })
 		attemptsLog.push({
 			source: candidate.source.name,

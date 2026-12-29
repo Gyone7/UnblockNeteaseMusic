@@ -147,48 +147,32 @@ test('母带列拿到的低档兜底不能跳过 Hi-Res 列', async t => {
 	assert.ok(calls.slice(0, firstHires).includes('master-b.js:master'))
 })
 
-test('请求失败的单元格被剔除，下一次请求不再尝试它', async t => {
+test('失败达到封禁阈值的单元格下一次请求仍会参与取链', async t => {
 	fs.writeFileSync(path.join(dir, 's.js'), '// s.js\n')
 	let masterCalls = 0
-	let flacCalls = 0
-	const provider = loadProvider(t, {
-		's.js': { platforms: { wy: { qualitys: ['master', 'flac'] } } },
-	}, async (context, platform, quality) => {
-		if (quality === 'master') {
-			masterCalls += 1
-			return { error: 'failed', platform, quality }
-		}
-		flacCalls += 1
-		return { url: 'https://cdn.example/low.flac', platform, quality: 'flac' }
-	})
-	const info = { id: 'strict-4', name: 'song', duration: 200000 }
-	const first = await provider.checkDetailed(info, { level: 'jymaster' })
-	assert.equal(first.quality, 'flac')
-	assert.equal(masterCalls, 1)
-	assert.equal(qualityHealth.isExcluded('s.js', 'wy', 'master'), true)
-	assert.equal(qualityHealth.snapshot().excluded.some(item => item.source === 's.js' && item.platform === 'wy' && item.quality === 'master' && item.reason === 'request'), true)
-	urlCache.clear()
-	const result = await provider.checkDetailed(info, { level: 'jymaster' })
-	assert.equal(result.quality, 'flac')
-	assert.equal(masterCalls, 1, '已剔除的母带单元格不再参与下一次取链')
-	assert.equal(flacCalls, 2)
-})
-
-test('测试判定的降级与不支持单元格同样不参与取链', async t => {
-	fs.writeFileSync(path.join(dir, 's.js'), '// s.js\n')
-	const calls = []
+	let bannedWhenRetried = false
 	const provider = loadProvider(t, {
 		's.js': { platforms: { wy: { qualitys: ['master', 'hires', 'flac'] } } },
 	}, async (context, platform, quality) => {
-		calls.push(quality)
-		if (quality === 'flac') return { url: 'https://cdn.example/low.flac', platform, quality: 'flac' }
+		if (quality === 'master') {
+			masterCalls += 1
+			if (masterCalls <= 3) return { error: 'failed', platform, quality }
+			bannedWhenRetried = qualityHealth.isBanned('s.js', 'wy', 'master')
+			return { url: 'https://cdn.example/master.flac', platform, quality: 'master' }
+		}
 		return { error: 'failed', platform, quality }
 	})
-	qualityHealth.recordFailure('s.js', 'wy', 'master', { error: '降级', reason: 'degraded', by: 'test' })
-	qualityHealth.recordUnsupported('s.js', 'wy', 'hires', { error: '未声明', by: 'test' })
-	const result = await provider.checkDetailed({ id: 'strict-7', name: 'song', duration: 200000 }, { level: 'jymaster' })
-	assert.equal(result.quality, 'flac')
-	assert.deepEqual(calls, ['flac'], '已剔除的降级/不支持档位不能被再次尝试')
+	const info = { id: 'strict-4', name: 'song', duration: 200000 }
+	for (let i = 0; i < 3; i += 1) {
+		urlCache.clear()
+		await provider.checkDetailed(info, { level: 'jymaster' }).catch(() => null)
+	}
+	assert.equal(qualityHealth.isBanned('s.js', 'wy', 'master'), true)
+	urlCache.clear()
+	const result = await provider.checkDetailed(info, { level: 'jymaster' })
+	assert.equal(masterCalls, 4)
+	assert.equal(bannedWhenRetried, true, '内部标记不应阻止路由再次尝试该卡')
+	assert.equal(result.quality, 'master')
 })
 
 test('母带列成功回显 jymaster 时也记到当前列成功排序', async t => {
