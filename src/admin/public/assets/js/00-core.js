@@ -1080,7 +1080,10 @@ function sourceRowHtml(source) {
     </div>
     <div class="source-capability">${sourceCapabilitySummary(source)}</div>
     <div class="source-health">${sourceHealthSummary(source)}</div>
-    <div class="source-actions"><button class="btn ghost small" data-act="test" data-name="${esc(source.name)}">测试</button></div>
+    <div class="source-actions">
+      <button class="btn ghost small" data-act="test" data-name="${esc(source.name)}">测试</button>
+      <button class="btn danger small" data-act="delete" data-name="${esc(source.name)}">删除</button>
+    </div>
   </div>`;
 }
 
@@ -1446,4 +1449,3 @@ async function importUrls() {
   } catch (e) { toast(e.message, true); }
   finally { btn.disabled = false; btn.textContent = '从链接导入'; }
 }
-

@@ -559,7 +559,7 @@ function curatedRenderResults(p) {
   box.innerHTML = importedHtml + rejectedHtml;
 }
 
-const curatedKindLabel = { 'cf-status': '状态清单', 'release-zip': 'Release ZIP', 'readme-remote': 'README 在线列表', 'json-list': 'JSON 清单' };
+const curatedKindLabel = { 'cf-status': '状态清单', 'release-zip': 'Release ZIP', 'readme-remote': 'README 在线列表', 'json-list': 'JSON 清单', 'lx-page': '页面音源目录' };
 
 function curatedResultText(result) {
   if (!result) return '还没同步过';

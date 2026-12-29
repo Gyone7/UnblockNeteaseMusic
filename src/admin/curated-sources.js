@@ -45,6 +45,14 @@ const PRESETS = [
 		homepage: 'https://github.com/pdone/lx-music-source',
 		description: '解析 README「在线导入」章节里的原始链接与加速镜像。',
 	},
+	{
+		id: 'lx-77f77',
+		title: 'LX Music 音源直通车（77f77）',
+		kind: 'lx-page',
+		url: 'https://77f77.48364836.xyz/lx/',
+		homepage: 'https://77f77.48364836.xyz/lx/',
+		description: '解析页面目录 allFiles，取最新版本的「优质」音源，本地重新测试通过后导入。',
+	},
 ]
 const PRESET_BY_ID = new Map(PRESETS.map(site => [site.id, site]))
 const CUSTOM_KINDS = ['json-list', 'readme-remote']
@@ -373,6 +381,108 @@ const parseReleaseZip = (buffer, site = {}) => {
 	return out
 }
 
+// 从页面内嵌脚本里读取 `const allFiles = [...]` 这类 JSON 数组字面量。
+// 按括号层级扫描并跳过字符串，避免文件名里出现 `]` 时截断。
+const extractScriptArray = (html, variable) => {
+	const pattern = new RegExp(`(?:const|let|var)\\s+${variable}\\s*=\\s*\\[`)
+	const match = pattern.exec(html)
+	if (!match) return null
+	const start = match.index + match[0].length - 1
+	let depth = 0
+	let quote = ''
+	let escaped = false
+	for (let index = start; index < html.length; index += 1) {
+		const ch = html[index]
+		if (quote) {
+			if (escaped) escaped = false
+			else if (ch === '\\') escaped = true
+			else if (ch === quote) quote = ''
+			continue
+		}
+		if (ch === '"' || ch === "'") { quote = ch; continue }
+		if (ch === '[') depth += 1
+		else if (ch === ']') {
+			depth -= 1
+			if (depth === 0) {
+				try { return JSON.parse(html.slice(start, index + 1)) }
+				catch (error) { return null }
+			}
+		}
+	}
+	return null
+}
+
+// 页面内置的加速前缀（如 FASTEST_PROXY = "https://gh-proxy.com/"）。
+const pageProxyPrefix = html => {
+	const match = /(?:const|let|var)\s+FASTEST_PROXY\s*=\s*["']([^"']+)["']/.exec(html)
+	if (!match) return null
+	const prefix = normalizeHttpUrl(match[1])
+	if (!prefix) return null
+	return prefix.endsWith('/') ? prefix : `${prefix}/`
+}
+
+const LX_PAGE_CATEGORIES = ['优质']
+const versionDateKey = version => {
+	const match = /v?(\d{6})/i.exec(String(version || ''))
+	return match ? Number(match[1]) : 0
+}
+const matchesCategory = (category, wanted) => category === wanted
+	|| category.startsWith(`${wanted}-`)
+	|| category.startsWith(`${wanted}_`)
+
+// 解析「LX Music 音源直通车」类页面：allFiles 里是各版本 × 分类的 JS 目录。
+// 只取最新版本的「优质」音源；同一版本同时提供普通版与「安卓6兼容」版时取后者，
+// 避免同名音源在同一轮里互相覆盖。
+const parseLxPage = (html, site = {}) => {
+	const text = String(html == null ? '' : html)
+	if (!text.trim()) throw new Error('音源直通车页面为空')
+	const files = extractScriptArray(text, 'allFiles')
+	if (!Array.isArray(files)) throw new Error('页面中没有找到音源目录（allFiles）')
+	const categories = Array.isArray(site.categories) && site.categories.length
+		? site.categories.map(item => cleanText(item, 40)).filter(Boolean)
+		: LX_PAGE_CATEGORIES
+	const proxy = pageProxyPrefix(text)
+	const records = []
+	for (const item of files) {
+		if (!item || typeof item !== 'object') continue
+		const name = cleanText(item.name, 160)
+		if (!/\.js$/i.test(name)) continue
+		const category = cleanText(item.category, 60)
+		if (!categories.some(wanted => matchesCategory(category, wanted))) continue
+		const url = normalizeHttpUrl(item.url)
+		if (!url) continue
+		records.push({
+			name,
+			version: cleanText(item.version, 60),
+			category,
+			path: cleanText(item.path, 300),
+			url,
+		})
+	}
+	if (!records.length) throw new Error('页面音源目录中没有可用候选')
+	const latest = records.reduce((max, item) => Math.max(max, versionDateKey(item.version)), 0)
+	let pool = latest ? records.filter(item => versionDateKey(item.version) === latest) : records
+	const compat = pool.filter(item => item.version.includes('安卓6兼容'))
+	if (compat.length) pool = compat
+	const out = []
+	const seenNames = new Set()
+	for (const item of pool) {
+		const name = item.name.replace(/\.js$/i, '')
+		if (!name || seenNames.has(name)) continue
+		seenNames.add(name)
+		out.push({
+			key: `lxpage:${item.path || `${item.version}/${item.category}/${item.name}`}`,
+			name,
+			url: item.url,
+			mirror: proxy ? `${proxy}${item.url}` : null,
+			homepage: site.homepage || null,
+			upstreamStatus: item.category,
+			version: item.version,
+		})
+	}
+	return out
+}
+
 const fetchBuffer = async (url, timeoutMs, label) => {
 	const buffer = await githubClient.fetchDownload(url, timeoutMs, label)
 	return Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || '')
@@ -421,6 +531,12 @@ const collectCandidates = async site => {
 		try { payload = JSON.parse(buffer.toString('utf8')) }
 		catch (error) { throw new Error('音源清单不是有效的 JSON') }
 		return parseJsonList(payload, site)
+	}
+	if (site.kind === 'lx-page') {
+		const url = normalizeHttpUrl(site.url)
+		if (!url) throw new Error('精选源站地址无效')
+		const buffer = await fetchBuffer(url, 30000, '精选音源页面')
+		return parseLxPage(buffer.toString('utf8'), site)
 	}
 	throw new Error(`不支持的精选源类型：${site.kind}`)
 }
@@ -1168,6 +1284,7 @@ module.exports = {
 		parseReadme,
 		parseJsonList,
 		parseReleaseZip,
+		parseLxPage,
 		uniqueCandidates,
 		normalizeHttpUrl,
 		syncOneSite,

@@ -9,7 +9,7 @@ const qualityHealth = require('../provider/lx/quality-health')
 const declarations = require('../provider/lx/declarations')
 const { searchers, pickForKeyword, musicInfoFor, resolveQuality, toStandardQuality } = require('../provider/lx/index')
 const { probeFlacDetails } = require('../provider/lx/probe')
-const { deliveredTier, CLIENT_QUALITIES, CLIENT_STAGE, normalizeSourceQualities } = require('../provider/lx/quality')
+const { deliveredTier, CLIENT_QUALITIES, CLIENT_STAGE, QUALITY_TIERS, normalizeSourceQualities } = require('../provider/lx/quality')
 const request = require('../request')
 const sources = require('./sources')
 const qualityAudit = require('./quality-audit')
@@ -435,6 +435,25 @@ const withTimeout = (promise, ms, message) => {
 // throttled sources still back off instead of hammering their API.
 const RATE_LIMIT_PATTERN = /请求过于频繁|请求频繁|操作频繁|rate limit|too many requests|429/i
 const isRateLimited = message => RATE_LIMIT_PATTERN.test(String(message || ''))
+// 限流按平台记录：聚合源里某一个上游后端限流，不该把同源其他平台一起冻住。
+const platformCooldownAt = (context, platform) => {
+	if (!context) return 0
+	const map = context.nextCallAtByPlatform
+	if (map && typeof map.get === 'function' && platform) return Number(map.get(platform) || 0)
+	return Number(context.nextCallAt || 0)
+}
+const markRateLimited = (context, platform, message) => {
+	if (!context) return 0
+	const cooldown = rateLimitCooldownMs(message)
+	const until = Date.now() + cooldown
+	const map = context.nextCallAtByPlatform
+	if (map && typeof map.set === 'function' && platform) {
+		map.set(platform, Math.max(Number(map.get(platform) || 0), until))
+	}
+	// 兼容旧调用/测试：没有按平台表的上下文继续看 nextCallAt。
+	context.nextCallAt = Math.max(Number(context.nextCallAt || 0), until)
+	return cooldown
+}
 
 const UNSUPPORTED_PATTERN = /卡密|卡秘|会员|VIP|svip|cvip|未开通|未授权|无权限|权限不足|不支持(?:该|此)?(?:平台|音质)|该音质|音源未声明|仅支持.*(?:App|客户端|网页)|not\s+supported|unsupported|not\s+entitled/i
 const BUDGET_PATTERN = /测试总预算已用尽|测试预算已用尽|测试总预算/i
@@ -510,6 +529,76 @@ const classifyFailure = (message, options = {}) => {
 		: '音源取链失败；查看原始错误并结合音源网络/接口状态排查', {retryable: true})
 }
 
+// Per-source call scheduler. Starts are paced by minIntervalMs (protects
+// rate-limited sources) and at most maxInflight source calls of the same
+// source may overlap, so a 6s timeout no longer blocks every other cell of
+// that source. While a platform is cooling down after a 429:
+//   - short waits (<= maxRateLimitWaitMs) are waited out;
+//   - long waits are short-circuited: the pending cell returns a rate-limit
+//     "skipped" error immediately instead of sleeping 30-120s. This keeps the
+//     result honest (cell untested, not failed) and stops the whole sweep from
+//     stalling on one throttled platform.
+const pumpSourceQueue = context => {
+	if (!context || !Array.isArray(context.sourcePending)) return
+	if (context.sourcePumpTimer) {
+		clearTimeout(context.sourcePumpTimer)
+		context.sourcePumpTimer = null
+	}
+	const pending = context.sourcePending
+	const maxInflight = Math.max(1, Number(context.maxInflight) || 1)
+	const interval = Math.max(0, Number(context.minIntervalMs) || 0)
+	const rawMaxWait = Number(context.maxRateLimitWaitMs)
+	const maxWait = Number.isFinite(rawMaxWait) && rawMaxWait >= 0 ? rawMaxWait : 1500
+	let nextWake = Infinity
+	let index = 0
+	while (index < pending.length && (Number(context.sourceInflight) || 0) < maxInflight) {
+		const item = pending[index]
+		if (item.deadline && Date.now() >= item.deadline) {
+			pending.splice(index, 1)
+			item.reject(new Error('测试总预算已用尽'))
+			continue
+		}
+		const cooldownWait = Math.max(0, platformCooldownAt(context, item.platform) - Date.now())
+		if (cooldownWait > maxWait) {
+			pending.splice(index, 1)
+			// 文案里带上“约 N 秒”，让上层按剩余冷却解析，而不是退化成默认 30s
+			// 把原有冷却时间意外延长。
+			item.reject(new Error(`音源请求过于频繁（约 ${Math.ceil(cooldownWait / 1000)} 秒后恢复，本格跳过）`))
+			continue
+		}
+		// Pace the *start* of every source call. A source such as 聆澜 allows
+		// only 50 requests / 60s; 1.3s spacing keeps a full 45-cell sweep under
+		// the limit even when the platform search/probe traffic overlaps.
+		const paceWait = interval
+			? Math.max(0, (Number(context.lastCall) || 0) + interval - Date.now())
+			: 0
+		if (paceWait > 0) {
+			nextWake = Math.min(nextWake, Date.now() + paceWait)
+			break
+		}
+		if (cooldownWait > 0) {
+			// 这个平台短暂冷却中，先让队列里其他平台用掉空档。
+			nextWake = Math.min(nextWake, Date.now() + cooldownWait)
+			index += 1
+			continue
+		}
+		pending.splice(index, 1)
+		context.lastCall = Date.now()
+		context.sourceInflight = (Number(context.sourceInflight) || 0) + 1
+		const finish = () => {
+			context.sourceInflight = Math.max(0, (Number(context.sourceInflight) || 1) - 1)
+			pumpSourceQueue(context)
+		}
+		Promise.resolve()
+			.then(() => item.task())
+			.then(value => { finish(); item.resolve(value) }, error => { finish(); item.reject(error) })
+	}
+	if (nextWake !== Infinity && pending.length) {
+		const delay = Math.max(1, nextWake - Date.now())
+		context.sourcePumpTimer = setTimeout(() => pumpSourceQueue(context), delay)
+	}
+}
+
 const callSource = (context, runtime, platform, info, quality, timeoutMs, deadline = 0) => {
 	const invoke = () => {
 		const remaining = deadline - Date.now()
@@ -521,18 +610,11 @@ const callSource = (context, runtime, platform, info, quality, timeoutMs, deadli
 		)
 	}
 	if (!context || !context.queue) return invoke()
-	const interval = Math.max(0, Number(context.minIntervalMs) || 0)
-	const task = context.queue.then(async () => {
-		const wait = Math.max(0, Number(context.nextCallAt || 0) - Date.now())
-		if (wait) await new Promise(resolve => setTimeout(resolve, wait))
-		context.lastCall = Date.now()
-		// Pace the *start* of every source call. A source such as 聆澜 allows
-		// only 50 requests / 60s; 1.3s spacing keeps a full 45-cell sweep under
-		// the limit even when the platform search/probe traffic overlaps.
-		if (interval) context.nextCallAt = context.lastCall + interval
-		return invoke()
+	if (!Array.isArray(context.sourcePending)) context.sourcePending = []
+	const task = new Promise((resolve, reject) => {
+		context.sourcePending.push({ platform, deadline, task: invoke, resolve, reject })
+		pumpSourceQueue(context)
 	})
-	context.queue = task.then(() => {}, () => {})
 	return deadline ? withTimeout(task, Math.max(1, deadline - Date.now()), '测试总预算已用尽') : task
 }
 
@@ -591,8 +673,8 @@ const resolveTargets = scope => {
 
 const rateLimitCooldownMs = message => {
 	const text = String(message || '')
-	const match = text.match(/约\s*(\d+)\s*秒|(\d+)\s*秒后|retry[-_ ]?after\D{0,8}(\d+)/i)
-	const seconds = match ? Number(match[1] || match[2] || match[3]) : 30
+	const match = text.match(/约\s*(\d+)\s*秒|剩余\s*(\d+)\s*(?:s|秒)|(\d+)\s*秒后|retry[-_ ]?after\D{0,8}(\d+)/i)
+	const seconds = match ? Number(match.slice(1).find(Boolean)) : 30
 	if (!Number.isFinite(seconds) || seconds <= 0) return 30000
 	return Math.min(120000, Math.max(1000, seconds * 1000))
 }
@@ -614,9 +696,10 @@ const combo = async (context, runtime, platform, musicInfo, quality, duration, p
 		// one 429 into three more requests, which is exactly what pushed 聆澜
 		// over its 50/60s budget. Wait out the cooldown for the remaining cells
 		// instead, so one throttled cell does not poison the rest of the sweep.
-		if (isRateLimited(error && error.message) && context) {
-			const cooldown = rateLimitCooldownMs(error.message)
-			context.nextCallAt = Math.max(Number(context.nextCallAt || 0), Date.now() + cooldown)
+		// 队列已经因长冷却短路返回的“本格跳过”不重复记冷却：消息里的剩余
+		// 秒数向上取整，再记一次会把原本很短的冷却意外延长。
+		if (isRateLimited(error && error.message) && context && !/本格跳过/.test(String(error.message))) {
+			markRateLimited(context, platform, error.message)
 		}
 	}
 	try {
@@ -699,12 +782,30 @@ const createContext = entry => ({
 	capabilitiesRecorded: false,
 	lastCall: 0,
 	queue: Promise.resolve(),
+	// 单源同时在途的取链上限、按平台限流截止时间、以及允许阻塞等待的最大限流时间。
+	// 起点间隔仍由 minIntervalMs 控制，所以并发数提高只重叠网络等待，不提高请求频率。
+	maxInflight: 1,
+	nextCallAt: 0,
+	nextCallAtByPlatform: new Map(),
+	maxRateLimitWaitMs: 1500,
+	sourcePending: [],
+	sourceInflight: 0,
+	sourcePumpTimer: null,
 })
 
 const rememberCapabilities = context => {
 	if (!context || !context.runtime || context.capabilitiesRecorded) return null
 	context.capabilitiesRecorded = true
-	return sources.recordCapabilities(context.entry.name, declarations.snapshot(context.runtime))
+	const next = declarations.snapshot(context.runtime)
+	try {
+		const prev = sources.capabilitiesOf(context.entry.name)
+		if (prev && JSON.stringify(prev.platforms || null) !== JSON.stringify(next.platforms || null)) {
+			// 脚本能力变了，旧的“不支持”剔除结论不再可信。
+			qualityHealth.clearUnsupported(context.entry.name)
+		}
+	}
+	catch (error) { /* 读不到旧能力时按新快照记录即可 */ }
+	return sources.recordCapabilities(context.entry.name, next)
 }
 
 const ensureReady = async (context, timeoutMs = 21000, deadline = 0) => {
@@ -875,6 +976,15 @@ const qualityPlan = (declared, qualities, requested) => {
 	return { probe, skip }
 }
 
+// 脚本未声明该平台 / 未声明 musicUrl：该平台所有档位都判为“不支持”并写入
+// 单元格剔除账本，取链路由不会为这些格浪费尝试。
+const recordPlatformUnsupported = (sourceName, platform, error) => {
+	if (!sourceName || !platform) return
+	for (const tier of QUALITY_TIERS) {
+		qualityHealth.recordUnsupported(sourceName, platform, tier, { error: error || '音源不支持该平台', by: 'test' })
+	}
+}
+
 // Aggregate one source×platform×quality cell. A single exact, playable URL on
 // that platform means the cell recovered; otherwise it counts as one failure
 // for that platform. Skipped checks are ignored.
@@ -894,9 +1004,12 @@ const recordQualityOutcomes = (sourceName, quality, results, detail = {}) => {
 		const alive = tested.some(item => item.ok && item.url)
 		if (alive) qualityHealth.recordSuccess(sourceName, platform, quality)
 		else {
+			const degraded = tested.some(item => item.degraded)
 			const firstError = tested.find(item => item.error) || {}
 			qualityHealth.recordFailure(sourceName, platform, quality, {
-				error: firstError.error || '测试未获得可播放链接',
+				error: firstError.error || (degraded ? `降级：请求 ${quality}，实际档位更低` : '测试未获得可播放链接'),
+				reason: degraded ? 'degraded' : 'failed',
+				by: detail.probe ? 'probe' : 'test',
 				probe: Boolean(detail.probe),
 			})
 		}
@@ -1035,7 +1148,14 @@ const run = async (options, emit, control = {}) => {
 	const sourceIntervalMs = Number.isFinite(Number(options.sourceIntervalMs))
 		? Math.max(0, Number(options.sourceIntervalMs))
 		: DEFAULT_SOURCE_INTERVAL_MS
-	for (const context of contexts) context.minIntervalMs = sourceIntervalMs
+	const sourceInflight = Math.max(1, Math.min(4, Number(options.sourceInflight) || 2))
+	for (const context of contexts) {
+		context.minIntervalMs = sourceIntervalMs
+		context.maxInflight = sourceInflight
+		context.maxRateLimitWaitMs = Number.isFinite(Number(options.rateLimitWaitMs))
+			? Math.max(0, Number(options.rateLimitWaitMs))
+			: 1500
+	}
 
 	const bump = (source, result) => {
 		const stat = statBySource.get(source) || { total: 0, passed: 0, degraded: 0, skipped: 0 }
@@ -1092,6 +1212,7 @@ const run = async (options, emit, control = {}) => {
 		// platform as a failure pollutes the health score and hides real regressions.
 		const platformInfo = runtime.sources && runtime.sources[code]
 		if (!platformInfo) {
+			recordPlatformUnsupported(sourceName, code, '该音源未声明此平台')
 			notify('result', {
 				source: sourceDisplay, sourceFile: sourceName, platform: code, platformName, quality: null, ok: false,
 				skipped: true, failureKind: 'unsupported',
@@ -1102,6 +1223,7 @@ const run = async (options, emit, control = {}) => {
 			return
 		}
 		if (!declarations.supportsMusicUrl(platformInfo)) {
+			recordPlatformUnsupported(sourceName, code, '该音源未声明 musicUrl 动作')
 			notify('result', {
 				source: sourceDisplay, sourceFile: sourceName, platform: code, platformName, quality: null, ok: false,
 				skipped: true, failureKind: 'unsupported',
@@ -1163,6 +1285,8 @@ const run = async (options, emit, control = {}) => {
 				hint: `音源没有声明该音质；可用档位：${declared.join('、') || '无'}`,
 				error: `音源未声明该音质（可用：${declared.join('、') || '无'}），已跳过`,
 			}
+			// 测试判定的「不支持」直接剔除该单元格，取链模块不再尝试它。
+			qualityHealth.recordUnsupported(sourceName, code, q, { error: skip.error, by: 'test' })
 			bump(sourceName, skip)
 			notify('result', skip)
 		}
@@ -1172,22 +1296,28 @@ const run = async (options, emit, control = {}) => {
 			const result = await combo(context, runtime, code, musicInfo, q, duration, probeOptions)
 			await yieldLoop()
 			if (expired()) return
+			// 记录聚合必须带 platform/quality：recordQualityOutcomes 按 platform 归并
+			// 到“音源×平台×音质”单元格，漏掉 platform 会让整轮测试结果写不进剔除账本。
+			const outcome = Object.assign({ platform: code, platformName, quality: q }, result)
 			const key = `${sourceName}|${q}`
 			const bucket = qualityResults.get(key) || { sourceName, quality: q, declared, results: [] }
-			bucket.results.push(result)
+			bucket.results.push(outcome)
 			qualityResults.set(key, bucket)
-			bump(sourceName, result)
-			notify('result', Object.assign({ source: sourceDisplay, sourceFile: sourceName, platform: code, platformName, quality: q }, result))
+			bump(sourceName, outcome)
+			notify('result', Object.assign({ source: sourceDisplay, sourceFile: sourceName }, outcome))
 		})
 	}
 
-	// 并发上限由 concurrency 参数决定（管理台默认 6）。这里原先写死
-	// Math.min(2, ...)，导致 concurrency ≥2 后参数完全不生效、全量矩阵只有
-	// ~1.9 路并行（940 格 821s）。单源内部仍严格串行（context.queue），不会
-	// 给同一个源的共享 API key 增加并发请求。
+	// 并发上限由 concurrency 参数决定（管理台默认 6）。单源内部不再整轮串行：
+	// 起点节奏仍由 minIntervalMs 限制（每 300ms 才发起下一格，不提高请求频率），
+	// 同时最多 sourceInflight 个取链在途、平台最多 platformConcurrency 路并发，
+	// 让 6s 超时/慢响应彼此重叠，而不是把整轮串成一格一格等。
 	const sourceConcurrency = Math.min(Math.max(1, concurrency), contexts.length || 1)
+	// 平台间默认 3 路并发：平台搜索与探测可以互相重叠，而真正的取链调用
+	// 仍受单源 maxInflight + minIntervalMs 限制，不会提高请求频率。
+	const platformConcurrency = Math.max(1, Math.min(platforms.length || 1, Number(options.platformConcurrency) || 3))
 	await mapLimit(contexts, sourceConcurrency, async context => {
-		for (const code of platforms) {
+		await mapLimit(platforms, platformConcurrency, async code => {
 			if (expired()) return
 			try {
 				await testPlatform(context, code, control)
@@ -1206,7 +1336,7 @@ const run = async (options, emit, control = {}) => {
 				bump(context.entry.name, { skipped: true, failureKind: 'source' })
 			}
 			await cooperativePause(control)
-		}
+		})
 	})
 
 	if (expired()) {
@@ -1289,20 +1419,25 @@ const quickTestEntry = async (entry, options = {}) => {
 
 	if (persist) rememberCapabilities(context)
 
-	const jobs = []
-	const searchable = []
+	// 只搜索音源真正声明且支持 musicUrl 的平台。以前无论声明与否都把 5 个
+	// 平台搜一遍并等最慢的那个返回——不支持的平台（例如不声明 wy 的源）搜索
+	// 超时 8s 会把整个体检拖到 10s+，却永远不会进入测试。
+	const searchFn = options.__searchMusicInfo || searchMusicInfo
+	const prepared = []
 	for (const code of platforms) {
 		if (Date.now() >= deadline) break
-		searchable.push(code)
-	}
-	const infos = {}
-	await Promise.all(searchable.map(async code => {
-		try { infos[code] = await searchMusicInfo(code, code === 'wy' ? wyKeyword : keyword, deadline) }
-		catch (error) { infos[code] = null }
-	}))
-	for (const code of searchable) {
-		const musicInfo = infos[code]
-		if (!musicInfo) continue
+		const platformInfo = runtime.sources && runtime.sources[code]
+		if (!platformInfo || !declarations.supportsMusicUrl(platformInfo)) {
+			// 快速体检同样记录“不支持”的单元格：新音源导入后，取链路由
+			// 不应再尝试脚本根本没声明的平台。persist:false（导入前试用）
+			// 不写账本。
+			if (persist) {
+				recordPlatformUnsupported(context.entry.name, code, !platformInfo
+					? '该音源未声明此平台'
+					: '该音源未声明 musicUrl 动作')
+			}
+			continue
+		}
 		const { declared, qualities: declaredQualities, supported } = qualitiesFor(runtime, code, requested)
 		if (!supported) continue
 		let qualities = declaredQualities
@@ -1311,20 +1446,45 @@ const quickTestEntry = async (entry, options = {}) => {
 			const fallback = declared.find(q => q === '320k') || declared.find(q => q === 'flac') || declared[0]
 			if (fallback) qualities = [fallback]
 		}
-		if (qualities.length) jobs.push({ code, musicInfo, quality: qualities[0] })
+		if (!qualities.length) continue
+		// 搜索立刻发起（共享缓存 + 平台间并行），测试按平台各自搜索完成就开跑。
+		const searchKeyword = code === 'wy' ? wyKeyword : keyword
+		let infoPromise
+		try {
+			infoPromise = Promise.resolve(searchFn(code, searchKeyword, deadline)).catch(() => null)
+		}
+		catch (error) {
+			infoPromise = Promise.resolve(null)
+		}
+		prepared.push({ code, quality: qualities[0], infoPromise })
 	}
 
-	const results = await mapLimit(jobs, Math.min(platforms.length || 2, 2), async job => {
-		const duration = (job.musicInfo.interval || 0) > 0 ? job.musicInfo.interval : 0
-		const result = await combo(context, runtime, job.code, job.musicInfo, job.quality, duration, {
+	// 单源最多 2 路在途（起点仍按 300ms 间隔），一个平台的搜索/取链/探测慢
+	// 不再阻塞其他平台；限流时按平台跳过而不是整轮等待 30-120s。
+	context.maxInflight = Math.max(1, Math.min(2, Number(options.maxInflight) || 2))
+	context.minIntervalMs = Number.isFinite(Number(options.sourceIntervalMs))
+		? Math.max(0, Number(options.sourceIntervalMs))
+		: DEFAULT_SOURCE_INTERVAL_MS
+	context.maxRateLimitWaitMs = Number.isFinite(Number(options.rateLimitWaitMs))
+		? Math.max(0, Number(options.rateLimitWaitMs))
+		: 1500
+
+	// 3 路任务并发：取链调用仍被 context.maxInflight 限制在 2，第三路只负责
+	// 在第一路探测/校验直链时提前进入队列，减少平台间的等待空档。
+	const rawResults = await mapLimit(prepared, Math.min(prepared.length || 1, 3), async item => {
+		const musicInfo = await item.infoPromise
+		if (!musicInfo || Date.now() >= deadline) return null
+		const duration = (musicInfo.interval || 0) > 0 ? musicInfo.interval : 0
+		const result = await combo(context, runtime, item.code, musicInfo, item.quality, duration, {
 			headTimeout: 2000,
 			getTimeout: 3000,
 			sniffTimeout: 3000,
 			sourceTimeout: Number(options.sourceTimeout) || 9000,
 			deadline,
 		})
-		return Object.assign({ platform: job.code, platformName: PLATFORM_NAMES[job.code] || job.code, quality: job.quality }, result)
+		return Object.assign({ platform: item.code, platformName: PLATFORM_NAMES[item.code] || item.code, quality: item.quality }, result)
 	})
+	const results = rawResults.filter(Boolean)
 
 	const tested = results.filter(item => !item.skipped)
 	const passed = tested.filter(item => item.ok).length
@@ -1333,7 +1493,7 @@ const quickTestEntry = async (entry, options = {}) => {
 	const skipped = results.length - total
 	// 声明了 musicUrl 的平台才算有效声明。快速体检只抽一个档位，
 	// 覆盖数用来解释“1/1”不是全量通过，而是只测到这 1 个平台。
-	const declared = platforms.filter(code => Boolean(runtime.sources && runtime.sources[code])).length
+	const declared = prepared.length
 	const displayName = displayNameOf(context.entry.name)
 	const report = { source: displayName, sourceFile: context.entry.name, ok: passed + degraded > 0, passed, degraded, total, skipped, declared, results, ms: Date.now() - startedAt }
 	if (total && persist) {

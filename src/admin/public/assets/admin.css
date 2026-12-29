@@ -953,7 +953,7 @@ table.res .empty { padding: 48px 12px; font-size: 13px; }
   .source-capability, .source-health { min-width: 0; color: var(--text-dim); font-size: 11.5px; line-height: 1.4; }
   .source-capability strong, .source-health strong { color: var(--text); font-weight: 600; }
   .source-capability small, .source-health small { display: block; margin-top: 1px; color: var(--text-faint); font-size: 10.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .source-actions { display: flex; justify-content: flex-end; }
+  .source-actions { display: flex; justify-content: flex-end; align-items: center; gap: 6px; flex-wrap: wrap; }
   .source-skeleton { height: 54px; border-bottom: 1px solid var(--line-soft); background: linear-gradient(90deg, transparent, var(--hover-soft), transparent); background-size: 200% 100%; animation: shimmer 1.5s infinite; }
   .library-footer {
     display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
@@ -1097,39 +1097,54 @@ table.res .empty { padding: 48px 12px; font-size: 13px; }
 .rt-chip{display:inline-flex;align-items:center;gap:4px;padding:1px 6px;border-radius:6px;font-size:11.5px;background:rgba(64,158,255,.1);border:1px solid rgba(64,158,255,.25);color:inherit;max-width:100%;overflow:hidden;text-overflow:ellipsis}
 .rt-chip b{font-weight:500;font-size:10.5px;opacity:.6}
 .rt-chip.tail{background:rgba(230,162,60,.14);border-color:rgba(230,162,60,.45)}
-/* 测试矩阵按 Element 表格规范：白底灰字表头、1px 边框 + 竖线、斑马纹、hover 整行浅色。
+/* 测试矩阵按 Element 表格规范：表头浅底灰字、1px 细边框、行间分隔线，音源组之间用稍重顶边线分隔。
    状态用 el-tag 形态（浅底 + 同色细边 + 深色文字），失败原因直接可读，不靠色点猜。 */
-table.res.test-matrix{width:100%;min-width:0;table-layout:auto;border-collapse:separate;border-spacing:0;
-  border:1px solid var(--line-soft);border-radius:var(--radius-md);font-size:12.5px;background:var(--panel)}
+table.res.test-matrix{width:100%;min-width:1000px;table-layout:fixed;border-collapse:separate;border-spacing:0;
+  border:0;font-size:12.5px;background:var(--panel)}
 #resultTable.test-matrix thead{display:table-header-group !important}
 #resultTable.test-matrix tbody{display:table-row-group !important}
 #resultTable.test-matrix tr{display:table-row !important}
-.test-matrix th,.test-matrix td{border-bottom:1px solid var(--line-soft);border-right:1px solid var(--line-soft);white-space:nowrap;padding:9px 12px}
+.test-matrix th,.test-matrix td{border-bottom:1px solid var(--line-soft);border-right:1px solid var(--line-soft);white-space:nowrap;padding:10px 12px}
 .test-matrix th:last-child,.test-matrix td:last-child{border-right:0}
 .test-matrix tbody tr:last-child td{border-bottom:0}
-.test-matrix thead th{position:sticky;top:0;z-index:3;background:var(--panel);text-align:center;font-size:11.5px;font-weight:500;color:var(--text-faint);padding-top:10px;padding-bottom:10px}
-.test-matrix thead th small{display:block;margin-top:1px;font-weight:400;font-size:10px;opacity:.55}
+.test-matrix thead th{position:sticky;top:0;z-index:3;background:var(--table-head);text-align:center;font-size:11.5px;font-weight:600;
+  color:var(--text-faint);letter-spacing:.02em;padding-top:11px;padding-bottom:10px;border-bottom:1px solid var(--line)}
+.test-matrix thead th small{display:block;margin-top:2px;font-weight:400;font-size:10px;opacity:.62}
+.test-matrix thead th.tm-platform{text-align:left}
 /* 矩阵不做斑马纹：一个音源是 rowspan 的一组平台行，隔行底色会把组内切碎；
-   行与行靠 1px 分隔线区分。悬停也不加底色/投影，点单元格才打开详情。 */
+   行与行靠 1px 分隔线区分，音源组之间用一条稍重的顶边线隔开。悬停不加底色/投影，点单元格才打开详情。 */
 .test-matrix tbody td{background:var(--panel)}
 #resultTable.test-matrix tbody tr:nth-child(even) td,
 #resultTable.test-matrix tbody tr:hover td,
 #resultTable.test-matrix tbody tr:nth-child(even):hover td,
 #resultTable.test-matrix tbody td.tm-cell:hover{background-color:var(--panel)}
+.test-matrix tbody tr.tm-group-start:not(:first-child) > td{border-top:1px solid var(--line)}
+.test-matrix tbody tr.tm-group-last-start > td.tm-source{border-bottom:0}
 /* 固定音源列：只有横向滚动离开起点时才出现窄投影，滚到最左自动收起（Element 固定列行为） */
-.test-matrix .tm-source{position:sticky;left:0;z-index:2;min-width:132px;max-width:190px;text-align:left;vertical-align:top;
-  font-family:var(--font-mono);font-size:11.5px;transition:box-shadow var(--dur) var(--ease-out)}
-.test-matrix thead .tm-source{z-index:5;text-align:left}
+.test-matrix .tm-source{position:sticky;left:0;z-index:2;min-width:138px;max-width:200px;width:168px;text-align:left;vertical-align:top;
+  padding:11px 12px 10px;transition:box-shadow var(--dur) var(--ease-out)}
+.test-matrix thead .tm-source{z-index:5;text-align:left;vertical-align:middle}
 .test-matrix.is-scrolled .tm-source{box-shadow:6px 0 6px -4px rgb(0 0 0 / .15)}
-.test-matrix.is-scrolled thead .tm-source{box-shadow:6px 0 6px -4px rgb(0 0 0 / .15)}
-.test-matrix .tm-platform{min-width:66px;text-align:left;color:var(--text-dim)}
-.test-matrix .tm-q{min-width:76px}
-.test-matrix td.tm-cell{text-align:center;cursor:pointer;min-width:76px}
+.test-matrix .tm-source-inner{display:flex;flex-direction:column;align-items:flex-start;gap:6px;min-width:0;max-width:100%}
+.test-matrix .tm-source-name{font-family:var(--font-mono);font-size:11.5px;line-height:1.45;color:var(--text);
+  white-space:normal;overflow-wrap:anywhere;word-break:break-word;max-width:100%}
+.test-matrix .tm-source-delete{appearance:none;display:inline-flex;align-items:center;justify-content:center;height:22px;padding:0 8px;
+  border-radius:var(--radius-xs);border:1px solid rgb(var(--bad-rgb) / .26);background:rgb(var(--bad-rgb) / .06);
+  color:var(--bad);font:inherit;font-size:11px;line-height:1;cursor:pointer;white-space:nowrap;
+  transition:background-color var(--dur-fast) var(--ease-out),border-color var(--dur-fast) var(--ease-out)}
+.test-matrix .tm-source-delete:hover{background:rgb(var(--bad-rgb) / .14);border-color:rgb(var(--bad-rgb) / .42)}
+.test-matrix .tm-source-delete:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.test-matrix .tm-source-delete:disabled{opacity:.55;cursor:progress}
+.test-matrix .tm-platform{width:96px;min-width:72px;text-align:left;color:var(--text-dim)}
+.test-matrix .tm-q{min-width:78px}
+.test-matrix td.tm-cell{text-align:center;cursor:pointer;min-width:78px}
 
-/* 状态标签 = el-tag：浅底 + 同色细边 + 深色文字 */
-.test-matrix .tm-tag,.tm-legend .tm-tag{display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 8px;
-  border-radius:var(--radius-xs);font-size:11.5px;line-height:1;border:1px solid transparent;white-space:nowrap;font-weight:500}
-.test-matrix .tm-tag em{font-style:normal;font-weight:400;font-size:10.5px;opacity:.72;font-variant-numeric:tabular-nums}
+/* 状态标签 = el-tag：浅底 + 同色细边 + 深色文字；统一最小宽度让同列标签对齐 */
+.test-matrix .tm-tag,.tm-legend .tm-tag{display:inline-flex;align-items:center;justify-content:center;gap:5px;height:23px;padding:0 8px;
+  border-radius:var(--radius-xs);font-size:11.5px;line-height:1;border:1px solid transparent;white-space:nowrap;font-weight:500;
+  font-variant-numeric:tabular-nums}
+.test-matrix .tm-tag{min-width:64px}
+.test-matrix .tm-tag em{font-style:normal;font-weight:400;font-size:10.5px;opacity:.76;font-variant-numeric:tabular-nums}
 .tm-tag.ok{color:var(--ok);background:rgb(var(--ok-rgb) / .10);border-color:rgb(var(--ok-rgb) / .22)}
 .tm-tag.warn{color:var(--warn);background:rgb(var(--warn-rgb) / .10);border-color:rgb(var(--warn-rgb) / .26)}
 .tm-tag.bad{color:var(--bad);background:rgb(var(--bad-rgb) / .10);border-color:rgb(var(--bad-rgb) / .22)}
@@ -1145,16 +1160,20 @@ table.res.test-matrix{width:100%;min-width:0;table-layout:auto;border-collapse:s
     display:block;max-height:64vh;overflow:auto;
     border:0;background:transparent;
   }
-  #resultTable.test-matrix{display:table;width:max-content;min-width:100%;table-layout:auto}
+  #resultTable.test-matrix{display:table;width:max-content;min-width:100%;table-layout:auto;
+    border:1px solid var(--line-soft);border-radius:var(--radius-md)}
   #resultTable.test-matrix thead{display:table-header-group !important}
   #resultTable.test-matrix tbody{display:table-row-group !important}
   #resultTable.test-matrix tr{display:table-row !important}
   #resultTable.test-matrix th,#resultTable.test-matrix td{display:table-cell !important}
-  #resultTable.test-matrix .tm-source{position:sticky;left:0;z-index:3;min-width:96px;max-width:118px;width:118px;
-    white-space:normal;word-break:break-word;font-size:11px}
+  #resultTable.test-matrix .tm-source{position:sticky;left:0;z-index:3;min-width:108px;max-width:132px;width:124px;
+    padding:9px 8px;font-size:11px}
   #resultTable.test-matrix thead .tm-source{z-index:5;white-space:nowrap}
+  #resultTable.test-matrix .tm-source-name{font-size:10.5px;line-height:1.4}
+  #resultTable.test-matrix .tm-source-delete{height:20px;padding:0 6px;font-size:10.5px}
   #resultTable.test-matrix td.tm-cell{min-width:70px;padding:8px 6px}
-  #resultTable.test-matrix .tm-tag{font-size:11px;padding:0 6px;height:21px}
+  #resultTable.test-matrix .tm-platform{width:auto;min-width:62px;padding-left:8px}
+  #resultTable.test-matrix .tm-tag{min-width:57px;font-size:11px;padding:0 6px;height:21px}
 }
 
 /* ---- 窄屏横向滚动可见性：细滚动条 + 右缘渐隐 + 滑动提示 ---- */
@@ -1193,3 +1212,17 @@ table.res.test-matrix{width:100%;min-width:0;table-layout:auto;border-collapse:s
   .curated-site { flex-direction: column; }
   .curated-url-field input[type="text"] { width: 100%; }
 }
+
+/* 已剔除单元格（测试不支持/失败/降级，或客户端取链失败） */
+.excluded-cells{margin-top:12px}
+.excluded-panel{border:1px solid var(--line-soft);border-radius:10px;padding:10px 12px;background:var(--panel-2,transparent)}
+.excluded-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px;margin-bottom:8px}
+.excluded-head h3{margin:0;font-size:13px}
+.excluded-head h3 b{color:var(--bad);font-variant-numeric:tabular-nums}
+.excluded-head .sub{font-size:12px;color:var(--text-dim);line-height:1.5}
+.excluded-list{display:flex;flex-wrap:wrap;gap:6px}
+.excluded-chip{display:inline-flex;align-items:center;gap:6px;max-width:100%;padding:4px 6px 4px 9px;border:1px solid rgb(var(--bad-rgb) / .24);border-radius:8px;background:rgb(var(--bad-rgb) / .06);font-size:12px}
+.excluded-chip .excluded-name{color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:260px}
+.excluded-chip em{font-style:normal;color:var(--bad);font-weight:600;white-space:nowrap}
+.excluded-chip small{color:var(--text-faint);white-space:nowrap}
+.excluded-chip .btn{padding:2px 7px;height:22px;font-size:11px}

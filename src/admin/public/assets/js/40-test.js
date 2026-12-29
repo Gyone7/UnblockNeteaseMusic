@@ -198,7 +198,12 @@ function restoreTestResults(data) {
     ? plan.platforms
     : [...new Set(results.map(item => item.platform).filter(Boolean))];
   if (!sources.length || !platforms.length) return;
-  prepareGrid(sources, platforms, plan.quality || 'all');
+  // 结果里的 source 是展示名，删除音源接口需要真实文件名；优先用 plan.sourceFiles（与 sources 同序），
+  // 旧报告没有 sourceFiles 时再从当前音源列表按展示名反查。
+  const sourceFiles = Array.isArray(plan.sourceFiles) && plan.sourceFiles.length
+    ? plan.sourceFiles
+    : sources.map(name => resolveSourceFile(name));
+  prepareGrid(sources, platforms, plan.quality || 'all', sourceFiles);
   results.forEach(item => addResult(item));
   const done = data.done;
   if (done) {
@@ -584,7 +589,29 @@ function platformShortNameOf(code) {
 }
 
 // ---- 音源 × 平台 × 音质 矩阵表 ----
-function ensureTestRow(source, platform, platformName) {
+// 结果里的 source 是展示名，删除音源接口需要真实文件名。把展示名解析成当前列表里的文件名。
+function resolveSourceFile(name) {
+  const value = String(name || '');
+  if (!value) return '';
+  const list = state.sources || [];
+  if (list.some(item => item.name === value)) return value;
+  const hit = list.find(item => (item.displayName || item.name) === value);
+  return hit ? hit.name : value;
+}
+
+// 删除按钮放在音源列名字下方（多个平台行共用 rowspan 单元格），不再单开“操作”列。
+function testSourceCellHtml(source, sourceFile, rowspan) {
+  const span = rowspan && rowspan > 1 ? ` rowspan="${rowspan}"` : '';
+  const file = sourceFile || resolveSourceFile(source);
+  return `<td class="tm-source"${span} title="${esc(source || '')}">
+      <div class="tm-source-inner">
+        <span class="tm-source-name">${esc(source || '')}</span>
+        <button type="button" class="tm-source-delete" data-test-delete-source="${esc(file || source || '')}" title="删除音源 ${esc(source || '')}（不可恢复）" aria-label="删除音源 ${esc(source || '')}">删除</button>
+      </div>
+    </td>`;
+}
+
+function ensureTestRow(source, platform, platformName, sourceFile) {
   const key = (source || '') + '\u0000' + (platform || '');
   let g = groups.get(key);
   if (g) return g;
@@ -593,10 +620,11 @@ function ensureTestRow(source, platform, platformName) {
   const tr = document.createElement('tr');
   tr.dataset.source = source || '';
   tr.dataset.platform = platform || '';
-  tr.innerHTML = `<td class="tm-source" title="${esc(source || '')}">${esc(source || '')}</td>`
+  const file = sourceFile || resolveSourceFile(source);
+  tr.innerHTML = testSourceCellHtml(source, file, 1)
     + `<td class="tm-platform">${esc(platformName || platformNameOf(platform))}</td>`;
   tbody.appendChild(tr);
-  g = { source, platform, row: tr, cells: new Map(), results: [], platformResult: null };
+  g = { source, sourceFile: file, platform, row: tr, cells: new Map(), results: [], platformResult: null };
   testColumns.forEach(q => {
     const td = document.createElement('td');
     td.className = 'tm-cell';
@@ -610,7 +638,7 @@ function ensureTestRow(source, platform, platformName) {
 }
 
 // 一个音源占多行（每个平台一行），左侧音源单元格用 rowspan 合并，和 Excel 一样紧凑。
-function prepareGrid(sources, platforms, quality) {
+function prepareGrid(sources, platforms, quality, sourceFiles) {
   groups.clear();
   groupCount = 0;
   testSourceCount = sources.length;
@@ -618,18 +646,21 @@ function prepareGrid(sources, platforms, quality) {
   rebuildTestHead();
   const tbody = $('resultBody');
   tbody.innerHTML = '';
-  sources.forEach(source => {
+  sources.forEach((source, sourceIndex) => {
+    const sourceFile = (Array.isArray(sourceFiles) && sourceFiles[sourceIndex]) || resolveSourceFile(source);
     platforms.forEach((code, index) => {
       const tr = document.createElement('tr');
       tr.dataset.source = source || '';
       tr.dataset.platform = code || '';
-      const sourceCell = index === 0
-        ? `<td class="tm-source" rowspan="${platforms.length}" title="${esc(source || '')}">${esc(source || '')}</td>`
-        : '';
+      if (index === 0) {
+        tr.classList.add('tm-group-start');
+        if (sourceIndex === sources.length - 1) tr.classList.add('tm-group-last-start');
+      }
+      const sourceCell = index === 0 ? testSourceCellHtml(source, sourceFile, platforms.length) : '';
       const cells = testColumns.map(q => `<td class="tm-cell" data-quality="${esc(q)}"></td>`).join('');
       tr.innerHTML = `${sourceCell}<td class="tm-platform">${esc(platformNameOf(code))}</td>${cells}`;
       tbody.appendChild(tr);
-      const g = { source, platform: code, row: tr, cells: new Map(), results: [], platformResult: null };
+      const g = { source, sourceFile, platform: code, row: tr, cells: new Map(), results: [], platformResult: null };
       testColumns.forEach(q => {
         g.cells.set(q, { td: tr.querySelector(`td[data-quality="${q}"]`), result: null });
       });
@@ -666,7 +697,7 @@ function renderPlatformRowNote(g, r) {
 function addResult(r) {
   const key = (r.source || '') + '\u0000' + (r.platform || '');
   let g = groups.get(key);
-  if (!g) g = ensureTestRow(r.source, r.platform, r.platformName || platformNameOf(r.platform));
+  if (!g) g = ensureTestRow(r.source, r.platform, r.platformName || platformNameOf(r.platform), r.sourceFile);
   rememberTestResult(r);
   g.results.push(r);
   const columnQuality = clientColumnQuality(r.quality);
@@ -691,6 +722,13 @@ function updateTestCounts() {
 const testResultBody = $('resultBody');
 if (testResultBody) {
   testResultBody.addEventListener('click', e => {
+    const del = e.target.closest('button[data-test-delete-source]');
+    if (del) {
+      e.preventDefault();
+      e.stopPropagation();
+      deleteTestSources([del.getAttribute('data-test-delete-source')], del);
+      return;
+    }
     const td = e.target.closest('td.tm-cell');
     if (td) openTestCell(td);
   });
@@ -752,7 +790,7 @@ function startTest() {
   stream.addEventListener('plan', e => {
     if (!isCurrent()) return;
     const p = JSON.parse(e.data);
-    prepareGrid(p.sources, p.platforms, p.quality);
+    prepareGrid(p.sources, p.platforms, p.quality, p.sourceFiles);
     total = Number(p.planned) || p.sources.length * p.platforms.length * (p.quality === 'all' ? (state.qualities.length || 4) : 1);
     const qualityHint = p.quality === 'all' ? `全部音质（最多 ${p.qualityCount || state.qualities.length} 档）` : (qualityMeta().label || {})[p.quality] || p.quality;
     $('statusLine').textContent = `计划：${p.sources.length} 个音源 × ${p.platforms.length} 个平台 × ${qualityHint} · 最多 ${total} 项 · 并发 ${p.concurrency || 6}`;
@@ -808,6 +846,46 @@ function startTest() {
   stream.onerror = () => finish('连接中断，请重试。');
 }
 $('startTest').onclick = startTest;
+
+// 测试页“删除音源”：删除结果矩阵里音源名字下方的删除按钮所指向的音源。
+// 删除前先停掉正在跑的测试并二次确认；删除后 loadState 会重建音源下拉框与结果矩阵。
+async function deleteTestSources(names, trigger) {
+  names = (names || []).map(name => resolveSourceFile(name)).filter(Boolean);
+  if (!names.length) { toast('没有可删除的音源', true); return false; }
+  const displayOf = file => {
+    const hit = (state.sources || []).find(item => item.name === file);
+    return (hit && (hit.displayName || hit.name)) || file;
+  };
+  const label = names.length === 1 ? `「${displayOf(names[0])}」` : `选中的 ${names.length} 个音源`;
+  if (!await confirmDialog(`删除${label}？`, { title: '删除音源', message: '文件会被直接删除，无法恢复。', danger: true, okText: '删除' })) return false;
+  const btn = trigger || null;
+  const originalText = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = '删除中…'; }
+  try {
+    if (es) {
+      try { await api('/api/test/cancel', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }); }
+      catch (error) { /* 服务端可能已经结束 */ }
+      stopActiveTest('已取消测试。');
+    }
+    if (names.length === 1) {
+      await api('/api/sources/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: names[0] }) });
+      toast('已删除：' + displayOf(names[0]));
+    }
+    else {
+      const result = await api('/api/sources/delete-batch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ names }) });
+      toast(`已删除 ${result.removed.length} 个音源${result.failed.length ? `，${result.failed.length} 个失败` : ''}`);
+      if (result.failed.length) console.warn('批量删除失败项', result.failed);
+    }
+    invalidateSourceTestReport();
+    pickedSources.clear();
+    sourcePickAnchor = null;
+    testResultsLoaded = false;
+    await loadState();
+    return true;
+  }
+  catch (error) { toast(error.message, true); return false; }
+  finally { if (btn) { btn.disabled = false; btn.textContent = originalText; } }
+}
 
 // 固定音源列的投影只在横向滚离起点时出现，滚回最左就收起（Element 固定列的做法）。
 (function bindMatrixScrollShadow() {
