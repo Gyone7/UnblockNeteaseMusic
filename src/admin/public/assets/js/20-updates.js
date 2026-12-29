@@ -315,7 +315,7 @@ $('srcBulkDeleteBtn').onclick = async () => {
   const names = Array.from(pickedSources);
   const btn = $('srcBulkDeleteBtn');
   const originalText = btn.textContent;
-  if (!await confirmDialog(`删除选中的 ${names.length} 个音源？`, { title: '批量删除', message: '文件会被直接删除，无法恢复。', danger: true, okText: '删除' })) return;
+  if (!await confirmDialog(`删除选中的 ${names.length} 个音源？\n${await buildDeleteImpactMessage(names)}`, { title: '批量删除', danger: true, okText: '删除' })) return;
   btn.disabled = true;
   btn.textContent = '处理中…';
   try {

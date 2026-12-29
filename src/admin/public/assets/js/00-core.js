@@ -253,6 +253,7 @@ let showDisabled = false;
 let drawerSourceName = null;
 let drawerSignature = null;
 let lastImportResults = [];
+let importFileRegistry = new Map();
 let lastSourceState = null;
 function updatePickHint() {
   const el = $('srcPickHint');
@@ -1070,20 +1071,20 @@ function sourceBadges(s) {
 
 function sourceRowHtml(source) {
   const displayName = source.displayName || source.name;
-  return `<div class="source-row" role="listitem" data-source="${esc(source.name)}">
+  return `<div class="source-row" role="listitem" tabindex="0" data-source="${esc(source.name)}" aria-label="${esc(displayName)}">
     <div class="source-identity">
       <input type="checkbox" data-pick="${esc(source.name)}" aria-label="选择 ${esc(displayName)}"${pickedSources.has(source.name) ? ' checked' : ''} />
-      <div style="min-width:0">
-        <button class="source-name-btn" type="button" data-act="details" data-name="${esc(source.name)}"><span class="source-name">${esc(displayName)}</span></button>
+      <div class="source-main">
+        <button class="source-name-btn" type="button" data-act="details" data-name="${esc(source.name)}" title="${esc(displayName)}"><span class="source-name">${esc(displayName)}</span></button>
         <span class="source-file" title="${esc(source.name)}">${esc(source.name)}</span>
-        <div class="source-badges">${sourceBadges(source)}</div>
+        <span class="source-badges">${sourceBadges(source)}</span>
       </div>
     </div>
     <div class="source-capability">${sourceCapabilitySummary(source)}</div>
     <div class="source-health">${sourceHealthSummary(source)}</div>
     <div class="source-actions">
-      <button class="btn ghost small" data-act="test" data-name="${esc(source.name)}">测试</button>
-      <button class="btn danger small" data-act="delete" data-name="${esc(source.name)}">删除</button>
+      <button class="btn ghost small source-test-btn" type="button" data-act="test" data-name="${esc(source.name)}" title="立即测试这个音源">测试</button>
+      <button class="icon-btn source-more-btn" type="button" data-menu="source" data-name="${esc(source.name)}" aria-haspopup="menu" aria-expanded="false" aria-label="更多操作：${esc(displayName)}" title="更多操作">⋯</button>
     </div>
   </div>`;
 }
@@ -1098,10 +1099,124 @@ function patchSourceRow(row, source) {
   if (health) health.innerHTML = sourceHealthSummary(source);
 }
 
+// 单行次要操作统一收进全局浮层菜单（卡片 overflow:hidden，菜单不能挂在行内）。
+let rowMenuSource = null;
+let rowMenuTrigger = null;
+
+function closeRowMenu(restoreFocus) {
+  const menu = $('rowMenu');
+  if (menu && !menu.hidden) menu.hidden = true;
+  if (rowMenuTrigger) rowMenuTrigger.setAttribute('aria-expanded', 'false');
+  if (restoreFocus && rowMenuTrigger && rowMenuTrigger.isConnected) rowMenuTrigger.focus();
+  rowMenuSource = null;
+  rowMenuTrigger = null;
+}
+
+function sourceRowMenuItems(source) {
+  return [
+    { act: 'details', label: '打开详情', hint: 'Enter' },
+    { act: 'test', label: '测试音源' },
+    { act: 'rename', label: '重命名' },
+    { act: 'copy-name', label: '复制文件名' },
+    { act: 'check-update', label: '检查更新' },
+    { act: 'disable', label: '停用' },
+    { act: 'delete', label: '删除', danger: true },
+  ];
+}
+
+function openRowMenu(trigger, name) {
+  const source = state.sources.find(item => item.name === name);
+  const menu = $('rowMenu');
+  if (!source || !menu) return;
+  if (rowMenuTrigger === trigger && !menu.hidden) { closeRowMenu(); return; }
+  closeRowMenu();
+  rowMenuSource = name;
+  rowMenuTrigger = trigger;
+  menu.innerHTML = sourceRowMenuItems(source).map(item =>
+    `<button type="button" role="menuitem" class="row-menu-item${item.danger ? ' danger' : ''}" data-menu-act="${item.act}" data-name="${esc(name)}"><span>${esc(item.label)}</span>${item.hint ? `<kbd>${esc(item.hint)}</kbd>` : ''}</button>`
+  ).join('');
+  menu.hidden = false;
+  trigger.setAttribute('aria-expanded', 'true');
+  const rect = trigger.getBoundingClientRect();
+  const menuRect = menu.getBoundingClientRect();
+  let left = rect.right - menuRect.width;
+  if (left < 8) left = 8;
+  if (left + menuRect.width > window.innerWidth - 8) left = Math.max(8, window.innerWidth - menuRect.width - 8);
+  let top = rect.bottom + 4;
+  if (top + menuRect.height > window.innerHeight - 8) top = Math.max(8, rect.top - menuRect.height - 4);
+  menu.style.left = Math.round(left) + 'px';
+  menu.style.top = Math.round(top) + 'px';
+  const first = menu.querySelector('.row-menu-item');
+  if (first) first.focus();
+}
+
+function bindRowMenu() {
+  const menu = $('rowMenu');
+  if (!menu) return;
+  menu.addEventListener('click', event => {
+    const item = event.target.closest('.row-menu-item');
+    if (!item) return;
+    const act = item.getAttribute('data-menu-act');
+    const name = item.getAttribute('data-name');
+    closeRowMenu(false);
+    if (name) runSourceAction(act, name);
+  });
+  menu.addEventListener('keydown', event => {
+    const items = Array.from(menu.querySelectorAll('.row-menu-item'));
+    const index = items.indexOf(document.activeElement);
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!items.length) return;
+      const next = index < 0 ? 0 : (index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
+      items[next].focus();
+    }
+    else if (event.key === 'Home' || event.key === 'End') {
+      event.preventDefault();
+      if (items.length) items[event.key === 'Home' ? 0 : items.length - 1].focus();
+    }
+    else if (event.key === 'Tab') {
+      closeRowMenu(false);
+    }
+  });
+  document.addEventListener('pointerdown', event => {
+    if (menu.hidden) return;
+    if (event.target.closest('#rowMenu, [data-menu="source"]')) return;
+    closeRowMenu();
+  }, true);
+  window.addEventListener('scroll', () => { if (!menu.hidden) closeRowMenu(); }, true);
+  window.addEventListener('resize', () => { if (!menu.hidden) closeRowMenu(); });
+}
+
+function bindSourceRowNav(wrap) {
+  wrap.querySelectorAll('.source-row').forEach(row => {
+    const name = row.dataset.source;
+    row.addEventListener('click', event => {
+      if (event.target.closest('button, input, a, label, .row-menu-pop')) return;
+      if (sourcePickSuppressClick) return;
+      openSourceDetail(name);
+    });
+    row.addEventListener('keydown', event => {
+      if (event.target !== row) return;
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        openSourceDetail(name);
+      }
+    });
+  });
+  wrap.querySelectorAll('button[data-menu="source"]').forEach(button => {
+    button.addEventListener('click', event => {
+      event.stopPropagation();
+      openRowMenu(button, button.getAttribute('data-name'));
+    });
+  });
+}
+
 function bindSourceRows(wrap) {
   wrap.querySelectorAll('button[data-act]').forEach(button => {
     button.onclick = () => runSourceAction(button.getAttribute('data-act'), button.getAttribute('data-name'));
   });
+  bindSourceRowNav(wrap);
   bindSourcePickGestures(wrap);
 }
 
@@ -1154,6 +1269,37 @@ function renderSources() {
   updatePickHint();
 }
 
+async function buildDeleteImpactMessage(names) {
+  const files = (names || []).filter(Boolean);
+  const sources = files.map(name => (state.sources || []).find(item => item.name === name)).filter(Boolean);
+  const enabledCount = sources.filter(item => !(item.runtime && item.runtime.available === false)).length;
+  let testCount = null;
+  try {
+    const data = await api('/api/test/results');
+    const wanted = new Set(files);
+    testCount = (data && Array.isArray(data.results) ? data.results : []).filter(item => wanted.has(item.sourceFile)).length;
+  } catch (e) { /* 结果条数拿不到不阻塞删除 */ }
+  const lines = [];
+  if (files.length === 1) {
+    const src = sources[0];
+    const display = src ? (src.displayName || src.name) : files[0];
+    const file = src ? src.name : files[0];
+    lines.push(`将删除 1 个音源脚本：${display}${file && file !== display ? `（${file}）` : ''}`);
+    lines.push('· 同时移除它的测试结果、健康/剔除记录和取链顺序中的位置');
+    if (testCount != null) lines.push(`· 影响测试结果 ${testCount} 条`);
+    if (src) lines.push(src.runtime && src.runtime.available === false ? '· 该音源当前已停用/不可用' : '· 该音源当前处于启用状态，删除后不再参与路由');
+    lines.push('此操作不可恢复。');
+  }
+  else {
+    lines.push(`将删除选中的 ${files.length} 个音源脚本`);
+    lines.push('· 同时移除对应的测试结果、健康/剔除记录，并重排取链顺序');
+    if (testCount != null) lines.push(`· 影响测试结果 ${testCount} 条`);
+    if (enabledCount) lines.push(`· 其中 ${enabledCount} 个当前启用可用，删除后不再参与路由`);
+    lines.push('此操作不可恢复。');
+  }
+  return lines.join('\n');
+}
+
 async function runSourceAction(action, name) {
   if (action === 'open-import') { openImportModal(); return; }
   const source = state.sources.find(item => item.name === name);
@@ -1174,6 +1320,14 @@ async function runSourceAction(action, name) {
       return;
     }
     else if (action === 'check-update') { await openUpdateForSource(name); return; }
+    else if (action === 'copy-name') {
+      try {
+        await copyText(name);
+        toast('已复制文件名：' + name);
+      }
+      catch (e) { toast('复制失败：浏览器未授予剪贴板权限', true); }
+      return;
+    }
     else if (action === 'rename') {
       const nextName = await promptDialog('重命名音源', name, { title: '重命名音源', okText: '重命名' });
       if (nextName == null) return;
@@ -1190,9 +1344,10 @@ async function runSourceAction(action, name) {
       closeSourceDrawer();
     }
     else if (action === 'delete') {
-      if (!await confirmDialog('删除「' + name + '」？', { title: '删除音源', message: '此操作不可恢复。', danger: true, okText: '删除' })) return;
+      const impact = await buildDeleteImpactMessage([name]);
+      if (!await confirmDialog(`删除「${source.displayName || name}」？\n${impact}`, { title: '删除音源', danger: true, okText: '删除' })) return;
       await api('/api/sources/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }) });
-      toast('已删除：' + name);
+      toast('已删除：' + (source.displayName || name));
       closeSourceDrawer();
     }
     else if (action === 'test') { await startSourceTest(name, false); return; }
@@ -1345,6 +1500,7 @@ function closeSourceDrawer() {
 
 function openImportModal() {
   closeSourceDrawer();
+  importFileRegistry.clear();
   renderImportResults([]);
   $('importModalMask').hidden = false;
 }
@@ -1369,18 +1525,66 @@ function closeOnlineModal() {
 function renderImportResults(results) {
   lastImportResults = results;
   const box = $('importResults');
+  if (!box) return;
   const successful = results.filter(item => item.ok);
+  const failed = results.filter(item => !item.ok && item.status !== 'pending' && item.status !== 'uploading');
+  const active = results.some(item => item.status === 'pending' || item.status === 'uploading');
   if (!results.length) { box.hidden = true; box.innerHTML = ''; return; }
   box.hidden = false;
-  box.innerHTML = `<div class="status-line">导入完成：成功 ${successful.length} / ${results.length}</div>` + results.map(item => `
-    <div class="import-result">
-      <span class="${item.ok ? 'ok' : 'bad'}">${item.ok ? '✓' : '×'}</span>
-      <div><div class="name">${esc(item.name || item.url || item.file || '未知音源')}</div><div class="reason">${esc(item.ok ? '已导入，正在自动解析能力并体检' : (item.error || '导入失败'))}</div></div>
-    </div>`).join('') + (successful.length ? `<div class="import-next"><button class="btn primary small" id="importNextBtn">去测试</button><button class="btn ghost small" id="importDoneBtn">完成</button></div>` : '');
-  if (successful.length) {
+  const finished = results.filter(item => item.status === 'ok' || item.status === 'error' || (item.status == null && item.ok != null)).length;
+  const pct = results.length ? Math.round(finished / results.length * 100) : 0;
+  const head = active
+    ? `<div class="status-line import-progress-line">正在导入 ${finished}/${results.length}…<div class="import-progress" aria-hidden="true"><i style="width:${pct}%"></i></div></div>`
+    : `<div class="status-line">导入完成：成功 ${successful.length} / ${results.length}${failed.length ? `，失败 ${failed.length}` : ''}</div>`;
+  const rows = results.map(item => {
+    const status = item.status || (item.ok ? 'ok' : 'error');
+    const isError = status === 'error' || (status !== 'pending' && status !== 'uploading' && item.ok === false);
+    const icon = status === 'ok' ? '✓' : (isError ? '×' : '…');
+    const cls = status === 'ok' ? 'ok' : (isError ? 'bad' : 'wait');
+    let reason = item.ok ? '已导入，正在自动解析能力并体检' : (item.error || '导入失败');
+    if (status === 'pending') reason = '等待导入';
+    else if (status === 'uploading') reason = '正在上传并校验脚本…';
+    else if (item.ok && item.duplicate) reason = '同名音源已存在，已覆盖原文件并重新解析能力';
+    const retry = isError && item.id && importFileRegistry.has(item.id)
+      ? `<button type="button" class="btn ghost small import-retry" data-retry="${esc(item.id)}">重试</button>` : '';
+    const label = item.name || item.url || item.file || '未知音源';
+    const dup = item.ok && item.duplicate ? '<span class="import-dup">同名已覆盖</span>' : '';
+    return `<div class="import-result">
+      <span class="${cls}">${icon}</span>
+      <div class="import-result-main"><div class="name">${esc(label)}${dup}</div><div class="reason">${esc(reason)}</div></div>
+      ${retry}
+    </div>`;
+  }).join('');
+  box.innerHTML = head + rows + (successful.length && !active ? `<div class="import-next"><button class="btn primary small" id="importNextBtn">去测试</button><button class="btn ghost small" id="importDoneBtn">完成</button></div>` : '');
+  if (successful.length && !active) {
     $('importNextBtn').onclick = () => startImportedSourceTest(successful[0]);
     $('importDoneBtn').onclick = closeImportModal;
   }
+  box.querySelectorAll('.import-retry').forEach(btn => {
+    btn.onclick = () => retryImportFile(btn.getAttribute('data-retry'));
+  });
+}
+
+async function retryImportFile(id) {
+  const file = importFileRegistry.get(id);
+  const item = lastImportResults.find(entry => entry.id === id);
+  if (!file || !item) { toast('原文件已不可用，请重新选择', true); return; }
+  item.status = 'uploading';
+  item.ok = null;
+  item.error = '';
+  renderImportResults(lastImportResults);
+  try {
+    const text = await file.text();
+    const data = await api('/api/sources?name=' + encodeURIComponent(file.name), { method: 'PUT', body: text });
+    Object.assign(item, data, { status: 'ok', ok: true, duplicate: (state.sources || []).some(source => source.name === (data.name || file.name)) });
+  } catch (e) {
+    item.status = 'error';
+    item.ok = false;
+    item.error = e.message;
+  }
+  await loadState();
+  renderImportResults(lastImportResults);
+  revealImportedSources(lastImportResults);
 }
 
 function resolveCurrentSourceName(name, metaName) {
@@ -1423,13 +1627,45 @@ function revealImportedSources(results) {
 }
 
 async function importFiles(files) {
-  const results = [];
-  for (const file of files) {
+  const list = Array.from(files || []);
+  if (!list.length) { toast('没有选择文件', true); return; }
+  const existingNames = new Set((state.sources || []).map(source => source.name));
+  const seenNames = new Set();
+  const stamp = Date.now();
+  const results = list.map((file, index) => ({
+    id: `f${stamp}-${index}`,
+    file: file.name,
+    name: file.name,
+    status: 'pending',
+    ok: null,
+    duplicate: existingNames.has(file.name),
+  }));
+  results.forEach((item, index) => importFileRegistry.set(item.id, list[index]));
+  renderImportResults(results);
+  for (let i = 0; i < list.length; i++) {
+    const file = list[i];
+    const item = results[i];
+    if (seenNames.has(file.name)) {
+      item.status = 'error';
+      item.ok = false;
+      item.error = '同一批次里有同名文件，已跳过重复项';
+      renderImportResults(results);
+      continue;
+    }
+    seenNames.add(file.name);
+    item.status = 'uploading';
+    renderImportResults(results);
     try {
       const text = await file.text();
       const data = await api('/api/sources?name=' + encodeURIComponent(file.name), { method: 'PUT', body: text });
-      results.push({ file: file.name, ok: true, ...data });
-    } catch (e) { results.push({ file: file.name, ok: false, error: e.message }); }
+      Object.assign(item, data, { status: 'ok', ok: true, duplicate: item.duplicate });
+      if (data && data.name && existingNames.has(data.name)) item.duplicate = true;
+    } catch (e) {
+      item.status = 'error';
+      item.ok = false;
+      item.error = e.message;
+    }
+    renderImportResults(results);
   }
   await loadState();
   renderImportResults(results);
@@ -1450,3 +1686,63 @@ async function importUrls() {
   } catch (e) { toast(e.message, true); }
   finally { btn.disabled = false; btn.textContent = '从链接导入'; }
 }
+
+// ---- 音源列表键盘操作：/ 聚焦搜索，↑↓ 切换行，Enter 打开详情（Esc 已有全局关闭弹层） ----
+let manageCurrentSourceName = null;
+
+function bindManageKeyboardShortcuts() {
+  document.addEventListener('keydown', event => {
+    if (event.defaultPrevented) return;
+    const menu = $('rowMenu');
+    if (menu && !menu.hidden && event.key === 'Escape') {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      closeRowMenu(true);
+      return;
+    }
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    const target = event.target;
+    const typing = target && target.matches && target.matches('input, textarea, select, [contenteditable="true"]');
+    if (event.key === '/') {
+      if (typing) return;
+      if (typeof activeLayer === 'function' && activeLayer()) return;
+      let input = null;
+      if ($('view-manage') && $('view-manage').offsetParent !== null) input = $('srcSearch');
+      else if ($('view-test') && $('view-test').offsetParent !== null) input = $('testKeyword');
+      else if ($('view-logs') && $('view-logs').offsetParent !== null) input = $('logSearch');
+      if (input) {
+        event.preventDefault();
+        input.focus();
+        if (input.select) input.select();
+      }
+      return;
+    }
+    if (!$('view-manage') || $('view-manage').offsetParent === null) return;
+    if (typeof activeLayer === 'function' && activeLayer()) return;
+    if (typing || (target && target.closest && target.closest('a, .row-menu-pop'))) return;
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      const rows = Array.from(document.querySelectorAll('#sourceList .source-row'));
+      if (!rows.length) return;
+      const activeRow = target && target.closest ? target.closest('#sourceList .source-row') : null;
+      let index = activeRow ? rows.indexOf(activeRow) : rows.findIndex(row => row.classList.contains('is-current'));
+      if (event.key === 'ArrowDown') index = index < 0 ? 0 : Math.min(rows.length - 1, index + 1);
+      else index = index < 0 ? rows.length - 1 : Math.max(0, index - 1);
+      event.preventDefault();
+      const row = rows[index];
+      rows.forEach(item => item.classList.toggle('is-current', item === row));
+      manageCurrentSourceName = row.dataset.source || null;
+      row.focus({ preventScroll: true });
+      row.scrollIntoView({ block: 'nearest' });
+    }
+    else if (event.key === 'Enter') {
+      const row = target && target.closest ? target.closest('#sourceList .source-row') : null;
+      if (row && target === row) {
+        event.preventDefault();
+        openSourceDetail(row.dataset.source);
+      }
+    }
+  });
+}
+
+bindRowMenu();
+bindManageKeyboardShortcuts();

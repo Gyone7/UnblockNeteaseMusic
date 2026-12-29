@@ -401,10 +401,33 @@ function openModal(r) {
   $('mOpen').style.display = hasUrl ? '' : 'none';
   $('mCopy').style.display = hasUrl ? '' : 'none';
   if (hasUrl) $('mOpen').href = url;
+  const audioWrap = $('mAudioWrap');
+  const audio = $('mAudio');
+  if (audio && audioWrap) {
+    if (hasUrl) {
+      const current = typeof audio.getAttribute === 'function' ? audio.getAttribute('src') : audio.src;
+      if (current !== url) audio.src = url;
+      audioWrap.hidden = false;
+    }
+    else {
+      if (typeof audio.pause === 'function') audio.pause();
+      if (typeof audio.removeAttribute === 'function') audio.removeAttribute('src');
+      try { if (typeof audio.load === 'function') audio.load(); } catch (e) {}
+      audioWrap.hidden = true;
+    }
+  }
   modalMask.hidden = false;
 }
 
 function closeModal() {
+  const audio = $('mAudio');
+  if (audio && typeof audio.pause === 'function') {
+    audio.pause();
+    try { audio.currentTime = 0; } catch (e) {}
+  }
+  if (audio && typeof audio.removeAttribute === 'function') audio.removeAttribute('src');
+  const audioWrap = $('mAudioWrap');
+  if (audioWrap) audioWrap.hidden = true;
   modalMask.hidden = true;
   modalResult = null;
   document.querySelectorAll('.tm-cell.open').forEach(el => el.classList.remove('open'));
@@ -940,7 +963,8 @@ async function deleteTestSources(names, trigger) {
     return (hit && (hit.displayName || hit.name)) || file;
   };
   const label = names.length === 1 ? `「${displayOf(names[0])}」` : `选中的 ${names.length} 个音源`;
-  if (!await confirmDialog(`删除${label}？`, { title: '删除音源', message: '文件会被直接删除，无法恢复。', danger: true, okText: '删除' })) return false;
+  const impact = await buildDeleteImpactMessage(names);
+  if (!await confirmDialog(`删除${label}？\n${impact}`, { title: '删除音源', danger: true, okText: '删除' })) return false;
   const btn = trigger || null;
   const originalText = btn ? btn.textContent : '';
   if (btn) { btn.disabled = true; btn.textContent = '删除中…'; }

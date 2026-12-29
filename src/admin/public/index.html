@@ -11,7 +11,7 @@
 <title>UnblockNeteaseMusic 管理后台</title>
 <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml" />
 <link rel="stylesheet" href="/assets/admin.css?v=20261229b">
-<link rel="stylesheet" href="/assets/design-system.css?v=20261223q">
+<link rel="stylesheet" href="/assets/design-system.css?v=20261230a">
 <script>
   // Apply the stored theme before the first paint so a dark-mode reload never
   // flashes a white canvas. The value is re-applied after load by the switcher.
@@ -69,16 +69,44 @@
 
   <!-- ===== 音源管理 ===== -->
   <section class="subview active" id="view-manage" role="tabpanel" aria-labelledby="tab-manage">
-    <header class="view-head manage-head">
-      <div>
-        <h1>音源管理</h1>
-        <p>导入后自动解析能力并体检；连续失败会移入停用区，健康度影响调度。</p>
+    <div class="manage-toolbar" id="manageToolbar">
+      <div class="manage-toolbar-main" id="manageToolbarMain">
+        <h1 class="manage-title">音源管理</h1>
+        <div class="library-search">
+          <input type="search" id="srcSearch" placeholder="搜索名称、文件名或作者（按 / 聚焦）" aria-label="搜索音源" autocomplete="off" />
+          <select id="srcFilter" aria-label="筛选音源">
+            <option value="all">全部音源</option>
+            <option value="tested">已测试</option>
+            <option value="untested">未测试</option>
+            <option value="attention">需要关注</option>
+          </select>
+          <select id="srcSort" aria-label="音源排序" title="默认按导入时间排序，测试结果不会让音源跳位；需要按健康度排序时再手动选择">
+            <option value="recent">最近导入</option>
+            <option value="name">名称 A-Z</option>
+            <option value="health">健康度优先</option>
+          </select>
+        </div>
+        <div class="row manage-toolbar-actions">
+          <button class="btn ghost small" id="srcDisabledBtn" style="display:none">已停用 0 个</button>
+          <button class="btn ghost small" id="checkAllUpdates">检查更新</button>
+          <button class="btn ghost small" id="openOnlineBtn">在线音源</button>
+          <button class="btn primary small" id="openImportBtn">导入音源</button>
+        </div>
       </div>
-      <div class="row">
-        <button class="btn ghost" id="openOnlineBtn">在线音源</button>
-        <button class="btn primary" id="openImportBtn">导入音源</button>
+      <div class="manage-bulkbar" id="srcBulkBar" hidden role="region" aria-label="已选音源操作">
+        <div class="manage-bulkbar-summary">
+          <strong id="srcPickHint">已选 0 个</strong>
+          <small>支持滑动 / Shift 连选 / Ctrl 点选 · 操作只作用于当前勾选的音源</small>
+        </div>
+        <div class="row bulkbar-actions">
+          <button class="btn ghost small" id="srcPickAll">全选当前</button>
+          <button class="btn primary small" id="srcBulkTestBtn" title="把勾选的音源带入测试矩阵，确认平台和音质后开始测试">测试选中</button>
+          <button class="btn ghost small" id="srcBulkDisableBtn">停用选中</button>
+          <button class="btn danger small" id="srcBulkDeleteBtn">删除选中</button>
+          <button class="btn ghost small" id="srcBulkClearBtn">取消选择</button>
+        </div>
       </div>
-    </header>
+    </div>
 
     <div class="health-overview" id="healthOverview" role="status" aria-live="polite"></div>
     <div class="manage-stats" id="sourceSummary" aria-live="polite">
@@ -105,27 +133,6 @@
     </div>
 
     <div class="card source-library">
-      <div class="library-toolbar">
-        <div class="library-search">
-          <input type="search" id="srcSearch" placeholder="搜索名称、文件名或作者" aria-label="搜索音源" autocomplete="off" />
-          <select id="srcFilter" aria-label="筛选音源">
-            <option value="all">全部音源</option>
-            <option value="tested">已测试</option>
-            <option value="untested">未测试</option>
-            <option value="attention">需要关注</option>
-          </select>
-          <select id="srcSort" aria-label="音源排序" title="默认按导入时间排序，测试结果不会让音源跳位；需要按健康度排序时再手动选择">
-            <option value="recent">最近导入</option>
-            <option value="name">名称 A-Z</option>
-            <option value="health">健康度优先</option>
-          </select>
-        </div>
-        <div class="row">
-          <button class="btn ghost small" id="srcDisabledBtn" style="display:none">已停用 0 个</button>
-          <button class="btn ghost small" id="checkAllUpdates">检查更新</button>
-        </div>
-      </div>
-
       <div class="source-list-head">
         <span class="source-list-head-identity"><input type="checkbox" id="srcSelectAll" aria-label="选择当前筛选下的全部音源" /> 音源</span><span>能力</span><span>最近测试</span><span>操作</span>
       </div>
@@ -137,19 +144,6 @@
       <div class="library-footer">
         <span>所有已导入音源都会参与故障转移，没有“当前默认”的优先级。</span>
         <button class="btn ghost small" id="srcDedupeBtn">扫描重复音源</button>
-      </div>
-      <div class="bulkbar" id="srcBulkBar" hidden role="region" aria-label="已选音源操作">
-        <div class="bulkbar-summary">
-          <strong id="srcPickHint">已选 0 个</strong>
-          <small>支持滑动 / Shift 连选 / Ctrl 点选 · 操作只作用于当前勾选的音源</small>
-        </div>
-        <div class="row bulkbar-actions">
-          <button class="btn ghost small" id="srcPickAll">全选当前</button>
-          <button class="btn primary small" id="srcBulkTestBtn" title="把勾选的音源带入测试矩阵，确认平台和音质后开始测试">测试选中</button>
-          <button class="btn ghost small" id="srcBulkDisableBtn">停用选中</button>
-          <button class="btn danger small" id="srcBulkDeleteBtn">删除选中</button>
-          <button class="btn ghost small" id="srcBulkClearBtn">取消选择</button>
-        </div>
       </div>
     </div>
 
@@ -372,7 +366,7 @@
       <div id="importFilePane">
         <div class="drop" id="drop">
           <div class="big">拖拽 .js 文件到这里，或点击选择</div>
-          <div class="hint">可多选；单个文件不超过 8MB</div>
+          <div class="hint">可多选或拖入多个文件；单个不超过 8MB，同名音源会提示覆盖</div>
           <input type="file" id="fileInput" multiple accept=".js,text/javascript,application/javascript" hidden />
         </div>
       </div>
@@ -386,7 +380,7 @@
       <div class="import-results" id="importResults" hidden></div>
     </div>
     <div class="modal-foot import-foot">
-      <span id="importHint">导入后自动解析能力并体检，无需手动读取；失败会提示重试。</span>
+      <span id="importHint">逐个显示进度与失败原因，失败可单条重试；导入后自动解析能力并体检。</span>
       <button class="btn ghost small" type="button" data-close="importModalMask">关闭</button>
     </div>
   </div>
@@ -557,6 +551,7 @@
       <button class="x" id="mClose" title="关闭" aria-label="关闭音质详情">×</button>
     </div>
     <div class="modal-body" id="mBody"></div>
+    <div class="modal-audio-wrap" id="mAudioWrap" hidden><audio id="mAudio" controls preload="none"></audio></div>
     <div class="modal-foot">
       <button class="btn ghost small" id="mCopy">复制链接</button>
       <a class="btn ghost small" id="mOpen" target="_blank" rel="noopener">打开链接 ↗</a>
@@ -594,6 +589,8 @@
   </div>
 </div>
 
+<div class="row-menu-pop" id="rowMenu" role="menu" hidden></div>
+
 <div class="modal-mask" id="appDialogMask" hidden>
   <div class="modal app-dialog" role="dialog" aria-modal="true" aria-labelledby="appDialogTitle" aria-describedby="appDialogText">
     <div class="modal-head">
@@ -625,10 +622,10 @@
   </div>
 </div>
 
-<script src="/assets/js/00-core.js?v=20261229c" defer></script>
+<script src="/assets/js/00-core.js?v=20261230a" defer></script>
 <script src="/assets/js/10-github.js?v=20261223q" defer></script>
-<script src="/assets/js/20-updates.js?v=20261229a" defer></script>
+<script src="/assets/js/20-updates.js?v=20261230a" defer></script>
 <script src="/assets/js/30-logs.js?v=20261229c" defer></script>
-<script src="/assets/js/40-test.js?v=20261229c" defer></script>
+<script src="/assets/js/40-test.js?v=20261230a" defer></script>
 </body>
 </html>
