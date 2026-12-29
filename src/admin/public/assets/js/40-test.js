@@ -14,6 +14,7 @@ function syncSubtab(view) {
   document.querySelectorAll('.subview').forEach(node => {
     node.classList.toggle('active', node.id === 'view-' + sourcesSubview);
   });
+  if (sourcesSubview === 'test' && typeof restoreMatrixView === 'function') restoreMatrixView();
 }
 function switchTab(view) {
   let topView = TOP_VIEWS.includes(view) ? view : 'sources';
@@ -157,29 +158,110 @@ let testResultsRestoring = false;
 let testLoadSeq = 0;
 // 音质显示顺序由后端 /api/state 的 qualityMeta.rank 统一下发（见上方 qualityRank）。
 
-async function loadTestResults() {
-  if (testResultsLoaded || testResultsRestoring || groups.size || es) return;
+// 测试矩阵视图记忆：删除音源 / 刷新结果 / 切回测试页后保留滚动位置。
+// 除了 scrollTop/scrollLeft，还记录当前可见的音源组作为锚点——上方删掉一个音源时，
+// 让下面顺位上来的那一组停在原来的位置，而不是整表跳回顶部。
+let matrixViewMemory = { top: 0, left: 0, anchors: [], windowTop: 0, hasWindow: false };
+
+function readMatrixView() {
+  const wrap = document.querySelector('#view-test .table-wrap');
+  if (!wrap || !wrap.clientHeight) return null;
+  const wrapRect = wrap.getBoundingClientRect();
+  const anchors = [];
+  document.querySelectorAll('#resultBody tr.tm-group-start').forEach(row => {
+    if (anchors.length >= 8) return;
+    const rect = row.getBoundingClientRect();
+    if (rect.bottom <= wrapRect.top) return;
+    anchors.push({ key: row.dataset.source || '', delta: rect.top - wrapRect.top });
+  });
+  return { top: wrap.scrollTop, left: wrap.scrollLeft, anchors, windowTop: window.scrollY, hasWindow: true };
+}
+
+function rememberMatrixView() {
+  const view = readMatrixView();
+  if (view) matrixViewMemory = view;
+  return matrixViewMemory;
+}
+
+function forgetMatrixView() {
+  matrixViewMemory = { top: 0, left: 0, anchors: [], windowTop: 0, hasWindow: false };
+}
+
+function restoreMatrixView(view, syncWindow) {
+  const wrap = document.querySelector('#view-test .table-wrap');
+  const saved = view || matrixViewMemory;
+  if (!wrap || !saved || !wrap.clientHeight) return;
+  wrap.scrollLeft = saved.left || 0;
+  const anchors = Array.isArray(saved.anchors) ? saved.anchors : [];
+  const rows = Array.from(document.querySelectorAll('#resultBody tr.tm-group-start'));
+  if (anchors.length && rows.length) {
+    const byKey = new Map();
+    rows.forEach(row => {
+      const key = row.dataset.source || '';
+      if (!byKey.has(key)) byKey.set(key, row);
+    });
+    wrap.scrollTop = 0;
+    const wrapTop = wrap.getBoundingClientRect().top;
+    let applied = false;
+    for (const anchor of anchors) {
+      const row = byKey.get(anchor.key);
+      if (!row) continue;
+      const rowTop = row.getBoundingClientRect().top - wrapTop;
+      wrap.scrollTop = Math.max(0, rowTop - anchor.delta);
+      applied = true;
+      break;
+    }
+    if (!applied) wrap.scrollTop = saved.top || 0;
+  }
+  else {
+    wrap.scrollTop = saved.top || 0;
+  }
+  if (syncWindow && saved.hasWindow) {
+    const target = saved.windowTop || 0;
+    if (Math.abs(window.scrollY - target) > 1) window.scrollTo({ top: target, left: window.scrollX, behavior: 'instant' });
+  }
+}
+
+// force: 音源列表变化（删除/重命名/更新等）后的强制刷新。先拿到新结果再一次性重建
+// 表格，不先清空 DOM 造成高度塌陷，并在重建后恢复之前的滚动位置。
+async function loadTestResults(options) {
+  const force = Boolean(options && options.force);
+  if (!force && (testResultsLoaded || testResultsRestoring || groups.size || es)) return;
   const seq = ++testLoadSeq;
   testResultsRestoring = true;
+  const view = force ? rememberMatrixView() : null;
+  if (force) {
+    stopActiveTest();
+    invalidateSourceTestReport();
+  }
   try {
     const data = await api('/api/test/results');
-    if (seq !== testLoadSeq || groups.size || es) return;
+    if (seq !== testLoadSeq) return;
+    if (!force && (groups.size || es)) return;
     if (!data || !Array.isArray(data.results) || !data.results.length) {
       testResultsLoaded = true;
+      if (force) clearResults();
       const body = $('resultBody');
       if (body && seq === testLoadSeq) body.innerHTML = '<tr><td colspan="3" class="empty"><div class="state-empty"><div class="state-empty-title">暂无测试结果</div><div class="state-empty-desc">点击「开始测试」逐个平台核验音源的实际音频。</div></div></td></tr>';
+      if (force) restoreMatrixView(view, true);
       return;
     }
     restoreTestResults(data);
     testResultsLoaded = true;
+    if (force) restoreMatrixView(view, true);
   }
   catch (error) {
+    if (force && groups.size) {
+      // 刷新失败保留旧表格，下次刷新再重试。
+      toast('刷新测试结果失败：' + (error.message || '请求失败'), true);
+      return;
+    }
     testResultsLoaded = true;
     const body = $('resultBody');
     if (body && seq === testLoadSeq) mountErrorState(body, error.message, () => { testResultsLoaded = false; loadTestResults(); });
   }
   finally {
-    testResultsRestoring = false;
+    if (seq === testLoadSeq) testResultsRestoring = false;
   }
 }
 
@@ -233,6 +315,7 @@ function restoreTestResults(data) {
 function clearResults() {
   stopActiveTest();
   invalidateSourceTestReport();
+  if (typeof forgetMatrixView === 'function') forgetMatrixView();
   groups.clear();
   testSearches.clear();
   renderTestMeta();
@@ -896,8 +979,11 @@ async function deleteTestSources(names, trigger) {
     const scrolled = wrap.scrollLeft > 0;
     table.classList.toggle('is-scrolled', scrolled);
   };
-  wrap.addEventListener('scroll', sync, { passive: true });
-  window.addEventListener('resize', sync, { passive: true });
+  wrap.addEventListener('scroll', () => {
+    sync();
+    rememberMatrixView();
+  }, { passive: true });
+  window.addEventListener('resize', () => { sync(); rememberMatrixView(); }, { passive: true });
   sync();
 })();
 

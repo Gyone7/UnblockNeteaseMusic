@@ -292,7 +292,8 @@ function logTried(item) {
 
 function renderLogs(data) {
   const page = Number(data && data.page) || 1;
-  if (page !== logLastPage) {
+  const pageChanged = page !== logLastPage;
+  if (pageChanged) {
     logLastPage = page;
     const wrap = document.querySelector('#view-logs .table-wrap');
     if (wrap) wrap.scrollTop = 0;
@@ -359,7 +360,30 @@ function renderLogs(data) {
     return;
   }
 
+  // 自动刷新时新日志会从顶部插入；用户往下翻着看时按当前第一行做锚点，
+  // 重绘后把它留在原位置，避免内容被新行一行行顶走。
+  const wrapEl = document.querySelector('#view-logs .table-wrap');
+  let scrollAnchor = null;
+  if (wrapEl && wrapEl.clientHeight && !pageChanged && wrapEl.scrollTop > 0) {
+    const wrapTop = wrapEl.getBoundingClientRect().top;
+    const head = wrapEl.querySelector('thead');
+    const headH = head ? head.getBoundingClientRect().height : 0;
+    const row = Array.from(document.querySelectorAll('#logBody tr[data-rid]'))
+      .find(item => item.getBoundingClientRect().bottom > wrapTop + headH);
+    if (row) scrollAnchor = { rid: row.dataset.rid, delta: row.getBoundingClientRect().top - wrapTop, top: wrapEl.scrollTop };
+  }
   $('logBody').innerHTML = items.map(logRowHtml).join('');
+  if (scrollAnchor && wrapEl) {
+    const row = wrapEl.querySelector(`#logBody tr[data-rid="${CSS.escape(scrollAnchor.rid)}"]`);
+    if (row) {
+      wrapEl.scrollTop = 0;
+      const rowTop = row.getBoundingClientRect().top - wrapEl.getBoundingClientRect().top;
+      wrapEl.scrollTop = Math.max(0, rowTop - scrollAnchor.delta);
+    }
+    else {
+      wrapEl.scrollTop = scrollAnchor.top;
+    }
+  }
 }
 
 // 只把新到的几行插到顶部，并裁掉超出当前页容量的旧行。

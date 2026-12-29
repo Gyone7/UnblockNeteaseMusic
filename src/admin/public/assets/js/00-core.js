@@ -774,14 +774,15 @@ async function loadState() {
     renderSwitch();
     renderDisabled();
     notifyAutoResults();
-    await loadTestResults();
+    const testSourcesDirty = testSourcesChanged(previousSourceState, nextSourceState);
+    if (!testSourcesDirty) await loadTestResults();
     if (state.sources.length) renderSources();
     // 删除、重命名或更新已有音源后，测试页的来源下拉框和结果表也必须跟着变，
-    // 不能继续显示已经不存在的文件名。正在跑的测试会先停止，避免旧任务回写。
-    if (testSourcesChanged(previousSourceState, nextSourceState)) {
-      clearResults();
+    // 不能继续显示已经不存在的文件名。正在跑的测试会先停止，避免旧任务回写；
+    // 刷新用 force 重载，等新结果到齐一次性重建表格并保留之前的滚动位置。
+    if (testSourcesDirty) {
       testResultsLoaded = false;
-      await loadTestResults();
+      await loadTestResults({ force: true });
       renderSources();
     }
     if (drawerSourceName) {
