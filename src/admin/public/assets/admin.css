@@ -1193,3 +1193,17 @@ table.res.test-matrix{width:100%;min-width:0;table-layout:auto;border-collapse:s
   .curated-site { flex-direction: column; }
   .curated-url-field input[type="text"] { width: 100%; }
 }
+
+/* 已剔除单元格（测试不支持/失败/降级，或客户端取链失败） */
+.excluded-cells{margin-top:12px}
+.excluded-panel{border:1px solid var(--line-soft);border-radius:10px;padding:10px 12px;background:var(--panel-2,transparent)}
+.excluded-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px;margin-bottom:8px}
+.excluded-head h3{margin:0;font-size:13px}
+.excluded-head h3 b{color:var(--bad);font-variant-numeric:tabular-nums}
+.excluded-head .sub{font-size:12px;color:var(--text-dim);line-height:1.5}
+.excluded-list{display:flex;flex-wrap:wrap;gap:6px}
+.excluded-chip{display:inline-flex;align-items:center;gap:6px;max-width:100%;padding:4px 6px 4px 9px;border:1px solid rgb(var(--bad-rgb) / .24);border-radius:8px;background:rgb(var(--bad-rgb) / .06);font-size:12px}
+.excluded-chip .excluded-name{color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:260px}
+.excluded-chip em{font-style:normal;color:var(--bad);font-weight:600;white-space:nowrap}
+.excluded-chip small{color:var(--text-faint);white-space:nowrap}
+.excluded-chip .btn{padding:2px 7px;height:22px;font-size:11px}

@@ -28,7 +28,7 @@ const createPipeline = (deps = {}) => {
 	const clock = deps.now || (() => Date.now())
 
 	const inspectLimit = () => Math.max(1, Math.min(4, Math.trunc(Number(cfg.admin.autoInspectConcurrency) || 2)))
-	const healthLimit = () => Math.max(1, Math.min(2, Math.trunc(Number(cfg.admin.autoHealthConcurrency) || 1)))
+	const healthLimit = () => Math.max(1, Math.min(4, Math.trunc(Number(cfg.admin.autoHealthConcurrency) || 2)))
 
 	// 解析队列与体检队列完全分开：解析最多并发 2 个，体检默认串行 1 个。
 	const queue = []

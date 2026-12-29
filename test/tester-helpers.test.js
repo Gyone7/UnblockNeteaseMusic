@@ -371,6 +371,58 @@ test('callSource applies backoff only after a real rate limit', async () => {
 	assert.ok(Date.now() - started >= 20)
 })
 
+test('callSource overlaps slow calls up to maxInflight while pacing starts', async () => {
+	const starts = []
+	const events = []
+	let active = 0
+	let peak = 0
+	const context = {
+		queue: Promise.resolve(), lastCall: 0, minIntervalMs: 35, maxInflight: 2,
+		maxRateLimitWaitMs: 1500, nextCallAt: 0, nextCallAtByPlatform: new Map(),
+		sourcePending: [], sourceInflight: 0,
+	}
+	const runtime = {
+		getMusicUrl: async platform => {
+			starts.push(Date.now())
+			active += 1
+			peak = Math.max(peak, active)
+			events.push(`start:${platform}`)
+			await new Promise(resolve => setTimeout(resolve, 90))
+			active -= 1
+			events.push(`end:${platform}`)
+			return `https://x/${platform}.mp3`
+		},
+	}
+	await Promise.all([
+		t.callSource(context, runtime, 'kg', {}, '320k', 1000),
+		t.callSource(context, runtime, 'kw', {}, '320k', 1000),
+		t.callSource(context, runtime, 'wy', {}, '320k', 1000),
+	])
+	assert.equal(starts.length, 3)
+	assert.ok(starts[1] - starts[0] >= 25, `starts must still be paced: ${starts[1] - starts[0]}ms`)
+	assert.ok(starts[2] - starts[1] >= 25, `starts must still be paced: ${starts[2] - starts[1]}ms`)
+	assert.equal(peak, 2, 'two source calls may overlap, never more than maxInflight')
+	assert.ok(events.indexOf('start:kw') < events.indexOf('end:kg'), 'second call overlaps the first instead of waiting for it')
+})
+
+test('callSource short-circuits a long platform cooldown instead of sleeping', async () => {
+	const context = {
+		queue: Promise.resolve(), lastCall: 0, minIntervalMs: 0, maxInflight: 1,
+		maxRateLimitWaitMs: 100, nextCallAt: 0,
+		nextCallAtByPlatform: new Map([['kg', Date.now() + 60000]]),
+		sourcePending: [], sourceInflight: 0,
+	}
+	let calls = 0
+	const runtime = { getMusicUrl: async () => { calls += 1; return 'https://x/a.mp3' } }
+	const started = Date.now()
+	await assert.rejects(() => t.callSource(context, runtime, 'kg', {}, '128k', 1000), /请求过于频繁/)
+	assert.ok(Date.now() - started < 100, 'must not wait out the 60s cooldown')
+	assert.equal(calls, 0, 'throttled cell must not call the source')
+	// 另一个平台不受 kg 冷却影响
+	await t.callSource(context, runtime, 'kw', {}, '128k', 1000)
+	assert.equal(calls, 1)
+})
+
 test('resolveTargets supports explicit source lists and rejects unknown entries', () => {
 	assert.throws(() => t.resolveTargets([]), /没有可用音源/)
 	assert.throws(() => t.resolveTargets(['definitely-missing.js']), /音源不存在: definitely-missing\.js/)

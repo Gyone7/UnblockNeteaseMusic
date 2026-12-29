@@ -1034,6 +1034,29 @@ $('switchList').addEventListener('click', async event => {
   finally { trigger.disabled = false; }
 });
 
+const excludedCellsHost = $('excludedCells');
+if (excludedCellsHost) {
+  excludedCellsHost.addEventListener('click', async event => {
+    const btn = event.target.closest('button[data-excluded-reset]');
+    if (!btn) return;
+    const source = btn.getAttribute('data-source');
+    const platform = btn.getAttribute('data-platform');
+    const quality = btn.getAttribute('data-quality');
+    if (!source || !platform || !quality) return;
+    btn.disabled = true;
+    try {
+      await api('/api/cells/reset', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source, platform, quality }),
+      });
+      toast(`已恢复：${source} · ${platformNameOf(platform)} · ${qualityLabel(quality)}`);
+      await loadState();
+    } catch (e) { toast(e.message, true); }
+    finally { btn.disabled = false; }
+  });
+}
+
 loadState();
 $('runtimeExpandAllBtn').onclick = () => {
   const allExpanded = state.sources.length > 0 && state.sources.every(source => expandedRuntimeSources.has(source.name));

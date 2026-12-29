@@ -96,7 +96,7 @@ const config = {
 		// 解析能力只加载脚本读取 inited 声明，彼此独立，可少量并发；体检会真实请求
 		// 音源搜索/取链，继续串行，避免把音源接口和本机带宽压满。
 		get autoInspectConcurrency() { return numberEnv('LX_ADMIN_AUTO_INSPECT_CONCURRENCY', 2, {min: 1, max: 4, integer: true}) },
-		get autoHealthConcurrency() { return numberEnv('LX_ADMIN_AUTO_HEALTH_CONCURRENCY', 1, {min: 1, max: 2, integer: true}) },
+		get autoHealthConcurrency() { return numberEnv('LX_ADMIN_AUTO_HEALTH_CONCURRENCY', 2, {min: 1, max: 4, integer: true}) },
 		get autoHealthTimeoutMs() { return numberEnv('LX_ADMIN_AUTO_HEALTH_TIMEOUT_MS', 50000, {min: 3000, max: 120000, integer: true}) },
 		get autoHealthSourceTimeoutMs() { return numberEnv('LX_ADMIN_AUTO_HEALTH_SOURCE_TIMEOUT_MS', 9000, {min: 2000, max: 60000, integer: true}) },
 	},

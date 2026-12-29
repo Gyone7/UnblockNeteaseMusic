@@ -10,7 +10,7 @@
 <meta name="theme-color" content="#f1f0eb" />
 <title>UnblockNeteaseMusic 管理后台</title>
 <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml" />
-<link rel="stylesheet" href="/assets/admin.css?v=20261223q">
+<link rel="stylesheet" href="/assets/admin.css?v=20261229a">
 <link rel="stylesheet" href="/assets/design-system.css?v=20261223q">
 <script>
   // Apply the stored theme before the first paint so a dark-mode reload never
@@ -172,7 +172,7 @@
   <section class="subview" id="view-test" role="tabpanel" aria-labelledby="tab-test">
     <header class="view-head">
       <h1>音源测试</h1>
-      <p>按平台和音质实测可用性，矩阵按 <strong>音源×平台×音质</strong> 展开。测试直接取链核验并记录连续失败次数；它不会改变各音质列的取链顺序，需要恢复原序请到“取链顺序”清空记录。</p>
+      <p>按平台和音质实测可用性，矩阵按 <strong>音源×平台×音质</strong> 展开。测试直接取链核验；测试结果为不支持 / 失败 / 降级的单元格会立即从取链矩阵剔除（不再参与取链），之后测试通过会自动恢复。</p>
     </header>
     <div class="card">
       <h2>测试条件</h2>
@@ -246,21 +246,22 @@
   <section class="view" id="view-switch" role="tabpanel" aria-labelledby="tab-switch">
     <header class="view-head">
       <h1>取链顺序</h1>
-      <p>请求哪一档，就只在该档这一列取链；列内按“音源 → 平台”尝试，失败过的记录排到本列末尾，整列取不到才降一档。</p>
+      <p>请求哪一档，就只在该档这一列取链；列内按“音源 → 平台”尝试。测试判定不支持 / 失败 / 降级以及客户端取链失败的单元格会被剔除，不再参与取链，整列没可用单元格才降一档。</p>
     </header>
     <div class="card">
       <div class="runtime-toolbar">
         <div>
           <h2>音质列与单元格</h2>
-          <p class="sub">每一列固定一个客户端音质，按顺位从上到下取链；失败过的单元格排到本列末尾并标橙，下次请求先试前面的单元格。窄屏可左右滑动查看更多音质列。</p>
+          <p class="sub">每一列固定一个客户端音质，按顺位从上到下取链；已剔除的单元格不会出现在列里，下方单独列出原因与恢复时间。窄屏可左右滑动查看更多音质列。</p>
         </div>
         <div class="row" style="gap:8px;align-items:center">
           <span class="test-scroll-hint">左右滑动查看更多音质列</span>
-          <button class="btn ghost small" id="runtimeResetAllBtn">清空失败记录</button>
+          <button class="btn ghost small" id="runtimeResetAllBtn">恢复全部剔除</button>
           <button class="btn ghost small" id="refreshRuntime">刷新状态</button>
         </div>
       </div>
       <div class="routing-columns" id="routingColumns"><div class="empty">加载中…</div></div>
+      <div class="excluded-cells" id="excludedCells"></div>
     </div>
     <div class="card">
       <div class="runtime-toolbar">
@@ -627,9 +628,9 @@
 
 <script src="/assets/js/00-core.js?v=20261223q" defer></script>
 <script src="/assets/js/10-github.js?v=20261223q" defer></script>
-<script src="/assets/js/20-updates.js?v=20261223q" defer></script>
+<script src="/assets/js/20-updates.js?v=20261229a" defer></script>
 <script src="/assets/js/30-logs.js?v=20261223q" defer></script>
-<script src="/assets/js/40-test.js?v=20261223q" defer></script>
+<script src="/assets/js/40-test.js?v=20261229a" defer></script>
 </body>
 </html>
 
