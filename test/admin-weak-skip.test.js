@@ -60,14 +60,16 @@ const setup = () => {
 	return { dir, tester, admin }
 }
 
-const SOURCE_DIR = path.join(__dirname, '..', 'sources')
+// 测试夹具：仓库不提交 sources/，CI 上也没有真实音源脚本，所以这里自带一个最小 .js 文件。
+const FIXTURE_SOURCE = [
+	'// @name 弱源跳过测试夹具',
+	'// @description 仅供单元测试使用，不含真实音源逻辑',
+	'globalThis.lx = globalThis.lx || {}',
+].join('\n')
 
 const seed = (dir, { retestHours = 12, longWeakDays = 30, zeroStreak = 2, lastFullRunAt = Date.now() - HOUR, firstZeroAt = Date.now() - 40 * DAY } = {}) => {
 	const file = 'weak-fixture-a.js'
-	// 复制一个真实音源脚本：availableSources 只认带 [script] 标记的 JS，
-	// 空壳文件会让 resolveTargets('all') 认为“没有可用音源”。
-	const realFile = fs.readdirSync(SOURCE_DIR).find(name => name.endsWith('.js') && !name.startsWith('.'))
-	fs.copyFileSync(path.join(SOURCE_DIR, realFile), path.join(dir, file))
+	fs.writeFileSync(path.join(dir, file), FIXTURE_SOURCE, 'utf8')
 	const stat = fs.statSync(path.join(dir, file))
 	fs.writeFileSync(path.join(dir, '.weak-skip.json'), JSON.stringify({
 		version: 2,
