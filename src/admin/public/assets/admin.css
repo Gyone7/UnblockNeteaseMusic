@@ -1226,3 +1226,25 @@ table.res.test-matrix{width:100%;min-width:1000px;table-layout:fixed;border-coll
 .excluded-chip em{font-style:normal;color:var(--bad);font-weight:600;white-space:nowrap}
 .excluded-chip small{color:var(--text-faint);white-space:nowrap}
 .excluded-chip .btn{padding:2px 7px;height:22px;font-size:11px}
+
+/* ===== 弱源跳过（2026-12-30） ===== */
+.status-actions{display:flex;justify-content:flex-end;margin:-4px 0 10px}
+#weakSkipBtn{font-size:12px}
+.tm-weak-row td{color:var(--text-dim)}
+.tm-weak-row .tm-weak-source .tm-source-name{color:var(--text-dim);text-decoration:line-through;text-decoration-color:rgb(var(--bad-rgb) / .4)}
+.weak-badge{display:inline-flex;align-items:center;padding:1px 6px;border:1px solid rgb(var(--bad-rgb) / .32);border-radius:2px;background:rgb(var(--bad-rgb) / .07);color:var(--bad);font-size:10px;font-weight:600;white-space:nowrap;vertical-align:middle}
+.weak-long{border-color:rgb(var(--warn-rgb) / .34);background:rgb(var(--warn-rgb) / .08);color:var(--warn)}
+.tm-weak-cell{padding:8px 10px !important;border-bottom:1px solid var(--line-soft)}
+.tm-weak-btn{display:inline-flex;align-items:center;gap:6px;width:100%;padding:6px 10px;border:1px dashed var(--line);border-radius:2px;background:var(--sunken);color:var(--text-dim);font:inherit;font-size:12px;text-align:left;cursor:pointer}
+.tm-weak-btn:hover{color:var(--text);border-color:var(--line-hover);background:var(--surface-2)}
+.tm-weak-btn:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.tm-weak-row.is-highlight td{background:rgb(var(--accent-rgb) / .06)}
+.weak-hint{margin:0 0 12px;color:var(--text-dim);font-size:12px;line-height:1.6}
+.weak-settings{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:14px}
+.weak-settings .gha-field{min-width:140px;margin:0}
+.weak-table td{font-size:12px}
+.weak-name .tm-source-name{max-width:340px;display:inline-block;vertical-align:middle}
+.weak-actions{white-space:nowrap;text-align:right}
+.weak-actions .btn{height:26px;padding:2px 8px;font-size:11px}
+.weak-empty td{color:var(--text-faint);text-align:center;padding:18px 10px}
+#weakSkipMask .modal{max-width:820px}

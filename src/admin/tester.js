@@ -858,7 +858,42 @@ const displayNameOf = name => sources.displayNameOf(name) || name
 // 不占用 .health.json（quickTest 也会写健康表，会冲掉全量扫描的连续计数）。
 const WEAK_SKIP_FILE = '.weak-skip.json'
 const WEAK_SKIP_STREAK = 2
-const WEAK_SKIP_RETEST_MS = 12 * 60 * 60 * 1000
+const WEAK_SKIP_LONG_STREAK = 5
+const WEAK_SKIP_DEFAULT_HOURS = 12
+const WEAK_SKIP_DEFAULT_LONG_DAYS = 30
+const WEAK_SKIP_MIN_HOURS = 1
+const WEAK_SKIP_MAX_HOURS = 168
+const WEAK_SKIP_MIN_LONG_DAYS = 7
+const WEAK_SKIP_MAX_LONG_DAYS = 365
+
+// 弱源跳过时长既有默认值，也允许在管理台里调整；设置和状态一起存在
+// .weak-skip.json 的 settings 里，老文件（只有 version/sources）读取时按默认值补齐。
+const clampRetestHours = value => {
+	const hours = Number(value)
+	if (!Number.isFinite(hours)) return WEAK_SKIP_DEFAULT_HOURS
+	return Math.max(WEAK_SKIP_MIN_HOURS, Math.min(WEAK_SKIP_MAX_HOURS, Math.round(hours)))
+}
+const clampLongWeakDays = value => {
+	const days = Number(value)
+	if (!Number.isFinite(days)) return WEAK_SKIP_DEFAULT_LONG_DAYS
+	return Math.max(WEAK_SKIP_MIN_LONG_DAYS, Math.min(WEAK_SKIP_MAX_LONG_DAYS, Math.round(days)))
+}
+const weakSkipSettings = data => {
+	const settings = (data && data.settings) || {}
+	return {
+		retestHours: clampRetestHours(settings.retestHours),
+		longWeakDays: clampLongWeakDays(settings.longWeakDays),
+	}
+}
+const weakSkipFirstZeroAt = stored =>
+	Number(stored && stored.firstZeroAt) || Number(stored && stored.lastFullRunAt) || 0
+const isLongWeak = (stored, settings, now = Date.now()) => {
+	if (!stored || Number(stored.zeroStreak) < WEAK_SKIP_LONG_STREAK) return false
+	const firstAt = weakSkipFirstZeroAt(stored)
+	if (!firstAt) return false
+	const limit = weakSkipSettings({ settings }).longWeakDays * 24 * 60 * 60 * 1000
+	return now - firstAt >= limit
+}
 
 const weakSkipFile = () => path.join(sources.dir(), WEAK_SKIP_FILE)
 const readWeakSkip = () => {
@@ -892,6 +927,7 @@ const weakSkipEntry = (data, target) => {
 	if (target.mtime != null && at && Number(target.mtime) > at) return null
 	return {
 		zeroStreak: 1,
+		firstZeroAt: at || null,
 		lastFullRunAt: at,
 		mtime: target.mtime != null ? Number(target.mtime) : null,
 		size: target.size != null ? Number(target.size) : null,
@@ -899,13 +935,14 @@ const weakSkipEntry = (data, target) => {
 		total: Number(health.total) || 0,
 	}
 }
-const shouldSkipWeak = (target, stored, now = Date.now()) => {
+const shouldSkipWeak = (target, stored, settings, now = Date.now()) => {
 	if (!stored || Number(stored.zeroStreak) < WEAK_SKIP_STREAK) return false
 	if (target.mtime != null && stored.mtime != null) {
 		if (Number(target.mtime) !== Number(stored.mtime) || Number(target.size || 0) !== Number(stored.size || 0)) return false
 	}
+	const retestMs = weakSkipSettings({ settings }).retestHours * 60 * 60 * 1000
 	const lastAt = Number(stored.lastFullRunAt) || 0
-	if (!lastAt || now - lastAt >= WEAK_SKIP_RETEST_MS) return false
+	if (!lastAt || now - lastAt >= retestMs) return false
 	return true
 }
 const persistWeakSkip = (data, testedTargets, statBySource) => {
@@ -918,9 +955,12 @@ const persistWeakSkip = (data, testedTargets, statBySource) => {
 		if (!total) continue
 		const passed = Number(stat.passed) || 0
 		const prev = state.sources[target.name] || weakSkipEntry(state, target) || {}
+		const prevFirstZeroAt = weakSkipFirstZeroAt(prev)
 		const zeroStreak = passed === 0 ? (Number(prev.zeroStreak) || 0) + 1 : 0
 		state.sources[target.name] = {
 			zeroStreak,
+			// 记下第一次 0 通过的时间，用来判定“长期弱源（默认 30 天）”。
+			firstZeroAt: passed === 0 ? (prevFirstZeroAt || now) : null,
 			lastRunAt: now,
 			lastFullRunAt: now,
 			mtime: target.mtime != null ? Number(target.mtime) : null,
@@ -938,6 +978,71 @@ const persistWeakSkip = (data, testedTargets, statBySource) => {
 	}
 	catch (error) { /* 清理失败不影响主流程 */ }
 	if (changed) writeWeakSkip(state)
+}
+
+// —— 管理台接口：弱源状态快照 / 调整跳过时长 / 单源解除 ——
+const weakSkipTargets = () => {
+	// 没有任何已启用音源时 weakSkipReport 不能把 GET /api/test/weak 变成 500：
+	// 空列表在这个页面上是合法状态（刚装好、源都被停用）。
+	let targets = []
+	try { targets = resolveTargets('all') } catch (error) { targets = [] }
+	let labels = new Map()
+	try { labels = labelsForTargets(targets) } catch (error) { labels = new Map() }
+	return { targets, labels }
+}
+const weakSkipReport = (now = Date.now()) => {
+	const state = readWeakSkip()
+	const settings = weakSkipSettings(state)
+	const { targets, labels } = weakSkipTargets()
+	const retestMs = settings.retestHours * 60 * 60 * 1000
+	const entries = targets.map(target => {
+		const stored = weakSkipEntry(state, target)
+		if (!stored) return null
+		const active = shouldSkipWeak(target, stored, settings, now)
+		const lastFullRunAt = Number(stored.lastFullRunAt) || 0
+		return {
+			sourceFile: target.name,
+			source: labels.get(target.name) || target.name,
+			zeroStreak: Number(stored.zeroStreak) || 0,
+			firstZeroAt: weakSkipFirstZeroAt(stored),
+			lastFullRunAt,
+			skipUntil: active ? lastFullRunAt + retestMs : 0,
+			active,
+			longWeak: isLongWeak(stored, settings, now),
+			mtime: target.mtime != null ? Number(target.mtime) : null,
+		}
+	}).filter(Boolean)
+	// 先按连续 0 通过轮数排，再按最近一次全量时间从旧到新排，方便“先处理最顽固的”。
+	entries.sort((a, b) => (b.zeroStreak - a.zeroStreak) || (a.lastFullRunAt - b.lastFullRunAt))
+	return {
+		version: 2,
+		settings,
+		sources: entries,
+		skipped: entries.filter(item => item.active),
+		longWeakCount: entries.filter(item => item.longWeak).length,
+	}
+}
+const setWeakSkipSettings = patch => {
+	const state = readWeakSkip()
+	const current = weakSkipSettings(state)
+	const next = {
+		retestHours: patch && patch.retestHours != null ? clampRetestHours(patch.retestHours) : current.retestHours,
+		longWeakDays: patch && patch.longWeakDays != null ? clampLongWeakDays(patch.longWeakDays) : current.longWeakDays,
+	}
+	state.settings = Object.assign({}, state.settings, next)
+	state.version = 2
+	writeWeakSkip(state)
+	return next
+}
+const resetWeakSkip = sourceFile => {
+	const name = String(sourceFile || '').trim()
+	if (!name) return { changed: false }
+	const state = readWeakSkip()
+	if (!state.sources[name]) return { changed: false }
+	delete state.sources[name]
+	state.version = 2
+	writeWeakSkip(state)
+	return { changed: true }
 }
 
 // Test reports always show the source's `@name` (the friendly name), never the
@@ -1026,16 +1131,20 @@ const run = async (options, emit, control = {}) => {
 	// 仅全量扫描自动跳过失效源；用户显式勾选的具体音源始终照测。
 	const fullSweep = scope === 'all'
 	const weakState = fullSweep && options.skipWeakSources !== false ? readWeakSkip() : null
+	const weakSettings = weakSkipSettings(weakState || {})
 	const weakSkipped = []
 	const targets = weakState
 		? allTargets.filter(target => {
 			const stored = weakSkipEntry(weakState, target)
-			if (shouldSkipWeak(target, stored)) {
+			if (shouldSkipWeak(target, stored, weakSettings)) {
 				weakSkipped.push({
 					sourceFile: target.name,
 					source: sourceLabels.get(target.name) || target.name,
 					zeroStreak: Number(stored.zeroStreak) || 0,
+					firstZeroAt: weakSkipFirstZeroAt(stored),
 					lastFullRunAt: Number(stored.lastFullRunAt) || 0,
+					skipUntil: (Number(stored.lastFullRunAt) || 0) + weakSettings.retestHours * 60 * 60 * 1000,
+					longWeak: isLongWeak(stored, weakSettings),
 				})
 				return false
 			}
@@ -1086,7 +1195,8 @@ const run = async (options, emit, control = {}) => {
 	notify('plan', {
 		sources: targets.map(target => sourceLabels.get(target.name)),
 		sourceFiles: targets.map(target => target.name),
-		weakSkipped: weakSkipped.map(item => ({ sourceFile: item.sourceFile, source: item.source })),
+		weakSkipped,
+		weakSettings,
 		platforms,
 		quality,
 		qualityCount: quality === 'all' ? QUALITIES.length : 1,
@@ -1351,7 +1461,8 @@ const run = async (options, emit, control = {}) => {
 			planned,
 			completed: summary.total + summary.skipped,
 			remaining: Math.max(0, planned - summary.total - summary.skipped),
-			weakSkipped: weakSkipped.map(item => ({ sourceFile: item.sourceFile, source: item.source })),
+			weakSkipped,
+			weakSettings,
 			sources: Array.from(statBySource).map(([name, stat]) => ({
 				name: sourceLabels.get(name) || displayNameOf(name), sourceFile: name, passed: stat.passed, degraded: stat.degraded,
 				total: stat.total, skipped: stat.skipped,
@@ -1676,10 +1787,12 @@ const __testing = {
 	containerOf, formatOf, kbpsOf, isAudioType, isEncryptedMediaUrl,
 	keywordFor, rangeOf, combo, resolveTargets, ensureReady,
 	displayNameOf, recordQualityOutcomes,
+	shouldSkipWeak, isLongWeak, weakSkipSettings, weakSkipFirstZeroAt,
 }
 
 module.exports = {
 	PLATFORMS, PLATFORM_NAMES, QUALITIES,
 	run, quickTest, quickTestText, probeQuality, inspectSource, probeUrl, validateQuality,
+	weakSkipReport, setWeakSkipSettings, resetWeakSkip,
 	__testing,
 }

@@ -778,6 +778,25 @@ on('POST', '/api/test/cancel', ({ res }) => {
 	return json(res, 200, { ok: true, cancelled: true, message: '已请求取消，正在收尾' })
 })
 
+// 弱源跳过：全量扫描连续 0 通过的源会被短暂移出测试池。这里把名单和
+// “跳过多久/多久算长期弱源”一起下发，让管理台能直接看到原因并恢复，
+// 而不是只在结果里少几行。
+on('GET', '/api/test/weak', ({ res }) =>
+	json(res, 200, Object.assign({ ok: true }, tester.weakSkipReport()))
+)
+
+on('POST', '/api/test/weak/settings', async ({ req, res }) => {
+	const body = await readJson(req)
+	const settings = tester.setWeakSkipSettings({ retestHours: body.retestHours, longWeakDays: body.longWeakDays })
+	return json(res, 200, { ok: true, settings })
+})
+
+on('POST', '/api/test/weak/reset', async ({ req, res }) => {
+	const body = await readJson(req)
+	const result = tester.resetWeakSkip(body.sourceFile)
+	return json(res, 200, Object.assign({ ok: true }, result))
+})
+
 on('GET', '/api/test/stream', async ({ query, req, res }) => {
 	const sendError = message => {
 		res.writeHead(200, {
@@ -865,6 +884,8 @@ on('GET', '/api/test/stream', async ({ query, req, res }) => {
 		keywordWy: q.keywordWy || '十年',
 		totalTimeout,
 		concurrency: Math.max(1, Math.min(16, Number(q.concurrency) || 6)),
+		// skipWeak=0：用户点“全部重测本批（含弱源）”时绕过自动跳过。
+		skipWeakSources: q.skipWeak === '0' ? false : true,
 	}
 	try {
 		await tester.run(options, emit, control)

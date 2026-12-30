@@ -1,9 +1,9 @@
 /* ==========================================================================
-   Design system — adapted from Leonxlnx/taste-skill 2.5
+   Design system — Swiss Grid（2026-12-30 方案二落地；骨架沿用 taste-skill 2.5）
    Principles applied to this console:
-   - one neutral ground + ink, one accent (cobalt), semantic status colours only
-   - one spacing scale (4 / 8 / 12 / 16 / 24 / 32 / 48) and one sharp radius family
-   - one button recipe, one card recipe, one hairline; no glows, gradients or glass
+   - paper ground + ink text, one signal-orange accent, semantic status colours only
+   - one spacing scale (4 / 8 / 12 / 16 / 24 / 32 / 48), near-square radius family
+   - one button recipe, hairline sections instead of boxes; no glows, gradients or glass
    - live data stays monospaced, copy stays plain, motion is brief and answers input
    - every control keeps a visible focus ring and 44px touch target on coarse pointers
    ========================================================================== */
@@ -45,31 +45,31 @@
 }
 
 :root {
-  --bg: #f1f0eb;
-  --surface-1: #fbfaf7;
-  --surface-2: #f5f4ef;
-  --surface-3: #fbfaf7;
-  --bg-2: #fffefa;
-  --panel: #fbfaf7;
-  --panel-2: #f5f4ef;
-  --line: #c9c6bd;
-  --line-soft: #e1ded6;
-  --line-hover: #a6a297;
-  --text: #17191c;
-  --text-dim: #50545a;
-  --text-faint: #696d73;
-  --accent: #1d4ed8;
-  --accent-hover: #173da9;
+  --bg: #f4f2ec;
+  --surface-1: #fbfaf5;
+  --surface-2: #eeebe1;
+  --surface-3: #fbfaf5;
+  --bg-2: #fffef9;
+  --panel: #fbfaf5;
+  --panel-2: #eeebe1;
+  --line: #d8d4c8;
+  --line-soft: #e6e2d7;
+  --line-hover: #b7b2a3;
+  --text: #1a1a1a;
+  --text-dim: #57534a;
+  --text-faint: #837e70;
+  --accent: #e8490f;
+  --accent-hover: #c93e0a;
   --accent-ink: #ffffff;
-  --accent-2: #1d4ed8;
-  --accent-rgb: 29 78 216;
-  --accent-2-rgb: 29 78 216;
-  --ok: #157347;
-  --bad: #b53535;
-  --warn: #8b570f;
-  --ok-rgb: 21 115 71;
-  --bad-rgb: 181 53 53;
-  --warn-rgb: 139 87 15;
+  --accent-2: #e8490f;
+  --accent-rgb: 232 73 15;
+  --accent-2-rgb: 232 73 15;
+  --ok: #2f7d32;
+  --bad: #c0392b;
+  --warn: #b7791f;
+  --ok-rgb: 47 125 50;
+  --bad-rgb: 192 57 43;
+  --warn-rgb: 183 121 31;
   --tm-ok: #2bb673;
   --tm-warn: #f0a020;
   --tm-bad: #e5484d;
@@ -78,21 +78,21 @@
   --tm-wait: #e6e8ec;
   --bg-glow-1: transparent;
   --bg-glow-2: transparent;
-  --table-head: #f3f2ed;
-  --sunken: #f2f1ec;
-  --tab-bg: #f1f0eb;
-  --mask: rgba(16, 19, 23, .54);
-  --scroll-thumb: #b7b3a9;
-  --scroll-thumb-hover: #8c887f;
-  --mute-bg: #eae8e2;
-  --neutral-bg: #e9e7e1;
-  --neutral-line: #c2beb5;
-  --hover-soft: rgba(23, 25, 28, .045);
-  --inverse-bg: #17191c;
-  --inverse-text: #f9f8f4;
-  --inverse-muted: rgba(249, 248, 244, .62);
-  --inverse-line: rgba(249, 248, 244, .22);
-  --inverse-hover: rgba(249, 248, 244, .12);
+  --table-head: #eeebe1;
+  --sunken: #efece2;
+  --tab-bg: #f4f2ec;
+  --mask: rgba(28, 25, 18, .5);
+  --scroll-thumb: #c9c4b4;
+  --scroll-thumb-hover: #a8a292;
+  --mute-bg: #e9e5d9;
+  --neutral-bg: #e9e5d9;
+  --neutral-line: #cdc8b8;
+  --hover-soft: rgba(26, 26, 26, .045);
+  --inverse-bg: #1a1a1a;
+  --inverse-text: #f6f4ec;
+  --inverse-muted: rgba(246, 244, 236, .62);
+  --inverse-line: rgba(246, 244, 236, .22);
+  --inverse-hover: rgba(246, 244, 236, .12);
   --inverse-danger: #ff9b95;
   --inverse-danger-border: rgba(255, 155, 149, .4);
   --inverse-danger-hover: rgba(255, 155, 149, .14);
@@ -102,16 +102,16 @@
   --space-4: 16px;
   --space-5: 24px;
   --space-6: 32px;
-  --radius-xs: 4px;
-  --radius-sm: 6px;
-  --radius-md: 6px;
-  --radius-lg: 8px;
+  --radius-xs: 2px;
+  --radius-sm: 2px;
+  --radius-md: 2px;
+  --radius-lg: 2px;
   --radius: var(--radius-lg);
   --shadow: 0 22px 60px rgba(15, 18, 22, .2);
   --shadow-soft: 0 1px 2px rgba(15, 18, 22, .04);
   --shadow-card: none;
-  --glass-bg: #fbfaf7;
-  --glass-border: #c9c6bd;
+  --glass-bg: #fbfaf5;
+  --glass-border: #d8d4c8;
   --glass-blur: 0px;
   --glass-saturate: 100%;
   --glass-shadow: none;
@@ -126,29 +126,29 @@
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --bg: #111315;
-  --surface-1: #171a1d;
-  --surface-2: #1c2024;
-  --surface-3: #171a1d;
-  --bg-2: #1b1e22;
-  --panel: #171a1d;
-  --panel-2: #1c2024;
-  --line: #3a4047;
-  --line-soft: #282d32;
-  --line-hover: #56606a;
-  --text: #eef0ed;
-  --text-dim: #b3b8be;
-  --text-faint: #9aa0a6;
-  --accent: #8cadff;
-  --accent-hover: #a7c0ff;
-  --accent-ink: #0e1116;
-  --accent-2: #8cadff;
-  --accent-rgb: 140 173 255;
-  --accent-2-rgb: 140 173 255;
-  --ok: #73d69a;
+  --bg: #161512;
+  --surface-1: #1d1c17;
+  --surface-2: #24221b;
+  --surface-3: #1d1c17;
+  --bg-2: #201e18;
+  --panel: #1d1c17;
+  --panel-2: #24221b;
+  --line: #3a372c;
+  --line-soft: #2b2921;
+  --line-hover: #57533f;
+  --text: #ece9df;
+  --text-dim: #b1aa97;
+  --text-faint: #8d8672;
+  --accent: #ff6a2b;
+  --accent-hover: #ff8452;
+  --accent-ink: #1c1006;
+  --accent-2: #ff6a2b;
+  --accent-rgb: 255 106 43;
+  --accent-2-rgb: 255 106 43;
+  --ok: #79c780;
   --bad: #ff8580;
   --warn: #efb65c;
-  --ok-rgb: 115 214 154;
+  --ok-rgb: 121 199 128;
   --bad-rgb: 255 133 128;
   --warn-rgb: 239 182 92;
   --tm-ok: #4ade80;
@@ -159,28 +159,28 @@
   --tm-wait: #2b323a;
   --bg-glow-1: transparent;
   --bg-glow-2: transparent;
-  --table-head: #1c2024;
-  --sunken: #1b1f23;
-  --tab-bg: #111315;
-  --mask: rgba(0, 0, 0, .7);
-  --scroll-thumb: #3d444c;
-  --scroll-thumb-hover: #56606a;
-  --mute-bg: #23282d;
-  --neutral-bg: #22272c;
-  --neutral-line: #444c55;
-  --hover-soft: rgba(255, 255, 255, .055);
-  --inverse-bg: #e9ece8;
-  --inverse-text: #111315;
-  --inverse-muted: rgba(17, 19, 21, .62);
-  --inverse-line: rgba(17, 19, 21, .22);
-  --inverse-hover: rgba(17, 19, 21, .1);
+  --table-head: #24221b;
+  --sunken: #1a1913;
+  --tab-bg: #161512;
+  --mask: rgba(8, 7, 5, .66);
+  --scroll-thumb: #443f31;
+  --scroll-thumb-hover: #57533f;
+  --mute-bg: #26241c;
+  --neutral-bg: #26241c;
+  --neutral-line: #45412f;
+  --hover-soft: rgba(236, 233, 223, .055);
+  --inverse-bg: #ece9df;
+  --inverse-text: #161512;
+  --inverse-muted: rgba(22, 21, 18, .62);
+  --inverse-line: rgba(22, 21, 18, .22);
+  --inverse-hover: rgba(22, 21, 18, .1);
   --inverse-danger: #9d2727;
   --inverse-danger-border: rgba(157, 39, 39, .4);
   --inverse-danger-hover: rgba(157, 39, 39, .1);
   --shadow: 0 24px 70px rgba(0, 0, 0, .58);
   --shadow-soft: 0 1px 2px rgba(0, 0, 0, .24);
-  --glass-bg: #171a1d;
-  --glass-border: #3a4047;
+  --glass-bg: #1d1c17;
+  --glass-border: #3a372c;
   --glass-blur: 0px;
   --glass-saturate: 100%;
   --glass-shadow: none;
@@ -1413,7 +1413,7 @@ table.res tbody tr.log-row.is-new { box-shadow: inset 2px 0 0 var(--accent); }
 .manage-bulkbar-summary small { color: var(--text-faint); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .manage-bulkbar .bulkbar-actions { flex: 0 1 auto; justify-content: flex-end; gap: 6px; }
 .manage-bulkbar .btn { height: 32px; min-height: 32px; padding: 0 10px; font-size: 12px; }
-#view-manage.has-bulkbar .manage-toolbar-main { display: none; }
+/* 勾选后保留工具栏（批量操作不再吞掉搜索/过滤，flow-a F2）。 */
 #view-manage.has-bulkbar { padding-bottom: 0; }
 
 .source-list-head, .source-row {
@@ -1421,7 +1421,7 @@ table.res tbody tr.log-row.is-new { box-shadow: inset 2px 0 0 var(--accent); }
   gap: 12px;
   align-items: center;
 }
-.source-list-head { padding: 7px 16px; position: sticky; top: 43px; z-index: 30; background: var(--surface-2); border-radius: 5px 5px 0 0; }
+.source-list-head { padding: 7px 16px; position: sticky; top: 0; z-index: 30; background: var(--surface-2); border-radius: 0; }
 .source-row {
   min-height: 44px;
   padding: 5px 16px;
@@ -1630,3 +1630,226 @@ table.res tbody tr.log-row.is-new { box-shadow: inset 2px 0 0 var(--accent); }
 .manage-stats .stat small { display: none; }
 .card.source-library { border-radius: var(--radius-md); box-shadow: none; overflow: visible; }
 .card.source-library .library-footer { border-radius: 0 0 5px 5px; }
+
+/* ==========================================================================
+   Swiss Grid 改版（2026-12-30 · 方案二落地）
+   纸感底色 + 信号橙 + 左侧编号导航 + 无框章节。本节是最终覆盖层：
+   只改视觉与布局，不动 DOM 契约——所有 ID、data-* 与 JS 查询的 class
+   （.tab/.subtab/.view/.subview/.source-row/.tm-cell/.theme-btn/.row-menu-item/
+   .import-retry/.cmdk-mask/.drawer-mask/.modal-mask 等）原样保留。
+   ========================================================================== */
+
+/* ---- Shell：左侧导航栏 + 右侧内容 ----------------------------------------- */
+.wrap {
+  max-width: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: 240px minmax(0, 1fr);
+  min-height: 100vh;
+}
+.rail {
+  position: sticky;
+  top: 0;
+  align-self: start;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+  padding: 18px 14px 16px 22px;
+  border-right: 1px solid var(--line);
+  background: var(--bg);
+  overflow-y: auto;
+  scrollbar-width: thin;
+  z-index: 40;
+}
+.content { min-width: 0; padding: 26px 34px 80px; }
+
+/* ---- Brand（rail 顶部） ---------------------------------------------------- */
+.brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.brand .logo {
+  width: 30px;
+  height: 30px;
+  border-radius: 2px;
+  background: #1a1a1a;
+  border: 1px solid #2c2924;
+  box-shadow: none;
+}
+.brand .logo svg { width: 18px; height: 18px; }
+.brand .title { min-width: 0; }
+.brand .title .app-name {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -.01em;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+}
+.brand .title p { margin-top: 3px; font-size: 10.5px; color: var(--text-faint); letter-spacing: .02em; }
+
+/* ---- 编号导航：.tabs 竖排，counter 生成 01/02/03 --------------------------- */
+.tabs {
+  counter-reset: nav;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+  flex: 1 1 auto;
+  margin: 0;
+  padding: 0;
+  min-height: 0;
+  border-bottom: 0;
+  position: static;
+  top: auto;
+  z-index: auto;
+  background: transparent;
+  overflow: visible;
+}
+.tab {
+  counter-increment: nav;
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  width: 100%;
+  text-align: left;
+  color: var(--text-dim);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+  padding: 8px 10px;
+  border: 0;
+  border-left: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  cursor: pointer;
+  position: relative;
+  white-space: nowrap;
+  transition: color var(--dur-fast), background-color var(--dur-fast), border-color var(--dur-fast);
+}
+.tab::before {
+  content: counter(nav, decimal-leading-zero);
+  flex: 0 0 auto;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: .05em;
+  color: var(--text-faint);
+}
+.tab:hover { color: var(--text); background: var(--hover-soft); }
+.tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 0; }
+.tab.active {
+  color: var(--accent);
+  font-weight: 600;
+  border-left-color: var(--accent);
+  background: rgb(var(--accent-rgb) / .05);
+}
+.tab.active::before { color: var(--accent); }
+.tab.active::after { content: none; display: none; }
+
+/* ---- rail 底部：主题切换 + 端口 -------------------------------------------- */
+.rail-foot { margin-top: auto; display: flex; flex-direction: column; gap: 10px; }
+.rail-foot .theme-switch { align-self: flex-start; border-radius: 2px; }
+.rail-foot .theme-btn { border-radius: 2px; }
+.rail-foot .theme-btn.active { background: var(--text); color: var(--inverse-text); box-shadow: none; }
+.rail-foot .ports { margin: 0; flex-direction: column; align-items: flex-start; gap: 3px; flex-wrap: nowrap; }
+.rail-foot .chip { border-left: 0; padding: 0; font-size: 11px; color: var(--text-faint); background: transparent; }
+.rail-foot .chip b { color: var(--text-dim); font-weight: 500; }
+
+/* ---- subtabs：扁平、方角、橙色选中 ----------------------------------------- */
+.subtabs { border-radius: 2px; margin-bottom: 16px; }
+.subtab { border-radius: 2px; }
+.subtab.active { color: var(--accent); box-shadow: none; }
+
+/* ---- 页头：h1 + 信号方块 ---------------------------------------------------- */
+.view-head { margin-bottom: 20px; }
+.view-head h1 {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 27px;
+  font-weight: 600;
+  letter-spacing: -.02em;
+}
+.view-head h1::before { content: ""; flex: 0 0 auto; width: 12px; height: 12px; background: var(--accent); }
+
+/* ---- 视图内 .card → 无框章节：顶部 hairline 分隔 + 编号 h2 ------------------ */
+.view { counter-reset: sect; }
+.view h2 { counter-increment: sect; }
+#disabledCard h2 { counter-increment: none; }
+#disabledCard h2::before { content: none; display: none; }
+.view .card {
+  background: transparent;
+  border: 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  padding: 18px 0 26px;
+  margin-bottom: 0;
+  box-shadow: none;
+}
+.view .card h2 { font-size: 14.5px; font-weight: 600; letter-spacing: 0; }
+.view .card h2::before {
+  display: inline-block;
+  content: counter(sect, decimal-leading-zero);
+  width: auto;
+  height: auto;
+  flex: 0 0 auto;
+  background: none;
+  border-radius: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: .05em;
+  color: var(--accent);
+}
+
+/* ---- 统计摘要行：数字等宽 ---------------------------------------------------- */
+.manage-stats .stat b { font-family: var(--font-mono); font-weight: 500; letter-spacing: 0; }
+
+/* ---- 表格与容器：方角 hairline ---------------------------------------------- */
+.table-wrap, .routing-table-wrap { border-radius: 2px; }
+.badge, .pill, .runtime-pill, .tag, .rt-chip, .ban-pair, .ban-platform,
+.rt-platform-badge, .cap-q, .test-state, .plat-chip, .source-badges .badge,
+.test-scroll-hint { border-radius: 2px; }
+table.res tbody td { padding: 8px 10px; }
+
+/* ---- 音源列表头：sticky 修正（rail 布局下没有 43px 顶栏） -------------------- */
+.source-list-head { top: 0; border-radius: 0; }
+.card.source-library { border-radius: 0; }
+.card.source-library .library-footer { border-radius: 0; }
+
+/* ---- 按钮：方角、hover 不位移 ------------------------------------------------ */
+.btn { border-radius: 2px; border-color: var(--line); }
+.btn.small { border-radius: 2px; }
+.btn:hover:not(:disabled) { transform: none; }
+.btn.primary { font-weight: 600; }
+
+/* ---- 响应式：rail 收为顶栏 ---------------------------------------------------- */
+@media (max-width: 960px) {
+  .wrap { grid-template-columns: minmax(0, 1fr); padding: 0; }
+  .rail {
+    position: static;
+    height: auto;
+    flex-direction: row;
+    align-items: center;
+    gap: 14px;
+    padding: 10px 14px;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+  .brand { flex: 0 0 auto; }
+  .brand .title p { display: none; }
+  .tabs { flex: 0 0 auto; flex-direction: row; gap: 4px; margin: 0; }
+  .tab { width: auto; border-left: 0; border-bottom: 2px solid transparent; padding: 6px 9px; }
+  .tab::before { display: none; }
+  .tab.active { border-left: 0; border-bottom-color: var(--accent); background: transparent; }
+  .rail-foot { margin: 0 0 0 auto; flex-direction: row; align-items: center; gap: 10px; flex: 0 0 auto; }
+  .rail-foot .ports { flex-direction: row; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .rail-foot .chip { border-left: 1px solid var(--line); padding-left: 8px; }
+  .content { padding: 18px 16px 64px; }
+}
+
+/* 矩阵单元格键盘焦点描边（flow-b F1）。 */
+td.tm-cell:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }

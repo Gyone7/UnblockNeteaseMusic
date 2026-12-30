@@ -818,6 +818,7 @@ function openLogDetail(item) {
 
   $('logModalBody').innerHTML = html;
   logModalMask.hidden = false;
+  if (typeof markOverlayOpened === 'function') markOverlayOpened(logModalMask);
 }
 
 function closeLogDetail() {
@@ -851,7 +852,11 @@ $('logBody').addEventListener('keydown', event => {
   openLogDetailByRid(row.dataset.rid);
 });
 $('logModalClose').onclick = closeLogDetail;
-logModalMask.addEventListener('click', event => { if (event.target === logModalMask) closeLogDetail(); });
+logModalMask.addEventListener('click', event => {
+  if (event.target !== logModalMask) return;
+  if (typeof overlayOpenedRecently === 'function' && overlayOpenedRecently(logModalMask)) return;
+  closeLogDetail();
+});
 
 function legacyCopyText(text) {
   const area = document.createElement('textarea');
@@ -950,7 +955,7 @@ async function exportLogs(format) {
     const disposition = response.headers.get('Content-Disposition') || '';
     const match = /filename="([^"]+)"/.exec(disposition);
     const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
-    const filename = encoded ? decodeURIComponent(encoded) : match ? match[1] : `lx-logs-${stamp}.${format}`;
+    const filename = encoded ? decodeURIComponent(encoded) : match ? match[1] : `unm-logs-${stamp}.${format}`;
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
@@ -1110,7 +1115,7 @@ document.addEventListener('visibilitychange', () => {
 });
 
 $('clearLogs').onclick = async () => {
-  if (!await confirmDialog('清空客户端请求日志？', { title: '清空日志', message: '只清空管理台展示的日志，不会影响正在播放的请求。', danger: true, okText: '清空' })) return;
+  if (!await confirmDialog('清空客户端请求日志？', { title: '清空日志', message: '只清空管理台展示的日志，不会影响正在播放的请求；清空后不可恢复。', danger: true, okText: '清空' })) return;
   setLogPolling(false);
   logLoadSeq++;
   try {
@@ -1122,4 +1127,3 @@ $('clearLogs').onclick = async () => {
   catch (e) { toast(e.message, true); }
   finally { if (!logPaused) setLogPolling(true); }
 };
-

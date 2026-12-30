@@ -212,8 +212,17 @@ const familyGroups = () => {
 // 汇总两类重复：字节完全相同（exact）和同名多版本（name）。
 const duplicateReport = () => {
 	const exact = duplicateGroups()
-	const named = familyGroups()
+	// 完全相同组里的多余文件会被“完全相同”一轮先清理；同名多版本里再列同一批文件，
+	// 会让 UI 计数和实际移动数不一致（flow-a F4），所以先从同名组剔除。
 	const exactExtras = exact.reduce((total, group) => total + group.extras.length, 0)
+	const exactExtraNames = new Set(exact.flatMap(group => group.extras.map(item => item.name)))
+	const named = familyGroups()
+		.map(group => {
+			const extras = group.extras.filter(item => !exactExtraNames.has(item.name))
+			if (!extras.length) return null
+			return Object.assign({}, group, { extras })
+		})
+		.filter(Boolean)
 	const namedExtras = named.reduce((total, group) => total + group.extras.length, 0)
 	return {
 		exact: { groups: exact, extras: exactExtras },

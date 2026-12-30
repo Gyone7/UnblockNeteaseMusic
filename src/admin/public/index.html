@@ -7,11 +7,11 @@
 <meta http-equiv="Pragma" content="no-cache" />
 <meta name="description" content="UnblockNeteaseMusic 管理台：管理音源、检查能力与健康度、调整取链顺序并查看客户端请求日志。" />
 <meta name="color-scheme" content="light dark" />
-<meta name="theme-color" content="#f1f0eb" />
+<meta name="theme-color" content="#f4f2ec" />
 <title>UnblockNeteaseMusic 管理后台</title>
 <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml" />
-<link rel="stylesheet" href="/assets/admin.css?v=20261229b">
-<link rel="stylesheet" href="/assets/design-system.css?v=20261230a">
+<link rel="stylesheet" href="/assets/admin.css?v=20261231a">
+<link rel="stylesheet" href="/assets/design-system.css?v=20261231a">
 <script>
   // Apply the stored theme before the first paint so a dark-mode reload never
   // flashes a white canvas. The value is re-applied after load by the switcher.
@@ -23,7 +23,7 @@
       document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
       document.documentElement.setAttribute('data-theme-pref', pref);
       var meta = document.querySelector('meta[name="theme-color"]');
-      if (meta) meta.setAttribute('content', dark ? '#111315' : '#f1f0eb');
+      if (meta) meta.setAttribute('content', dark ? '#161512' : '#f4f2ec');
     } catch (e) {}
   })();
 </script>
@@ -31,44 +31,41 @@
 <body>
 <div class="wrap" id="mainContent">
 <a class="skip-link" href="#mainContent">跳到主要内容</a>
-  <header class="top">
-    <div class="logo" aria-hidden="true">
+  <aside class="rail">
+    <div class="brand">
+<div class="logo" aria-hidden="true">
       <svg viewBox="0 0 24 24" width="20" height="20" fill="none" aria-hidden="true">
         <path d="M4.5 14v-4M18.5 13v-2" stroke="#f9f8f4" stroke-width="2.4" stroke-linecap="square"/>
-        <path d="M9 18V6" stroke="#8cadff" stroke-width="2.4" stroke-linecap="square"/>
+        <path d="M9 18V6" stroke="#e8490f" stroke-width="2.4" stroke-linecap="square"/>
         <path d="M14 16V8" stroke="#f9f8f4" stroke-width="2.4" stroke-linecap="square"/>
       </svg>
-    </div>
-    <div class="title">
+    </div><div class="title">
       <div class="app-name">UnblockNeteaseMusic 管理后台</div>
       <p>音源运维 · 播放路由 · 客户端请求日志</p>
-    </div>
-    <div class="ports">
-      <div class="theme-switch" id="themeSwitch" role="group" aria-label="外观主题">
+    </div>    </div>
+    <nav class="tabs" role="tablist" aria-label="管理台页面">
+      <button class="tab active" id="tab-sources" role="tab" aria-selected="true" aria-controls="view-sources" tabindex="0" data-view="sources">音源</button>
+      <button class="tab" id="tab-test" role="tab" aria-selected="false" aria-controls="view-test" tabindex="-1" data-view="test">测试矩阵</button>
+      <button class="tab" id="tab-switch" role="tab" aria-selected="false" aria-controls="view-switch" tabindex="-1" data-view="switch">取链顺序</button>
+      <button class="tab" id="tab-logs" role="tab" aria-selected="false" aria-controls="view-logs" tabindex="-1" data-view="logs">日志</button>
+    </nav>
+    <div class="rail-foot">
+<div class="theme-switch" id="themeSwitch" role="group" aria-label="外观主题">
         <button type="button" class="theme-btn active" data-pref="auto" title="跟随系统" aria-pressed="true">自动</button>
         <button type="button" class="theme-btn" data-pref="light" title="浅色" aria-pressed="false">浅色</button>
         <button type="button" class="theme-btn" data-pref="dark" title="深色" aria-pressed="false">深色</button>
+      </div>      <div class="ports">
+        <span class="chip">代理端口 <b id="proxyPort">8080</b></span>
+        <span class="chip">管理端口 <b id="adminPort">8088</b></span>
       </div>
-      <span class="chip">代理端口 <b id="proxyPort">8080</b></span>
-      <span class="chip">管理端口 <b id="adminPort">8088</b></span>
     </div>
-  </header>
+  </aside>
+  <div class="content">
 
-  <nav class="tabs" role="tablist" aria-label="管理台页面">
-    <button class="tab active" id="tab-sources" role="tab" aria-selected="true" aria-controls="view-sources" tabindex="0" data-view="sources">音源</button>
-    <button class="tab" id="tab-switch" role="tab" aria-selected="false" aria-controls="view-switch" tabindex="-1" data-view="switch">取链顺序</button>
-    <button class="tab" id="tab-logs" role="tab" aria-selected="false" aria-controls="view-logs" tabindex="-1" data-view="logs">日志</button>
-  </nav>
-
-  <!-- ===== 音源模块：音源列表 / 测试矩阵 ===== -->
+  <!-- ===== 音源 ===== -->
   <section class="view active" id="view-sources" role="tabpanel" aria-labelledby="tab-sources">
-    <nav class="subtabs" role="tablist" aria-label="音源模块视图">
-      <button class="subtab active" id="tab-manage" role="tab" aria-selected="true" aria-controls="view-manage" tabindex="0" data-subview="manage">音源列表</button>
-      <button class="subtab" id="tab-test" role="tab" aria-selected="false" aria-controls="view-test" tabindex="-1" data-subview="test">测试矩阵</button>
-    </nav>
-
-  <!-- ===== 音源管理 ===== -->
-  <section class="subview active" id="view-manage" role="tabpanel" aria-labelledby="tab-manage">
+    <!-- ===== 音源管理 ===== -->
+  <section id="view-manage">
     <div class="manage-toolbar" id="manageToolbar">
       <div class="manage-toolbar-main" id="manageToolbarMain">
         <h1 class="manage-title">音源管理</h1>
@@ -161,11 +158,12 @@
       <div id="disabledList"></div>
     </div>
   </section>
+  </section>
 
-  <!-- ===== 音源测试 ===== -->
-  <section class="subview" id="view-test" role="tabpanel" aria-labelledby="tab-test">
+  <!-- ===== 测试矩阵 ===== -->
+  <section class="view" id="view-test" role="tabpanel" aria-labelledby="tab-test">
     <header class="view-head">
-      <h1>音源测试</h1>
+      <h1>测试矩阵</h1>
       <p>按平台和音质实测可用性，矩阵按 <strong>音源×平台×音质</strong> 展开。测试直接取链核验；测试结果为不支持 / 失败 / 降级的单元格会立即从取链矩阵剔除（不再参与取链），之后测试通过会自动恢复。</p>
     </header>
     <div class="card">
@@ -202,6 +200,7 @@
       </div>
       <div class="progress" id="testProgress" role="progressbar" aria-label="测试进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i id="progressBar"></i></div>
       <div class="status-line" id="statusLine" role="status" aria-live="polite" aria-atomic="true">就绪。选择音源后开始测试。</div>
+      <div class="status-actions"><button class="btn ghost small" id="weakSkipBtn" hidden aria-haspopup="dialog" aria-controls="weakSkipMask">查看弱源（0）</button></div>
     </div>
 
     <div class="card">
@@ -233,7 +232,6 @@
         </table>
       </div>
     </div>
-  </section>
   </section>
 
   <!-- ===== 音质封禁 ===== -->
@@ -346,6 +344,7 @@
       <div class="log-pager" id="logPager"></div>
     </div>
   </section>
+  </div>
 </div>
 
 <!-- ===== 导入向导 ===== -->
@@ -553,6 +552,7 @@
     <div class="modal-body" id="mBody"></div>
     <div class="modal-audio-wrap" id="mAudioWrap" hidden><audio id="mAudio" controls preload="none"></audio></div>
     <div class="modal-foot">
+      <button class="btn ghost small" id="mDeleteSource" hidden>删除该音源</button>
       <button class="btn ghost small" id="mCopy">复制链接</button>
       <a class="btn ghost small" id="mOpen" target="_blank" rel="noopener">打开链接 ↗</a>
     </div>
@@ -585,6 +585,50 @@
       <button class="btn primary small" id="updateNow">立即更新</button>
       <a class="btn ghost small" id="updateOpen" target="_blank" rel="noopener">打开更新页 ↗</a>
       <button class="btn ghost small" id="updateLater">稍后</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-mask" id="weakSkipMask" hidden>
+  <div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="weakSkipTitle">
+    <div class="modal-head">
+      <h3 id="weakSkipTitle">弱源跳过 <span class="tag" id="weakSkipCount">暂无</span></h3>
+      <button class="x" type="button" id="weakSkipClose2" aria-label="关闭">×</button>
+    </div>
+    <div class="modal-body">
+      <p class="weak-hint">连续 2 轮全量扫描中 0 通过的音源会被暂时移出测试池；源文件更新后自动恢复，也可以在这里手动解除或整批重测。</p>
+      <div class="weak-settings">
+        <label class="gha-field">重测间隔
+          <select id="weakRetestHours">
+            <option value="1">1 小时</option>
+            <option value="6">6 小时</option>
+            <option value="12" selected>12 小时</option>
+            <option value="24">24 小时</option>
+            <option value="48">48 小时</option>
+            <option value="168">7 天</option>
+          </select>
+        </label>
+        <label class="gha-field">长期弱源阈值
+          <select id="weakLongDays">
+            <option value="7">7 天</option>
+            <option value="14">14 天</option>
+            <option value="30" selected>30 天</option>
+            <option value="60">60 天</option>
+            <option value="90">90 天</option>
+          </select>
+        </label>
+        <button class="btn ghost small" type="button" id="weakSaveSettings">保存设置</button>
+      </div>
+      <div class="table-wrap">
+        <table class="res weak-table">
+          <thead><tr><th>音源</th><th>连续 0 通过</th><th>上次全量</th><th>状态</th><th>操作</th></tr></thead>
+          <tbody id="weakBody"><tr><td colspan="5" class="weak-empty">正在加载…</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn ghost" type="button" id="weakSkipClose">关闭</button>
+      <button class="btn primary" type="button" id="weakRetestAll">全部重测本批（含弱源）</button>
     </div>
   </div>
 </div>
@@ -622,10 +666,10 @@
   </div>
 </div>
 
-<script src="/assets/js/00-core.js?v=20261230a" defer></script>
+<script src="/assets/js/00-core.js?v=20261231c" defer></script>
 <script src="/assets/js/10-github.js?v=20261223q" defer></script>
-<script src="/assets/js/20-updates.js?v=20261230a" defer></script>
-<script src="/assets/js/30-logs.js?v=20261229c" defer></script>
-<script src="/assets/js/40-test.js?v=20261230a" defer></script>
+<script src="/assets/js/20-updates.js?v=20261231a" defer></script>
+<script src="/assets/js/30-logs.js?v=20261231a" defer></script>
+<script src="/assets/js/40-test.js?v=20261231e" defer></script>
 </body>
 </html>

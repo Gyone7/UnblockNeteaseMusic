@@ -62,6 +62,7 @@ function openUpdateModal(item) {
     });
   }
   updateModalMask.hidden = false;
+  if (typeof markOverlayOpened === 'function') markOverlayOpened(updateModalMask);
 }
 
 async function openOfficialAlertModal(source, alert) {
@@ -225,6 +226,7 @@ document.querySelectorAll('[data-close]').forEach(button => {
 ['importModalMask', 'onlineModalMask', 'sourceDrawerMask', 'dedupeModalMask'].forEach(id => {
   $(id).addEventListener('click', event => {
     if (event.target !== $(id)) return;
+    if (typeof overlayOpenedRecently === 'function' && overlayOpenedRecently($(id))) return;
     if (id === 'sourceDrawerMask') closeSourceDrawer();
     else if (id === 'importModalMask') closeImportModal();
     else if (id === 'dedupeModalMask') closeDedupeModal();
@@ -416,6 +418,7 @@ function renderDedupeReport() {
 
 $('srcDedupeBtn').onclick = async () => {
   $('dedupeModalMask').hidden = false;
+  if (typeof markOverlayOpened === 'function') markOverlayOpened($('dedupeModalMask'));
   $('dedupeSummary').textContent = '正在比对文件内容与脚本声明…';
   $('dedupeList').innerHTML = '<div class="empty">正在比对文件内容与脚本声明…</div>';
   $('dedupeApply').disabled = true;
@@ -449,7 +452,12 @@ $('dedupeApply').onclick = async () => {
   catch (e) { toast(e.message, true); button.disabled = false; }
 };
 
+let lastCheckAllAt = 0;
 $('checkAllUpdates').onclick = async () => {
+  // 双击/连点防护：1 秒内只跑一轮，避免出现两条重复 toast（flow-a F6）。
+  const now = Date.now();
+  if (now - lastCheckAllAt < 1000) return;
+  lastCheckAllAt = now;
   const data = await checkSourceUpdates(true, false);
   if ((data.updates || []).length) openUpdateModal(data.updates[0]);
   else toast('所有音源都检查完毕，没有发现新版本');
@@ -457,7 +465,11 @@ $('checkAllUpdates').onclick = async () => {
 $('updateNow').onclick = applyCurrentUpdate;
 $('updateModalClose').onclick = closeUpdateModal;
 $('updateLater').onclick = closeUpdateModal;
-updateModalMask.addEventListener('click', event => { if (event.target === updateModalMask) closeUpdateModal(); });
+updateModalMask.addEventListener('click', event => {
+  if (event.target !== updateModalMask) return;
+  if (typeof overlayOpenedRecently === 'function' && overlayOpenedRecently(updateModalMask)) return;
+  closeUpdateModal();
+});
 
 // 刷新音源状态时会重建测试下拉框；保留用户已经选中的范围，
 // 否则“全部音源/平台/音质”会被悄悄重置成默认项。
@@ -725,9 +737,16 @@ function renderSwitch() {
     cellsBySource.set(cell.source, bucket);
   }
   const affected = list.filter(s => (cellsBySource.get(s.name) || []).length).length;
-  const expandAll = list.length > 0 && list.every(s => expandedRuntimeSources.has(s.name));
+  // 只有真正有失败明细的音源才参与“展开/收起”判定，否则按钮会变成点不动的“收起全部”。
+  const expandable = list.filter(s => (cellsBySource.get(s.name) || []).length);
+  const expandAll = expandable.length > 0 && expandable.every(s => expandedRuntimeSources.has(s.name));
   const expandBtn = $('runtimeExpandAllBtn');
-  if (expandBtn) expandBtn.textContent = expandAll ? '收起全部' : '展开全部';
+  if (expandBtn) {
+    expandBtn.textContent = expandAll ? '收起全部' : '展开全部';
+    expandBtn.disabled = !expandable.length;
+    if (!expandable.length) expandBtn.title = '当前没有可展开的失败明细';
+    else expandBtn.removeAttribute('title');
+  }
 
   const excludedCount = Array.isArray(banPayload.excluded) ? banPayload.excluded.length : 0;
   setHtmlIfChanged($('runtimeStats'), [

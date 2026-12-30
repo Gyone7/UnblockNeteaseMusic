@@ -1,6 +1,14 @@
 // 管理台脚本 00：基础工具、主题、toast、api、音源列表与导入/体检动作。
 const $ = id => document.getElementById(id);
 
+// 弹窗遮罩“双击穿透”防护：刚打开 400ms 内的背景点击不触发关闭，
+// 否则双击按钮（第一击打开弹窗、第二击落在遮罩上）会把弹窗立刻关掉（flow-a F1/F5）。
+function markOverlayOpened(mask) { if (mask) mask.dataset.openedAt = String(Date.now()); }
+function overlayOpenedRecently(mask) {
+  const at = Number(mask && mask.dataset && mask.dataset.openedAt) || 0;
+  return at > 0 && Date.now() - at < 400;
+}
+
 const layerElements = Array.from(document.querySelectorAll('.cmdk-mask, .drawer-mask, .modal-mask'));
 const layerZIndex = layer => Number.parseFloat(getComputedStyle(layer).zIndex) || 0;
 const visibleLayers = () => layerElements
@@ -556,7 +564,7 @@ function openAppDialog(options) {
   return new Promise(resolve => {
     appDialogResolve = resolve;
     $('appDialogTitle').textContent = opts.title || '确认';
-    $('appDialogText').textContent = opts.message || '';
+    $('appDialogText').textContent = [opts.message || '', opts.detail || ''].filter(Boolean).join('\n');
     const input = $('appDialogInput');
     input.hidden = !opts.input;
     input.value = opts.input ? (opts.value == null ? '' : String(opts.value)) : '';
@@ -566,6 +574,7 @@ function openAppDialog(options) {
     ok.classList.toggle('danger', Boolean(opts.danger));
     $('appDialogCancel').textContent = opts.cancelText || '取消';
     mask.hidden = false;
+    if (typeof markOverlayOpened === 'function') markOverlayOpened(mask);
     requestAnimationFrame(() => {
       if (opts.input) { input.focus(); input.select(); }
       else ok.focus();
@@ -573,7 +582,12 @@ function openAppDialog(options) {
   });
 }
 function confirmDialog(message, options) {
-  return openAppDialog(Object.assign({}, options, { message, input: false })).then(value => value === true);
+  return openAppDialog(Object.assign({}, options, {
+    title: (options && options.title) || '确认',
+    message,
+    detail: options && options.message,
+    input: false
+  })).then(value => value === true);
 }
 function promptDialog(message, value, options) {
   return openAppDialog(Object.assign({}, options, { message, input: true, value })).then(result => result == null ? null : String(result));
@@ -602,7 +616,9 @@ if ($('appDialogOk')) {
   $('appDialogCancel').addEventListener('click', () => closeAppDialog(null));
   $('appDialogClose').addEventListener('click', () => closeAppDialog(null));
   $('appDialogMask').addEventListener('click', event => {
-    if (event.target === $('appDialogMask')) closeAppDialog(null);
+    if (event.target !== $('appDialogMask')) return;
+    if (typeof overlayOpenedRecently === 'function' && overlayOpenedRecently($('appDialogMask'))) return;
+    closeAppDialog(null);
   });
   document.addEventListener('keydown', event => {
     const mask = $('appDialogMask');
@@ -1119,6 +1135,7 @@ function sourceRowMenuItems(source) {
     { act: 'rename', label: '重命名' },
     { act: 'copy-name', label: '复制文件名' },
     { act: 'check-update', label: '检查更新' },
+    { act: 'reset-weak', label: '重置弱源跳过' },
     { act: 'disable', label: '停用' },
     { act: 'delete', label: '删除', danger: true },
   ];
@@ -1320,6 +1337,18 @@ async function runSourceAction(action, name) {
       return;
     }
     else if (action === 'check-update') { await openUpdateForSource(name); return; }
+    else if (action === 'reset-weak') {
+      try {
+        await api('/api/test/weak/reset', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sourceFile: name }),
+        });
+        toast('已重置该音源的弱源跳过记录');
+        await loadState();
+      } catch (e) { toast('重置失败：' + (e.message || '网络错误'), true); }
+      return;
+    }
     else if (action === 'copy-name') {
       try {
         await copyText(name);
@@ -1489,6 +1518,7 @@ function openSourceDetail(name) {
     return trigger && trigger.isConnected ? trigger : null;
   });
   $('sourceDrawerMask').hidden = false;
+  if (typeof markOverlayOpened === 'function') markOverlayOpened($('sourceDrawerMask'));
   if (typeof mountSourceTestSection === 'function') mountSourceTestSection(name);
 }
 
@@ -1502,7 +1532,17 @@ function openImportModal() {
   closeSourceDrawer();
   importFileRegistry.clear();
   renderImportResults([]);
+  // 重开时回到“选择文件”并清空 URL，避免上次输入残留（flow-a F3）。
+  const urlInput = $('urlInput');
+  if (urlInput) urlInput.value = '';
+  document.querySelectorAll('[data-import-tab]').forEach(button => {
+    const tab = button.getAttribute('data-import-tab');
+    button.classList.toggle('active', tab === 'file');
+  });
+  if ($('importFilePane')) $('importFilePane').hidden = false;
+  if ($('importUrlPane')) $('importUrlPane').hidden = true;
   $('importModalMask').hidden = false;
+  if (typeof markOverlayOpened === 'function') markOverlayOpened($('importModalMask'));
 }
 
 function closeImportModal() {
@@ -1512,6 +1552,7 @@ function closeImportModal() {
 function openOnlineModal() {
   closeSourceDrawer();
   $('onlineModalMask').hidden = false;
+  if (typeof markOverlayOpened === 'function') markOverlayOpened($('onlineModalMask'));
   ghaLoad();
   if (typeof curatedLoad === 'function') curatedLoad();
 }

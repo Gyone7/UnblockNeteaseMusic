@@ -25,14 +25,10 @@ const extract = (start, end) => {
 }
 
 test('管理台保留原生静态资源并提供完整的标签页语义', () => {
-	assert.equal((html.match(/class="tab(?:\s|\")/g) || []).length, 3)
-	for (const view of ['sources', 'switch', 'logs']) {
+	assert.equal((html.match(/class="tab(?:\s|\")/g) || []).length, 4)
+	for (const view of ['sources', 'test', 'switch', 'logs']) {
 		assert.match(html, new RegExp(`id="tab-${view}"[^>]*aria-controls="view-${view}"`))
 		assert.match(html, new RegExp(`id="view-${view}"[^>]*aria-labelledby="tab-${view}"`))
-	}
-	for (const sub of ['manage', 'test']) {
-		assert.match(html, new RegExp(`id="tab-${sub}"[^>]*aria-controls="view-${sub}"`))
-		assert.match(html, new RegExp(`id="view-${sub}"[^>]*aria-labelledby="tab-${sub}"`))
 	}
 	assert.match(html, /class="skip-link" href="#mainContent"/)
 	assert.doesNotMatch(html, /<(?:script|link)[^>]+(?:src|href)="https?:\/\//)
@@ -145,19 +141,16 @@ test('音源多选底部工具栏覆盖测试、停用、删除与取消选择',
 	assert.match(css, /#view-manage\.has-bulkbar/)
 })
 
-test('音源列表与测试矩阵合并为顶部「音源」下的两个独立视图', () => {
-	const designCss = fs.readFileSync(path.join(publicDir, 'assets/design-system.css'), 'utf8')
+test('音源列表与测试矩阵是并列的顶级视图，不再使用子视图标签', () => {
 	const topNav = html.match(/<nav class="tabs"[\s\S]*?<\/nav>/)?.[0] || ''
 	assert.match(topNav, /id="tab-sources"[^>]*data-view="sources"[^>]*>音源</)
-	assert.doesNotMatch(topNav, /tab-manage|tab-test|音源测试/)
-	assert.match(html, /id="view-sources"[^>]*>[\s\S]*?class="subtabs"[\s\S]*?id="tab-manage"[\s\S]*?id="tab-test"/)
-	assert.match(html, /id="view-manage"[^>]*role="tabpanel"[^>]*aria-labelledby="tab-manage"/)
+	assert.match(topNav, /id="tab-test"[^>]*data-view="test"[^>]*>测试矩阵</)
+	assert.doesNotMatch(html, /class="subtabs"/)
+	assert.match(html, /id="view-sources"[^>]*>[\s\S]*?id="view-manage"/)
 	assert.match(html, /id="view-test"[^>]*role="tabpanel"[^>]*aria-labelledby="tab-test"/)
-	assert.match(script, /let sourcesSubview = 'manage'/)
-	assert.match(script, /function syncSubtab/)
-	assert.match(script, /TOP_VIEWS = \['sources', 'switch', 'logs'\]/)
-	assert.match(designCss, /\.subtabs\s*\{/)
-	assert.match(designCss, /\.subview\.active\s*\{\s*display:\s*block/)
+	assert.doesNotMatch(html, /id="view-manage"[^>]*role="tabpanel"/)
+	assert.match(script, /TOP_VIEWS = \['sources', 'test', 'switch', 'logs'\]/)
+	assert.doesNotMatch(script, /syncSubtab/)
 })
 
 test('音源列表展示最近测试摘要：通过 / 降级 / 失败 / 未测试', () => {
