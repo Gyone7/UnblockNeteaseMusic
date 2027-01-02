@@ -39,6 +39,11 @@ const fromDetailed = (result, duration, trace) => {
 		url: result.url,
 		md5: result.md5 || null,
 		codec: result.codec,
+		// 歌词回写需要知道这首歌实际由哪个平台、哪条条目供链；以前 fromDetailed
+		// 只挑音频字段，会把 LX 结果的 platform/track 丢掉。
+		platform: result.platform || null,
+		quality: result.quality || null,
+		track: result.track || null,
 	}
 	const seconds = duration > 0 ? (duration > 1000 ? duration / 1000 : duration) : 0
 	if (result.codec === 'flac') {
@@ -108,8 +113,17 @@ const match = (id, source, trace) => {
 	.then(songs => {
 		songs = songs.filter(song => song.url)
 		if (!songs.length) return Promise.reject()
-		console.log(`[${meta.id}] ${meta.name}\n${songs[0].url}`)
-		return songs[0]
+		const winner = songs[0]
+		// 供链成功时带出网易侧歌曲元数据：歌词绑定同平台条目/换源兜底选条都靠它。
+		winner.meta = {
+			id: meta.id,
+			name: meta.name,
+			singer: (Array.isArray(meta.artists) ? meta.artists : []).map(artist => artist && artist.name).filter(Boolean).join('、'),
+			albumName: meta.album && meta.album.name ? meta.album.name : null,
+			interval: meta.duration ? Math.round(meta.duration / 1000) : null,
+		}
+		console.log(`[${meta.id}] ${meta.name}\n${winner.url}`)
+		return winner
 	})
 }
 

@@ -274,6 +274,16 @@ const config = {
 		get autoImportMinScore() { return numberEnv('LX_GITHUB_AUTO_IMPORT_MIN_SCORE', 45, {min: 0, max: 200, integer: true}) },
 	},
 
+	// 歌词按“实际供音频的平台”抓取，再回写给客户端；关闭后歌词接口原样透传。
+	lyrics: {
+		get platform() { return boolEnv('LX_LYRIC_PLATFORM', true) },
+		get timeoutMs() { return numberEnv('LX_LYRIC_TIMEOUT_MS', 4000, {min: 500, max: 15000, integer: true}) },
+		get cacheTtlMs() { return numberEnv('LX_LYRIC_CACHE_TTL_MS', 6 * 60 * 60 * 1000, {min: 60000}) },
+		get cacheMax() { return numberEnv('LX_LYRIC_CACHE_MAX', 500, {min: 20, max: 5000, integer: true}) },
+		// 交付平台映射落盘到 sources/.lyric-deliveries.json，容器重启后仍能按原平台取词。
+		get persist() { return boolEnv('LX_LYRIC_PERSIST', true) },
+	},
+
 	// 客户端 Aegis 信封（/xeapi/）相关。
 	// 3.1.39+ 拿到公钥后会把接口整体切成 B/S/R 信封，代理解不开请求体，
 	// 音质 level/encodeType 会丢，客户端切档“点不动”。默认压掉公钥交换，
